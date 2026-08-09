@@ -269,7 +269,7 @@ pub async fn run_subscribe_tracks(
       }
     }
   });
-
+  
   // Each forwarded track arrives as a PUBLISH on its own bidi stream; log it and
   // answer REQUEST_OK.
   let conn = connection.clone();
@@ -370,6 +370,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
   /* ---------------------- 主執行緒：Network 引擎 (專心監聽指令並執行下載) --------------------- */
   let mut request_counter = 1;
+  let mut worker_handles = Vec::new();
 
   // 當 Scheduler 結束且 tx 被 Drop 時，rx.recv() 會回傳 None，迴圈自動結束
   while let Some(target_track) = rx.recv().await {
@@ -378,15 +379,15 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       let request_id = request_counter; 
       request_counter += 1;
       
-      // 🌟 準備要搬進去獨立執行緒的變數 (因為要跨執行緒，需要 clone)
+      // 準備要搬進去獨立執行緒的變數 (因為要跨執行緒，需要 clone)
       let conn_clone = connection.clone();
       let ns = config.namespace.clone();
       let priority = config.subscriber_priority;
       let order = config.group_order;
       let forward = config.forward;
 
-      // 🌟 啟動一個全新的下載工人！主迴圈不會被卡住，直接去等下一個指令！
-      tokio::spawn(async move {
+      // 啟動一個全新的下載工人！主迴圈不會被卡住，直接去等下一個指令！
+      let handle = tokio::spawn(async move {
           match subscribe_track(
               &conn_clone, 
               &ns, 
@@ -410,32 +411,19 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
               Err(e) => error!("訂閱 {} 失敗: {:?}", target_track, e),
           }
       });
+      
+      // 記錄工人的追蹤碼
+      worker_handles.push(handle);
   }
 
-  // // =========================================================
-  // // 請求 Layers (點雲)
-  // // =========================================================
-  // info!("[Client] 正在發送 SUBSCRIBE 請求: layers");
-
-  // let (layers_alias, layers_stream) = subscribe_track(
-  //   &connection,
-  //   &config.namespace,
-  //   "layers", // 請求檔案 2
-  //   1, // request_id 必須跟上面不同，所以設為 1
-  //   config.subscriber_priority,
-  //   config.group_order,
-  //   config.forward,
-  // ).await?;
-
-  // // 阻塞等待，直到完整收到 Layers 檔案
-  // let layers_payload = receive_single_file(&connection, layers_alias).await?;
-  // info!("[Client] ✅ 成功收到 Layers！檔案大小: {} bytes", layers_payload.len());
+  info!("[Network] 🛑 Scheduler 已下班 (無新指令)，等待所有工人將下載任務完成...");
   
-  // drop(layers_stream);
-  // info!("[Client] 🗑️ 已主動關閉 layers 訂閱通道。");
+  // 等待所有工人執行緒結束
+  for handle in worker_handles {
+      let _ = handle.await;
+  }
 
-  // info!("[Client] 🎉 兩個檔案皆已依序接收完畢，連線結束！");
-
+  info!("[Client] 🎉 所有點雲 Chunk 皆已安全接收完畢，完美結束連線！");
   Ok(())
 }
 
@@ -614,3 +602,4 @@ async fn receive_streams(
 
   Ok(())
 }
+
