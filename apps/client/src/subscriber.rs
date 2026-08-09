@@ -37,6 +37,123 @@ use tracing::{debug, error, info};
 
 // [YC] add
 use tokio::sync::mpsc;
+use std::io::Cursor;
+use ply_rs::parser::Parser;
+use ply_rs::ply::{Property, PropertyAccess};
+
+/* -------------------------------------------------------------------------- */
+/*                           PLY 解析與資料格式 (59 floats)                     */
+/* -------------------------------------------------------------------------- */
+// 定義一個自訂的資料結構，用來接收 PLY 檔案裡的一顆高斯球
+#[derive(Debug)]
+struct GaussianPoint {
+    // 為了簡單起見，我們先讀取最核心的 14 個屬性
+    x: f32, y: f32, z: f32,
+    f_dc_0: f32, f_dc_1: f32, f_dc_2: f32, // 基礎顏色 (DC)
+    opacity: f32,
+    scale_0: f32, scale_1: f32, scale_2: f32,
+    rot_0: f32, rot_1: f32, rot_2: f32, rot_3: f32,
+    // 增加一個長度為 45 的 f32 陣列來儲存 f_rest_0 到 f_rest_44
+    f_rest: [f32; 45],
+}
+
+impl Default for GaussianPoint {
+    fn default() -> Self {
+        GaussianPoint {
+            x: 0.0, y: 0.0, z: 0.0,
+            f_dc_0: 0.0, f_dc_1: 0.0, f_dc_2: 0.0,
+            opacity: 0.0,
+            scale_0: 0.0, scale_1: 0.0, scale_2: 0.0,
+            rot_0: 0.0, rot_1: 0.0, rot_2: 0.0, rot_3: 0.0,
+            f_rest: [0.0; 45], // 直接將 45 個元素全部初始化為 0.0
+        }
+    }
+}
+
+// 實作 ply-rs 的 PropertyAccess 特徵，告訴解析器如何把檔案裡的資料填進我們的 GaussianPoint
+impl PropertyAccess for GaussianPoint {
+    fn new() -> Self {
+        GaussianPoint::default()
+    }
+
+    fn set_property(&mut self, key: String, property: Property) {
+        // PLY 檔案裡的屬性通常是 f32 (在 ply-rs 裡稱為 Float)
+        if let Property::Float(v) = property {
+            match key.as_str() {
+                "x" => self.x = v,
+                "y" => self.y = v,
+                "z" => self.z = v,
+                "f_dc_0" => self.f_dc_0 = v,
+                "f_dc_1" => self.f_dc_1 = v,
+                "f_dc_2" => self.f_dc_2 = v,
+                "opacity" => self.opacity = v,
+                "scale_0" => self.scale_0 = v,
+                "scale_1" => self.scale_1 = v,
+                "scale_2" => self.scale_2 = v,
+                "rot_0" => self.rot_0 = v,
+                "rot_1" => self.rot_1 = v,
+                "rot_2" => self.rot_2 = v,
+                "rot_3" => self.rot_3 = v,
+                _ => {
+                    // 如果屬性名稱以 "f_rest_" 開頭
+                    if key.starts_with("f_rest_") {
+                        // 擷取 "_" 後面的數字部分
+                        if let Some(index_str) = key.strip_prefix("f_rest_") {
+                            // 將字串轉為 usize 數字
+                            if let Ok(index) = index_str.parse::<usize>() {
+                                // 確保索引不會超出陣列邊界 (0 ~ 44)
+                                if index < 45 {
+                                    self.f_rest[index] = v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            新增這個函式，直接吃記憶體裡的二進位資料                            */
+/* -------------------------------------------------------------------------- */
+fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
+    // 🌟 魔法在這裡：Cursor 會把 Vec<u8> 包裝成一個「虛擬檔案」，讓 Parser 可以讀取
+    let mut cursor = Cursor::new(payload);
+    
+    let p = Parser::<GaussianPoint>::new();
+    // read_ply 只要是有實作 BufRead 的東西都能吃，Cursor 剛好有實作！
+    let ply = p.read_ply(&mut cursor).ok()?;
+    
+    let floats_per_point = 59; 
+    
+    if let Some(vertices) = ply.payload.get("vertex") {
+        let num_points = vertices.len();
+        let mut flat_buffer = Vec::with_capacity(num_points * floats_per_point);
+        for point in vertices {
+            flat_buffer.push(point.x);
+            flat_buffer.push(point.y);
+            flat_buffer.push(point.z);
+            flat_buffer.push(point.f_dc_0);
+            flat_buffer.push(point.f_dc_1);
+            flat_buffer.push(point.f_dc_2);
+            for i in 0..45 {
+                flat_buffer.push(point.f_rest[i]);
+            }
+            flat_buffer.push(point.opacity);
+            flat_buffer.push(point.scale_0);
+            flat_buffer.push(point.scale_1);
+            flat_buffer.push(point.scale_2);
+            flat_buffer.push(point.rot_0);
+            flat_buffer.push(point.rot_1);
+            flat_buffer.push(point.rot_2);
+            flat_buffer.push(point.rot_3);
+        }
+        return Some((flat_buffer, num_points, floats_per_point));
+    }
+    None
+}
+
 
 /// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Multiple Chunks)
 async fn receive_single_file(
@@ -64,7 +181,7 @@ async fn receive_single_file(
                     if obj.track_alias == expected_alias {
                         let chunk = obj.payload.unwrap_or_default().to_vec();
                         full_payload.extend_from_slice(&chunk); // 將積木接上去
-                        info!("[Client] 📦 收到 Chunk，目前累積檔案大小: {} bytes", full_payload.len());
+                        // info!("[Client] 📦 收到 Chunk，目前累積檔案大小: {} bytes", full_payload.len());
                     }
                     // 更新 handler 準備收下一個 Object
                     handler = next_handler;
@@ -401,6 +518,18 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                   match receive_single_file(&conn_clone, layer_alias).await {
                       Ok(payload) => {
                           info!("[Network Worker] ✅ 成功下載 {}！大小: {} bytes", target_track, payload.len());
+                          // 把 u8 陣列變成你要的 f32 陣列格式！
+                          info!("[Network Worker] 🧠 正在記憶體中解析 PLY 格式...");
+                          if let Some((flat_buffer, num_points, _)) = parse_ply_from_memory(&payload) {
+                            info!("[Renderer 預備] 🎉 成功將 {} 解析為 {} 顆高斯球 (Buffer size: {})！", 
+                                  target_track, num_points, flat_buffer.len());
+                            
+                            // 🚀 這裡的 flat_buffer 就是你要的 Vec<f32> 格式了！
+                            // 接下來你就可以把它傳給負責繪圖的 Thread (例如 WGPU)
+                            
+                          } else {
+                            error!("[Renderer 預備] ❌ 解析 {} 失敗！資料格式可能錯誤。", target_track);
+                          }
                       }
                       Err(e) => error!("下載 {} 失敗: {:?}", target_track, e),
                   }
