@@ -35,6 +35,90 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info};
 
+// [YC] add
+use tokio::sync::mpsc;
+
+/// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Multiple Chunks)
+async fn receive_single_file(
+    connection: &Arc<TransportConnection>,
+    expected_alias: u64,
+) -> Result<Vec<u8>> {
+    let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+    
+    info!("[Client] ⏳ 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
+    loop {
+        let stream = connection.accept_uni().await?;
+        info!("[Client] 🚪 Publisher 已開啟資料通道，準備接收資料...");
+        
+        let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
+        let mut handler = &stream_handler; // 注意這裡必須加 mut
+        
+        // 用來存放把所有小塊拼起來的完整檔案
+        let mut full_payload = Vec::new();
+        
+        loop {
+            // 讀取這條流裡面的下一個 Object
+            let (next_handler, object) = handler.next_object().await;
+            match object {
+                Some(obj) => {
+                    if obj.track_alias == expected_alias {
+                        let chunk = obj.payload.unwrap_or_default().to_vec();
+                        full_payload.extend_from_slice(&chunk); // 將積木接上去
+                        info!("[Client] 📦 收到 Chunk，目前累積檔案大小: {} bytes", full_payload.len());
+                    }
+                    // 更新 handler 準備收下一個 Object
+                    handler = next_handler;
+                }
+                None => {
+                    // Object 為 None 代表 Server 發送完畢並強制 Flush() 關閉通道了
+                    info!("[Client] 🏁 資料通道關閉，接收完畢！");
+                    if !full_payload.is_empty() {
+                        return Ok(full_payload);
+                    } else {
+                        // 如果這個通道是空的，就跳出內層迴圈，繼續等下一個通道
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// /// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Single Object)
+// async fn receive_single_file(
+//     connection: &Arc<TransportConnection>,
+//     expected_alias: u64,
+// ) -> Result<Vec<u8>> {
+//     let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+    
+//     info!("[Client] ⏳ 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
+//     loop {
+//         // 等待 Publisher 開啟資料流 (Uni Stream)
+//         let stream = connection.accept_uni().await?;
+//         info!("[Client] 🚪 Publisher 已開啟資料通道，準備讀取 Object...");
+
+//         let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
+//         let mut handler = &stream_handler;
+        
+//         // 讀取這個流裡面的 Object
+//         let (_next_handler, object) = handler.next_object().await;
+//         if let Some(obj) = object {
+//           info!("[Client] 📦 收到 Object! track_alias={}", obj.track_alias);
+//           if obj.track_alias == expected_alias {
+//               let payload = obj.payload.unwrap_or_default().to_vec();
+//               return Ok(payload);
+//           } else {
+//             info!("[Client] ⚠️ 收到的 track_alias 不符，忽略並繼續等待...");
+//           }
+//         } else {
+//           info!("[Client] ❌ 通道被關閉，沒有讀到任何 Object！");
+//         }
+//     }
+// }
+
+// [YC] add
+
+
 /// Subscribe to one track on its own bidirectional request stream. Returns the
 /// assigned track alias and the request-stream handler, which the caller keeps
 /// alive for the subscription's lifetime.
@@ -227,80 +311,132 @@ pub async fn run_subscribe_tracks(
   Ok(())
 }
 
+// Start from here: run() in subscriber.rs
 pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
+  info!("[YC] Start from here: run() in subscriber.rs");
   // Keep `moq` alive for the whole function: its control stream carries only
   // SETUP now, but must stay open for the session's lifetime. Subscriptions use
   // their own bidi request streams; objects arrive on uni streams.
-  let connection = moq.connection.clone();
+  let connection = moq.connection.clone(); // 建立連線
 
-  // Each subscription's request stream is held open for its lifetime.
-  let mut request_streams = Vec::new();
-
-  let (track_alias, primary_stream) = subscribe_track(
+  // =========================================================
+  // 請求 Metadata
+  // =========================================================
+  info!("[Client] 正在發送 SUBSCRIBE 請求: metadata");
+  let (meta_alias, meta_stream) = subscribe_track(
     &connection,
     &config.namespace,
-    &config.track_name,
-    0,
+    "metadata", // 請求檔案 1
+    0, // request_id
     config.subscriber_priority,
     config.group_order,
     config.forward,
-  )
-  .await?;
+  ).await?;
 
-  // Optionally flip Forward State 0->1 after a delay by sending a REQUEST_UPDATE
-  // on the subscription's request stream, then hold the stream open.
-  if config.update_forward_after > 0 {
-    let delay = config.update_forward_after;
-    let mut stream = primary_stream;
-    tokio::spawn(async move {
-      tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
-      info!("Sending REQUEST_UPDATE to set Forward State 1");
-      let update = RequestUpdate::new(10, 0, vec![MessageParameter::new_forward(true)]);
-      if let Err(e) = stream
-        .send(&ControlMessage::RequestUpdate(Box::new(update)))
-        .await
-      {
-        error!("Failed to send REQUEST_UPDATE: {:?}", e);
+  // 阻塞等待，直到完整收到 Metadata 檔案
+  let meta_payload = receive_single_file(&connection, meta_alias).await?;
+  info!("[Client] ✅ 成功收到 Metadata！內容: {}", String::from_utf8_lossy(&meta_payload));
+  
+  // 主動釋放資源 (取消訂閱)
+  drop(meta_stream);
+
+  // =========================================================
+  // 解耦 Scheduler 與 Network 引擎
+  // =========================================================
+  // 建立一條通道，Scheduler 會把指令 (字串) 丟進來，Network 負責拿出來執行
+  let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+
+  /* ----------------------- 啟動獨立的 Scheduler Task (背景執行) ---------------------- */
+  tokio::spawn(async move {
+      let total_chunks = 3; 
+      let mut chunk_id = 0;
+
+      while chunk_id < total_chunks {
+          info!("[Scheduler] ⏳ 評估網路與視角... (睡 2 秒)");
+          tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+
+          let target_track = format!("point_cloud_{}", chunk_id);
+          info!("[Scheduler] 👉 決策出爐，下達指令: {}", target_track);
+
+          // 透過通道把指令發送給網路引擎
+          if tx.send(target_track).await.is_err() {
+              info!("[Scheduler] 網路引擎已關閉，Scheduler 停止運作。");
+              break;
+          }
+          chunk_id += 1;
       }
-      std::future::pending::<()>().await;
-    });
-  } else {
-    request_streams.push(primary_stream);
+      info!("[Scheduler] 🏁 所有排程任務皆已發送完畢。");
+  }); // 這裡 tx 會被自動 Drop，代表沒有新指令了
+
+  /* ---------------------- 主執行緒：Network 引擎 (專心監聽指令並執行下載) --------------------- */
+  let mut request_counter = 1;
+
+  // 當 Scheduler 結束且 tx 被 Drop 時，rx.recv() 會回傳 None，迴圈自動結束
+  while let Some(target_track) = rx.recv().await {
+      info!("[Network] 📡 收到排程指令，準備向 Server 請求: {}", target_track);
+
+      let request_id = request_counter; 
+      request_counter += 1;
+      
+      // 🌟 準備要搬進去獨立執行緒的變數 (因為要跨執行緒，需要 clone)
+      let conn_clone = connection.clone();
+      let ns = config.namespace.clone();
+      let priority = config.subscriber_priority;
+      let order = config.group_order;
+      let forward = config.forward;
+
+      // 🌟 啟動一個全新的下載工人！主迴圈不會被卡住，直接去等下一個指令！
+      tokio::spawn(async move {
+          match subscribe_track(
+              &conn_clone, 
+              &ns, 
+              &target_track, 
+              request_id, 
+              priority, 
+              order, 
+              forward
+          ).await {Ok((layer_alias, layer_stream)) => {
+                  // 在這個獨立的執行緒裡慢慢等下載
+                  match receive_single_file(&conn_clone, layer_alias).await {
+                      Ok(payload) => {
+                          info!("[Network Worker] ✅ 成功下載 {}！大小: {} bytes", target_track, payload.len());
+                      }
+                      Err(e) => error!("下載 {} 失敗: {:?}", target_track, e),
+                  }
+                  // 下載完主動關閉通道
+                  drop(layer_stream);
+                  info!("[Network Worker] 🗑️ 已主動關閉 {} 訂閱通道。", target_track);
+              }
+              Err(e) => error!("訂閱 {} 失敗: {:?}", target_track, e),
+          }
+      });
   }
 
-  // Issue a Joining FETCH against the primary subscription (request_id 0). Kept
-  // before the receive loop so its response is observed directly.
-  if config.joining_fetch {
-    send_joining_fetch(&connection, 0, config.joining_start, config.joining_type).await?;
-    drop(request_streams);
-    return Ok(());
-  }
+  // // =========================================================
+  // // 請求 Layers (點雲)
+  // // =========================================================
+  // info!("[Client] 正在發送 SUBSCRIBE 請求: layers");
 
-  let extra_alias = if let Some((ref extra_name, extra_priority)) = config.extra_track {
-    let (alias, extra_stream) = subscribe_track(
-      &connection,
-      &config.namespace,
-      extra_name,
-      1,
-      extra_priority,
-      config.group_order,
-      config.forward,
-    )
-    .await?;
-    request_streams.push(extra_stream);
-    Some((extra_name.clone(), alias))
-  } else {
-    None
-  };
+  // let (layers_alias, layers_stream) = subscribe_track(
+  //   &connection,
+  //   &config.namespace,
+  //   "layers", // 請求檔案 2
+  //   1, // request_id 必須跟上面不同，所以設為 1
+  //   config.subscriber_priority,
+  //   config.group_order,
+  //   config.forward,
+  // ).await?;
 
-  let result = match config.delivery_mode {
-    DeliveryMode::Datagram => receive_datagrams(&connection, track_alias, config.duration).await,
-    DeliveryMode::Subgroup => {
-      receive_streams(&connection, track_alias, extra_alias, config.duration).await
-    }
-  };
-  drop(request_streams);
-  result
+  // // 阻塞等待，直到完整收到 Layers 檔案
+  // let layers_payload = receive_single_file(&connection, layers_alias).await?;
+  // info!("[Client] ✅ 成功收到 Layers！檔案大小: {} bytes", layers_payload.len());
+  
+  // drop(layers_stream);
+  // info!("[Client] 🗑️ 已主動關閉 layers 訂閱通道。");
+
+  // info!("[Client] 🎉 兩個檔案皆已依序接收完畢，連線結束！");
+
+  Ok(())
 }
 
 async fn receive_datagrams(
