@@ -36,10 +36,36 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info};
 
 // [YC] add
-use tokio::sync::mpsc;
-use std::io::Cursor;
 use ply_rs::parser::Parser;
 use ply_rs::ply::{Property, PropertyAccess};
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::time::{Duration, Instant};
+use std::thread;
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use tokio::sync::mpsc as tokio_mpsc;
+use std::sync::mpsc as std_mpsc;
+
+// C++ FFI 函式宣告
+unsafe extern "C" {
+    fn init_gpu_memory(max_points: usize, floats_per_point: usize);
+    fn update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize);
+    fn render_dummy_frame(frame_index: i32, out_rgb_buffer: *mut u8, width: i32, height: i32);
+    fn render_frame_with_camera(
+        frame_index: i32,
+        out_rgb_buffer: *mut u8,
+        width: i32,
+        height: i32,
+        view_matrix: *const f32,
+        full_proj_matrix: *const f32,
+        cam_pos: *const f32,
+        tan_fovx: f32,
+        tan_fovy: f32,
+    );
+    fn free_gpu_memory();
+}
 
 /* -------------------------------------------------------------------------- */
 /*                           PLY 解析與資料格式 (59 floats)                     */
@@ -114,6 +140,128 @@ impl PropertyAccess for GaussianPoint {
     }
 }
 
+// =========================================================
+// User Traces
+// =========================================================
+
+// 定義符合 JSON 結構的資料型態
+#[derive(Deserialize, Debug)]
+pub struct NeRfDatasetJson {
+    pub camera_angle_x: f32,
+    pub frames: Vec<NeRfFrameJson>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct NeRfFrameJson {
+    pub file_path: String,
+    pub transform_matrix: [[f32; 4]; 4],
+}
+
+// 每一幀的攝影機視角參數
+#[derive(Clone, Debug)]
+pub struct FrameTrace {
+    pub cam_pos: [f32; 3],
+    pub view_matrix: [f32; 16],
+    pub full_proj_matrix: [f32; 16],
+    pub tan_fovx: f32,
+    pub tan_fovy: f32,
+}
+
+// For parsing NeRF format to 3DGS rasterizer
+// 4x4 矩陣相乘輔助函式 (Row-major 扁平陣列乘法)
+fn mat4_multiply(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[r * 4 + k] * b[k * 4 + c];
+            }
+            out[r * 4 + c] = sum;
+        }
+    }
+    out
+}
+
+// 根據 Inria 3DGS 官方標準建立 Projection Matrix
+fn get_projection_matrix(znear: f32, zfar: f32, tan_fovx: f32, tan_fovy: f32) -> [f32; 16] {
+    let mut p = [0.0; 16];
+    // Inria 3DGS 格式 (Column-major in CUDA / Transposed in PyTorch)
+    p[0] = 1.0 / tan_fovx;
+    p[5] = 1.0 / tan_fovy;
+    p[10] = zfar / (zfar - znear);
+    p[11] = 1.0;
+    p[14] = -(zfar * znear) / (zfar - znear);
+    p
+}
+
+// 從 JSON 檔案載入並轉換所有 Frames
+pub fn load_traces_from_nerf_json(json_path: &str) -> Result<Vec<FrameTrace>, Box<dyn std::error::Error>> {
+    let file = File::open(json_path)?;
+    let reader = BufReader::new(file);
+    let dataset: NeRfDatasetJson = serde_json::from_reader(reader)?;
+
+    let fovx = dataset.camera_angle_x;
+    let tan_fovx = (fovx * 0.5).tan();
+    let tan_fovy = tan_fovx; // NeRF Synthetic 預設為正方形 (800x800)
+
+    let znear = 0.2f32;
+    let zfar = 100.0f32;
+    let proj_mat = get_projection_matrix(znear, zfar, tan_fovx, tan_fovy);
+
+    let mut traces = Vec::new();
+
+    for frame in dataset.frames {
+        let c2w = frame.transform_matrix;
+
+        // 1. 取得相機世界座標位置 cam_pos (c2w 的平移部分)
+        let cam_pos = [c2w[0][3], c2w[1][3], c2w[2][3]];
+
+        // 2. 將 Blender 座標系轉為 COLMAP/3DGS 座標系 (將 Y 與 Z 軸方向反轉)
+        let r_c2w = [
+            [ c2w[0][0], -c2w[0][1], -c2w[0][2] ],
+            [ c2w[1][0], -c2w[1][1], -c2w[1][2] ],
+            [ c2w[2][0], -c2w[2][1], -c2w[2][2] ],
+        ];
+
+        // 3. 計算 World-to-Camera (w2c)
+        // 旋轉部分為正交矩陣的轉置 (R_w2c = R_c2w^T)
+        let r_w2c = [
+            [ r_c2w[0][0], r_c2w[1][0], r_c2w[2][0] ],
+            [ r_c2w[0][1], r_c2w[1][1], r_c2w[2][1] ],
+            [ r_c2w[0][2], r_c2w[1][2], r_c2w[2][2] ],
+        ];
+
+        // 平移部分: t_w2c = - R_w2c * cam_pos
+        let t_w2c = [
+            -(r_w2c[0][0] * cam_pos[0] + r_w2c[0][1] * cam_pos[1] + r_w2c[0][2] * cam_pos[2]),
+            -(r_w2c[1][0] * cam_pos[0] + r_w2c[1][1] * cam_pos[1] + r_w2c[1][2] * cam_pos[2]),
+            -(r_w2c[2][0] * cam_pos[0] + r_w2c[2][1] * cam_pos[1] + r_w2c[2][2] * cam_pos[2]),
+        ];
+
+        // 4. 組裝 view_matrix (16 floats，依 3DGS 內部記憶體格式存放)
+        let view_matrix: [f32; 16] = [
+            r_w2c[0][0], r_w2c[1][0], r_w2c[2][0], 0.0,
+            r_w2c[0][1], r_w2c[1][1], r_w2c[2][1], 0.0,
+            r_w2c[0][2], r_w2c[1][2], r_w2c[2][2], 0.0,
+            t_w2c[0],    t_w2c[1],    t_w2c[2],    1.0,
+        ];
+
+        // 5. 計算 full_proj_matrix = view_matrix * proj_mat
+        let full_proj_matrix = mat4_multiply(&view_matrix, &proj_mat);
+
+        traces.push(FrameTrace {
+            cam_pos,
+            view_matrix,
+            full_proj_matrix,
+            tan_fovx,
+            tan_fovy,
+        });
+    }
+
+    Ok(traces)
+}
+
 /* -------------------------------------------------------------------------- */
 /*                            新增這個函式，直接吃記憶體裡的二進位資料                            */
 /* -------------------------------------------------------------------------- */
@@ -154,6 +302,35 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
     None
 }
 
+/* -------------------------------------------------------------------------- */
+/*                                     GPU                                    */
+/* -------------------------------------------------------------------------- */
+// 實作 Drop 確保資源釋放 (優良習慣)
+struct GpuGuard;
+impl Drop for GpuGuard {
+    fn drop(&mut self) {
+        unsafe { free_gpu_memory(); }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  STREAMING                                 */
+/* -------------------------------------------------------------------------- */
+#[derive(Debug)]
+pub enum NetworkCommand {
+    Subscribe {
+        track_name: String,
+        priority: u8,
+    },
+    Drop {
+        track_name: String,
+    },
+    // 如果你的 MOQ API 支援動態改 Priority，可以加這個
+    UpdatePriority {
+        track_name: String, 
+        priority: u8
+    },
+}
 
 /// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Multiple Chunks)
 async fn receive_single_file(
@@ -162,10 +339,10 @@ async fn receive_single_file(
 ) -> Result<Vec<u8>> {
     let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
     
-    info!("[Client] ⏳ 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
+    info!("[Client] 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
     loop {
         let stream = connection.accept_uni().await?;
-        info!("[Client] 🚪 Publisher 已開啟資料通道，準備接收資料...");
+        info!("[Client] Publisher 已開啟資料通道，準備接收資料...");
         
         let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
         let mut handler = &stream_handler; // 注意這裡必須加 mut
@@ -188,7 +365,7 @@ async fn receive_single_file(
                 }
                 None => {
                     // Object 為 None 代表 Server 發送完畢並強制 Flush() 關閉通道了
-                    info!("[Client] 🏁 資料通道關閉，接收完畢！");
+                    info!("[Client] 資料通道關閉，接收完畢！");
                     if !full_payload.is_empty() {
                         return Ok(full_payload);
                     } else {
@@ -200,39 +377,6 @@ async fn receive_single_file(
         }
     }
 }
-
-// /// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Single Object)
-// async fn receive_single_file(
-//     connection: &Arc<TransportConnection>,
-//     expected_alias: u64,
-// ) -> Result<Vec<u8>> {
-//     let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
-    
-//     info!("[Client] ⏳ 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
-//     loop {
-//         // 等待 Publisher 開啟資料流 (Uni Stream)
-//         let stream = connection.accept_uni().await?;
-//         info!("[Client] 🚪 Publisher 已開啟資料通道，準備讀取 Object...");
-
-//         let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
-//         let mut handler = &stream_handler;
-        
-//         // 讀取這個流裡面的 Object
-//         let (_next_handler, object) = handler.next_object().await;
-//         if let Some(obj) = object {
-//           info!("[Client] 📦 收到 Object! track_alias={}", obj.track_alias);
-//           if obj.track_alias == expected_alias {
-//               let payload = obj.payload.unwrap_or_default().to_vec();
-//               return Ok(payload);
-//           } else {
-//             info!("[Client] ⚠️ 收到的 track_alias 不符，忽略並繼續等待...");
-//           }
-//         } else {
-//           info!("[Client] ❌ 通道被關閉，沒有讀到任何 Object！");
-//         }
-//     }
-// }
-
 // [YC] add
 
 
@@ -428,132 +572,314 @@ pub async fn run_subscribe_tracks(
   Ok(())
 }
 
-// Start from here: run() in subscriber.rs
+// [YC]: Start from here: run() in subscriber.rs
 pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
-  info!("[YC] Start from here: run() in subscriber.rs");
-  // Keep `moq` alive for the whole function: its control stream carries only
-  // SETUP now, but must stay open for the session's lifetime. Subscriptions use
-  // their own bidi request streams; objects arrive on uni streams.
-  let connection = moq.connection.clone(); // 建立連線
+    info!("[YC] Start from here: run() in subscriber.rs");
 
-  // =========================================================
-  // 請求 Metadata
-  // =========================================================
-  info!("[Client] 正在發送 SUBSCRIBE 請求: metadata");
-  let (meta_alias, meta_stream) = subscribe_track(
-    &connection,
-    &config.namespace,
-    "metadata", // 請求檔案 1
-    0, // request_id
-    config.subscriber_priority,
-    config.group_order,
-    config.forward,
-  ).await?;
+    // =========================================================
+    // Setup parameters
+    // =========================================================
+    
+    // Scheduler parameters
+    let window_size = 30;
+    
+    // Rendering
+    let target_fps = 10;
+    let width = 800;
+    let height = 800;
+    let max_total_points = 5_000_000; // 假設你整個場景疊加起來最多不會超過 500 萬點
+    let floats_per_point = 59;
 
-  // 阻塞等待，直到完整收到 Metadata 檔案
-  let meta_payload = receive_single_file(&connection, meta_alias).await?;
-  info!("[Client] ✅ 成功收到 Metadata！內容: {}", String::from_utf8_lossy(&meta_payload));
+    // User Traces
+    let trace_path = "/home/syjintw/Desktop/dataset/nerf_synthetic/hotdog/transforms_train.json";
+    let trace_list = load_traces_from_nerf_json(trace_path)
+        .expect("無法解析 NeRF JSON 相機軌跡檔案！");
+    println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
+
+
+    info!("[Client] 開始系統啟動...");
+    
+    // =========================================================
+    // Network Connection
+    // =========================================================
+    // Connect to the MOQ server
+    // Keep `moq` alive for the whole function: its control stream carries only
+    // SETUP now, but must stay open for the session's lifetime. Subscriptions use
+    // their own bidi request streams; objects arrive on uni streams.
+    let connection = moq.connection.clone(); // 建立連線
   
-  // 主動釋放資源 (取消訂閱)
-  drop(meta_stream);
+    // =========================================================
+    // 初始化所有過橋通道 (Channels)
+    // =========================================================
+    // [通道 A] Scheduler -> Network Engine (下指令)
+    let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
+    // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲)
+    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize)>();
+    // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer)
+    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, usize)>();
+    // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
+    let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
 
-  // =========================================================
-  // 解耦 Scheduler 與 Network 引擎
-  // =========================================================
-  // 建立一條通道，Scheduler 會把指令 (字串) 丟進來，Network 負責拿出來執行
-  let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+    // // 讓 Render Thread 也能在冷啟動時發送一次請求，所以 Clone 一份 tx_req
+    // let tx_req_for_render = tx_req.clone();
 
-  /* ----------------------- 啟動獨立的 Scheduler Task (背景執行) ---------------------- */
-  tokio::spawn(async move {
-      let total_chunks = 3; 
-      let mut chunk_id = 0;
+    // =========================================================
+    // 請求 Metadata (同步等待)
+    // =========================================================
+    info!("[Client] 正在發送 SUBSCRIBE 請求: metadata");
+    let (meta_alias, meta_stream) = subscribe_track(
+        &connection,
+        &config.namespace,
+        "metadata", // 請求檔案 1
+        0, // request_id
+        config.subscriber_priority,
+        config.group_order,
+        config.forward,
+    ).await?;
+    let meta_payload = receive_single_file(&connection, meta_alias).await?;
+    info!("[Client] 成功收到 Metadata！");
+    drop(meta_stream);
+    
+    // =========================================================
+    // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
+    // =========================================================
+    let save_thread_handle = thread::spawn(move || {
+        while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+            let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
+            let _ = image::save_buffer(
+                &file_name, 
+                &rgb_buffer, 
+                width as u32, 
+                height as u32, 
+                image::ColorType::Rgb8
+            ).unwrap();
+            info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+        }
+        info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
+    });
 
-      while chunk_id < total_chunks {
-          info!("[Scheduler] ⏳ 評估網路與視角... (睡 2 秒)");
-          tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    // =========================================================
+    // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
+    // =========================================================
+    tokio::spawn(async move {
+        let mut trace_window = VecDeque::new();
+        let mut chunk_id = 0;
+        let total_chunks = 3; // 設定你目前擁有的 Point Cloud 數量
 
-          let target_track = format!("point_cloud_{}", chunk_id);
-          info!("[Scheduler] 👉 決策出爐，下達指令: {}", target_track);
+        // 1：手動發出冷啟動請求 (point_cloud_0)
+        let target_track = format!("point_cloud_{}", chunk_id);
+        info!("[Scheduler] 觸發冷啟動！發送首個請求: {}", target_track);
+        if tx_req.send(NetworkCommand::Subscribe {
+            track_name: target_track,
+            priority: 1,
+        }).await.is_err() {
+            return; // 網路通道異常，退出
+        }
+        chunk_id += 1; // 接下來要從 1 開始要
 
-          // 透過通道把指令發送給網路引擎
-          if tx.send(target_track).await.is_err() {
-              info!("[Scheduler] 網路引擎已關閉，Scheduler 停止運作。");
-              break;
-          }
-          chunk_id += 1;
-      }
-      info!("[Scheduler] 🏁 所有排程任務皆已發送完畢。");
-  }); // 這裡 tx 會被自動 Drop，代表沒有新指令了
+        // 2：原地等待 Renderer 完成冷啟動
+        info!("[Scheduler] 等待 Renderer 下載完成並開始畫第一幀...");
+        if let Some(first_cam_pos) = rx_trace.recv().await {
+            trace_window.push_back(first_cam_pos);
+            info!("[Scheduler] 收到 Renderer 起跑訊號！正式啟動排程計時器！");
+        } else {
+            // Renderer 還沒跑就死掉了 (通道關閉)
+            return;
+        }
 
-  /* ---------------------- 主執行緒：Network 引擎 (專心監聽指令並執行下載) --------------------- */
-  let mut request_counter = 1;
-  let mut worker_handles = Vec::new();
+        // 設定排程頻率，例如每 1 秒要一個新的 Chunk
+        // 注意：Tokio 的 interval 第一次 tick() 會「立刻」觸發，剛好作為冷啟動！
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        
+        // 關鍵小細節：Tokio 的 interval 建立後，第一次 tick() 會「瞬間」觸發 (t=0)
+        // 因為我們已經要過 chunk 0 了，所以先把這「瞬間」的第一次消耗掉，
+        // 這樣下一次觸發才會是真正的 N 秒後。
+        interval.tick().await;
 
-  // 當 Scheduler 結束且 tx 被 Drop 時，rx.recv() 會回傳 None，迴圈自動結束
-  while let Some(target_track) = rx.recv().await {
-      info!("[Network] 📡 收到排程指令，準備向 Server 請求: {}", target_track);
+        loop {
+            tokio::select! {
+                msg = rx_trace.recv() => {
+                    match msg {
+                        Some(cam_pos) => {
+                            // 正常收到 Renderer 送來的視角
+                            if trace_window.len() >= window_size {
+                                trace_window.pop_front();
+                            }
+                            trace_window.push_back(cam_pos);
+                        }
+                        None => {
+                            // Renderer 已經結束迴圈並關閉通道
+                            info!("[Scheduler] 渲染引擎已畫完所有 User Trace，準備自動關閉系統！");
+                            break; 
+                        }
+                    } 
+                }
+                
+                _ = interval.tick() => {
+                    // 判斷是否還有檔案可以要
+                    if chunk_id < total_chunks {
+                        let target_track = format!("point_cloud_{}", chunk_id);
+                        
+                        if chunk_id == 0 {
+                            info!("[Scheduler] 觸發冷啟動！發送首個請求: {}", target_track);
+                        } else {
+                            info!("[Scheduler] 觸發定時排程！發送請求: {}", target_track);
+                        }
 
-      let request_id = request_counter; 
-      request_counter += 1;
-      
-      // 準備要搬進去獨立執行緒的變數 (因為要跨執行緒，需要 clone)
-      let conn_clone = connection.clone();
-      let ns = config.namespace.clone();
-      let priority = config.subscriber_priority;
-      let order = config.group_order;
-      let forward = config.forward;
+                        if tx_req.send(NetworkCommand::Subscribe {
+                            track_name: target_track,
+                            priority: 1,
+                        }).await.is_err() {
+                            break; 
+                        }
 
-      // 啟動一個全新的下載工人！主迴圈不會被卡住，直接去等下一個指令！
-      let handle = tokio::spawn(async move {
-          match subscribe_track(
-              &conn_clone, 
-              &ns, 
-              &target_track, 
-              request_id, 
-              priority, 
-              order, 
-              forward
-          ).await {Ok((layer_alias, layer_stream)) => {
-                  // 在這個獨立的執行緒裡慢慢等下載
-                  match receive_single_file(&conn_clone, layer_alias).await {
-                      Ok(payload) => {
-                          info!("[Network Worker] ✅ 成功下載 {}！大小: {} bytes", target_track, payload.len());
-                          // 把 u8 陣列變成你要的 f32 陣列格式！
-                          info!("[Network Worker] 🧠 正在記憶體中解析 PLY 格式...");
-                          if let Some((flat_buffer, num_points, _)) = parse_ply_from_memory(&payload) {
-                            info!("[Renderer 預備] 🎉 成功將 {} 解析為 {} 顆高斯球 (Buffer size: {})！", 
-                                  target_track, num_points, flat_buffer.len());
-                            
-                            // 🚀 這裡的 flat_buffer 就是你要的 Vec<f32> 格式了！
-                            // 接下來你就可以把它傳給負責繪圖的 Thread (例如 WGPU)
-                            
-                          } else {
-                            error!("[Renderer 預備] ❌ 解析 {} 失敗！資料格式可能錯誤。", target_track);
-                          }
-                      }
-                      Err(e) => error!("下載 {} 失敗: {:?}", target_track, e),
-                  }
-                  // 下載完主動關閉通道
-                  drop(layer_stream);
-                  info!("[Network Worker] 🗑️ 已主動關閉 {} 訂閱通道。", target_track);
-              }
-              Err(e) => error!("訂閱 {} 失敗: {:?}", target_track, e),
-          }
-      });
-      
-      // 記錄工人的追蹤碼
-      worker_handles.push(handle);
-  }
+                        chunk_id += 1;
+                    } else {
+                        // 當要完 0, 1, 2 之後，這裡每 3 秒會進來一次空轉
+                        // 為了避免洗版，你可以只用 debug!，或者乾脆什麼都不寫
+                        info!("[Scheduler] 閒置中，已索取所有可用的點雲，等待 Renderer 畫完...");
+                    }
+                }
+            }
+        }
+    });
 
-  info!("[Network] 🛑 Scheduler 已下班 (無新指令)，等待所有工人將下載任務完成...");
-  
-  // 等待所有工人執行緒結束
-  for handle in worker_handles {
-      let _ = handle.await;
-  }
+    // =========================================================
+    // Thread 3: 啟動 Render Thread (只管畫圖)
+    // =========================================================
+    thread::spawn(move || {
+        let frame_duration = Duration::from_secs_f32(1.0 / target_fps as f32);
 
-  info!("[Client] 🎉 所有點雲 Chunk 皆已安全接收完畢，完美結束連線！");
-  Ok(())
+        let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
+        // 初始化 GPU 記憶體 (挖好最大的 VRAM 空間)
+        unsafe { 
+            init_gpu_memory(max_total_points, floats_per_point);
+        }
+
+        // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
+        info!("[Render] 正在阻塞等待初始點雲 (等待 Scheduler 觸發網路下載)...");
+        // 這裡會卡死，直到 Network 收到 point_cloud_0 並送過來
+        if let Ok((init_buffer, num_points, fpp)) = rx_data.recv() {
+            info!("[Render] 收到初始點雲，上傳至 GPU ({} 點)...", num_points);
+            unsafe { update_gaussians_on_gpu(init_buffer.as_ptr(), num_points, fpp); }
+        }
+
+        // --- 階段 2: 30 FPS 即時渲染迴圈 ---
+        info!("[Render] 進入 30 FPS 即時渲染迴圈...");
+        for (frame_index, trace) in trace_list.iter().enumerate() {
+            let frame_start = Instant::now();
+
+            // A. 把當前視角丟給 Scheduler
+            let _ = tx_trace.send(trace.cam_pos);
+
+            // B. 檢查網路資料 (非阻塞，不卡渲染！)
+            while let Ok((new_buffer, num_points, fpp)) = rx_data.try_recv() {
+                info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點)...", num_points);
+                unsafe { update_gaussians_on_gpu(new_buffer.as_ptr(), num_points, fpp); }
+            }
+
+            // C. 執行 C++ 渲染
+            unsafe {
+                render_frame_with_camera(
+                    frame_index as i32, 
+                    rgb_buffer.as_mut_ptr(), 
+                    width as i32, height as i32,
+                    trace.view_matrix.as_ptr(), 
+                    trace.full_proj_matrix.as_ptr(), 
+                    trace.cam_pos.as_ptr(),
+                    trace.tan_fovx, trace.tan_fovy,
+                );
+            }
+
+            // 4. 丟給 Save Thread
+            let _ = tx_img.send((rgb_buffer.clone(), frame_index));
+
+            let elapsed = frame_start.elapsed();
+            if elapsed < frame_duration {
+                thread::sleep(frame_duration - elapsed);
+            }
+        }
+        unsafe { 
+            free_gpu_memory();
+        }
+        info!("[Render] 渲染迴圈結束！");
+    });
+    
+    // =========================================================
+    // Thread 4: 主迴圈：Network Engine (專心處理網路請求與任務管理)
+    // =========================================================
+    let mut request_counter = 1;
+    let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+
+    // 只要 Scheduler 或 Render 發送指令過來，這裡就會觸發
+    while let Some(command) = rx_req.recv().await {
+        match command {
+            NetworkCommand::Subscribe { track_name, priority } => {
+                info!("[Network Engine] 啟動下載任務: {}", track_name);
+                
+                let req_id = request_counter;
+                request_counter += 1;
+                
+                let conn_clone = connection.clone();
+                let ns = config.namespace.clone();
+                let tx_data_clone = tx_data.clone();
+                let track_clone = track_name.clone();
+                let order = config.group_order;
+                let forward = config.forward;
+
+                // 派一個 Worker 去處理網路下載
+                let handle = tokio::spawn(async move {
+                    match subscribe_track(
+                        &conn_clone, 
+                        &ns, 
+                        &track_clone, 
+                        req_id, 
+                        priority, 
+                        order, 
+                        forward
+                    ).await {Ok((layer_alias, stream)) => {
+                            match receive_single_file(&conn_clone, layer_alias).await {
+                                Ok(payload) => {
+                                    info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
+                                    if let Some((flat_buffer, num_points, fpp)) = parse_ply_from_memory(&payload) {
+                                        let _ = tx_data_clone.send((flat_buffer, num_points, fpp));
+                                    }
+                                }
+                                Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
+                            }
+                            drop(stream);
+                        }
+                        Err(e) => error!("訂閱 {} 失敗: {:?}", track_clone, e),
+                    }
+                });
+
+                active_tasks.insert(track_name, handle);
+            }
+            
+            NetworkCommand::Drop { track_name } => {
+                // 取出正在執行的任務並強制中止，釋放寶貴的網路頻寬！
+                if let Some(handle) = active_tasks.remove(&track_name) {
+                    info!("[Network Engine] 中止任務: {}", track_name);
+                    handle.abort(); 
+                }
+            }
+            NetworkCommand::UpdatePriority { track_name, priority } => {
+                info!("[Network Engine] 尚未實作 UpdatePriority: {} -> {}", track_name, priority);
+            }
+        }
+    }
+
+    // 等待殘餘的任務完成 (或被 abort 結束)
+    for (_, handle) in active_tasks {
+        let _ = handle.await;
+    }
+
+    // 等待存檔執行緒把 Channel 裡的圖片都消化完才准關機
+    info!("[Client] ⏳ 等待 Save Worker 將所有圖片存入硬碟...");
+    let _ = save_thread_handle.join();
+
+    info!("[Client] 所有任務皆已完成，優雅關閉連線！");
+    Ok(())
 }
 
 async fn receive_datagrams(

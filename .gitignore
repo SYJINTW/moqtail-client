@@ -238,3 +238,7 @@ target/
 
 ### Relay Logs ###
 relay.log.*
+
+### [YC] Additional ###
+# Ignore all exp files
+apps/client/output/*
