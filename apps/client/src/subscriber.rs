@@ -48,6 +48,8 @@ use std::io::Cursor;
 use tokio::sync::mpsc as tokio_mpsc;
 use std::sync::mpsc as std_mpsc;
 
+use minifb::{Key, Window, WindowOptions}; // For player
+
 // C++ FFI 函式宣告
 unsafe extern "C" {
     fn init_gpu_memory(max_points: usize, floats_per_point: usize);
@@ -640,22 +642,70 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     info!("[Client] 成功收到 Metadata！");
     drop(meta_stream);
     
+    // // =========================================================
+    // // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
+    // // =========================================================
+    // let save_thread_handle = thread::spawn(move || {
+    //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+    //         let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
+    //         let _ = image::save_buffer(
+    //             &file_name, 
+    //             &rgb_buffer, 
+    //             width as u32, 
+    //             height as u32, 
+    //             image::ColorType::Rgb8
+    //         ).unwrap();
+    //         info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+    //     }
+    //     info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
+    // });
+
     // =========================================================
-    // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
+    // Updated Thread 1: 啟動 Player (即時顯示渲染結果)
     // =========================================================
-    let save_thread_handle = thread::spawn(move || {
+    let player_thread_handle = thread::spawn(move || {
+        let width = 800;
+        let height = 800;
+        
+        // 1. 建立視窗
+        let mut window = Window::new(
+            "3DGS Streaming Player - MOQtail",
+            width,
+            height,
+            WindowOptions::default(),
+        ).expect("無法開啟播放器視窗！");
+
+        // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
+        window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
+
+        // minifb 需要的格式是 ARGB 的 u32 陣列
+        let mut window_buffer = vec![0u32; width * height];
+
+        // 2. 持續接收渲染好的 RGB 畫面並播放
         while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-            let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
-            let _ = image::save_buffer(
-                &file_name, 
-                &rgb_buffer, 
-                width as u32, 
-                height as u32, 
-                image::ColorType::Rgb8
-            ).unwrap();
-            info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+            // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
+            if !window.is_open() || window.is_key_down(Key::Escape) {
+                info!("[Player] 🛑 視窗被關閉，停止播放。");
+                break;
+            }
+
+            // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
+            for i in 0..(width * height) {
+                let r = rgb_buffer[i * 3] as u32;
+                let g = rgb_buffer[i * 3 + 1] as u32;
+                let b = rgb_buffer[i * 3 + 2] as u32;
+                // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
+                window_buffer[i] = (r << 16) | (g << 8) | b;
+            }
+
+            // 更新視窗畫面
+            window.update_with_buffer(&window_buffer, width, height).unwrap();
+            
+            // 可以選擇印出目前幀數 (不想洗版可以註解掉)
+            // info!("[Player] 📺 播放 Frame {}", frame_index);
         }
-        info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
+        
+        info!("[Player] 🎉 播放器安全下班！");
     });
 
     // =========================================================
@@ -876,7 +926,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     // 等待存檔執行緒把 Channel 裡的圖片都消化完才准關機
     info!("[Client] ⏳ 等待 Save Worker 將所有圖片存入硬碟...");
-    let _ = save_thread_handle.join();
+    
+    // let _ = save_thread_handle.join();
+    let _ = player_thread_handle.join();
 
     info!("[Client] 所有任務皆已完成，優雅關閉連線！");
     Ok(())
