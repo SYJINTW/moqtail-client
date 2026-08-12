@@ -211,4 +211,8 @@ pub struct Cli {
   /// Joining FETCH type (subscribe + --joining-fetch only)
   #[arg(long, value_enum, default_value = "relative")]
   pub joining_type: CliJoiningType,
+
+  // [YC] add: window player
+  #[arg(long, help = "啟動即時視窗播放模式 (Window Player)")]
+  pub window: bool,
 }

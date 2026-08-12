@@ -47,6 +47,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use tokio::sync::mpsc as tokio_mpsc;
 use std::sync::mpsc as std_mpsc;
+use serde_json;
+
+// Scheduler
+use crate::scheduler::my_custom_scheduler;
 
 use minifb::{Key, Window, WindowOptions}; // For player
 
@@ -67,6 +71,74 @@ unsafe extern "C" {
         tan_fovy: f32,
     );
     fn free_gpu_memory();
+
+    // Mesh part
+    // 將解析好的 Mesh 資料上傳到 GPU 記憶體
+    fn load_mesh_to_gpu(
+        verts: *const f32, 
+        colors: *const f32, 
+        faces: *const i32, 
+        num_verts: usize, 
+        num_faces: usize
+    );
+    
+    // 執行 Mesh 渲染，並將 RGB 和 Depth 寫入準備好的 Buffer
+    fn render_mesh_gbuffer(
+        width: i32, 
+        height: i32,
+        view_matrix: *const f32,
+        proj_matrix: *const f32,
+        out_rgb_buffer: *mut u8,     // 對應 bg_color
+        out_depth_buffer: *mut f32   // 對應 bg_depth (Z-Buffer)
+    );
+    
+    // 釋放 Mesh 佔用的 GPU 記憶體
+    fn free_mesh_gpu_memory();
+}
+
+// =========================================================
+// Metadata Parser
+// =========================================================
+#[derive(Deserialize, Debug, Clone)]
+pub struct SceneMetadata {
+    pub scene_id: String,
+    pub version: String,
+    pub global_bounding_box: BoundingBox,
+    pub total_tiles: usize,
+    pub tiles: Vec<TileInfo>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct BoundingBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct TileInfo {
+    pub tile_id: String,           
+    pub bounding_box: BoundingBox, 
+    pub layers: Vec<LayerInfo>,
+}
+
+// 🌟 新增這個 Enum 來嚴格定義支援的 3D 格式
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub enum LayerFormat {
+    PointCloud,
+    Mesh,
+    Gaussian,
+    LMGMesh,
+    LMGGaussian
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct LayerInfo {
+    pub layer_id: u32,
+    pub track_name: String,       // MOQ 實際訂閱用的 Track 名稱
+    pub format: LayerFormat,
+    pub dependency: Vec<u32>,     // 依賴的層級
+    pub num_points: usize,        // 點雲數量 (預先分配 GPU 記憶體用)
+    pub size_bytes: usize,        // 檔案大小 (Scheduler 計算頻寬用)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -140,6 +212,79 @@ impl PropertyAccess for GaussianPoint {
             }
         }
     }
+}
+
+
+// =========================================================
+// Mesh
+// =========================================================
+#[derive(Debug, Default)]
+struct MeshFace {
+    vertex_indices: Vec<i32>,
+}
+
+impl PropertyAccess for MeshFace {
+    fn new() -> Self {
+        MeshFace::default()
+    }
+    fn set_property(&mut self, key: String, property: Property) {
+        if key == "vertex_indices" || key == "vertex_index" {
+            if let Property::ListInt(indices) = property {
+                self.vertex_indices = indices;
+            }
+        }
+    }
+}
+
+fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec<i32>)> {
+    let mut cursor = std::io::Cursor::new(payload);
+    
+    // 建立一個能同時解析 GaussianPoint 和 MeshFace 的 Parser
+    let mut p = ply_rs::parser::Parser::<GaussianPoint>::new();
+    let face_parser = ply_rs::parser::Parser::<MeshFace>::new();
+    
+    let ply = p.read_ply(&mut cursor).ok()?;
+    
+    let mut verts = Vec::new();
+    let mut colors = Vec::new();
+    let mut faces = Vec::new();
+
+    // 1. 讀取頂點與顏色 (假設 Mesh 的顏色存在 f_dc 或是 x,y,z 後面的 r,g,b)
+    if let Some(vertices) = ply.payload.get("vertex") {
+        for point in vertices {
+            verts.push(point.x);
+            verts.push(point.y);
+            verts.push(point.z);
+            
+            // 根據你的 Mesh 格式，顏色可能是 f_dc_0 或是額外的 red, green, blue 屬性
+            // 這裡假設我們用原本的 f_dc (需視你的資料而定，也可以預設填 0.7 灰色)
+            colors.push(point.f_dc_0);
+            colors.push(point.f_dc_1);
+            colors.push(point.f_dc_2);
+        }
+    }
+
+    // 2. 讀取三角形面片 (Faces)
+    // 注意：讀取 face 時需要重新 parse，因為 ply-rs 需要針對不同的 element 使用不同的 Parser
+    let mut cursor_face = std::io::Cursor::new(payload);
+    if let Ok(ply_faces) = face_parser.read_ply(&mut cursor_face) {
+        if let Some(face_elements) = ply_faces.payload.get("face") {
+            for face in face_elements {
+                // 確保它是三角形 (3個頂點)
+                if face.vertex_indices.len() == 3 {
+                    faces.push(face.vertex_indices[0]);
+                    faces.push(face.vertex_indices[1]);
+                    faces.push(face.vertex_indices[2]);
+                }
+            }
+        }
+    }
+
+    if verts.is_empty() || faces.is_empty() {
+        return None;
+    }
+
+    Some((verts, colors, faces))
 }
 
 // =========================================================
@@ -445,6 +590,7 @@ pub struct SubscribeConfig {
   pub joining_start: u64,
   pub joining_type: FetchType,
   pub update_forward_after: u64,
+  pub window: bool // [YC] add: view directly or save as images
 }
 
 /// Issue a Joining FETCH referencing an existing subscription and log the
@@ -593,7 +739,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let floats_per_point = 59;
 
     // User Traces
-    let trace_path = "/home/syjintw/Desktop/dataset/nerf_synthetic/hotdog/transforms_train.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/nerf_synthetic/hotdog/transforms_train.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
@@ -622,9 +769,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
 
-    // // 讓 Render Thread 也能在冷啟動時發送一次請求，所以 Clone 一份 tx_req
-    // let tx_req_for_render = tx_req.clone();
-
     // =========================================================
     // 請求 Metadata (同步等待)
     // =========================================================
@@ -639,159 +783,143 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         config.forward,
     ).await?;
     let meta_payload = receive_single_file(&connection, meta_alias).await?;
-    info!("[Client] 成功收到 Metadata！");
     drop(meta_stream);
     
-    // // =========================================================
-    // // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
-    // // =========================================================
-    // let save_thread_handle = thread::spawn(move || {
-    //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-    //         let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
-    //         let _ = image::save_buffer(
-    //             &file_name, 
-    //             &rgb_buffer, 
-    //             width as u32, 
-    //             height as u32, 
-    //             image::ColorType::Rgb8
-    //         ).unwrap();
-    //         info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
-    //     }
-    //     info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
-    // });
+    info!("[Client] 成功收到 Metadata 字節 (大小: {} bytes)，準備解析...", meta_payload.len());
 
+    // 將 JSON 字節解析為 Rust 結構體
+    let scene_metadata = match serde_json::from_slice::<SceneMetadata>(&meta_payload) {
+      Ok(meta) => {
+        info!("[Client] 成功解析 Metadata！場景: {}, 總 Tile 數: {}", meta.scene_id, meta.total_tiles);
+        meta
+      }
+      Err(e) => {
+        error!("[Client] 解析 Metadata 失敗，JSON 格式可能不符: {:?}", e);
+        // 由於 Metadata 是整個系統的命脈，解析失敗應該直接中斷連線
+        return Err(anyhow::anyhow!("Metadata parsing failed: {}", e));
+      }
+    };
+    
     // =========================================================
-    // Updated Thread 1: 啟動 Player (即時顯示渲染結果)
+    // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
     // =========================================================
-    let player_thread_handle = thread::spawn(move || {
-        let width = 800;
-        let height = 800;
-        
-        // 1. 建立視窗
-        let mut window = Window::new(
-            "3DGS Streaming Player - MOQtail",
-            width,
-            height,
-            WindowOptions::default(),
-        ).expect("無法開啟播放器視窗！");
-
-        // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
-        window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
-
-        // minifb 需要的格式是 ARGB 的 u32 陣列
-        let mut window_buffer = vec![0u32; width * height];
-
-        // 2. 持續接收渲染好的 RGB 畫面並播放
-        while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-            // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
-            if !window.is_open() || window.is_key_down(Key::Escape) {
-                info!("[Player] 🛑 視窗被關閉，停止播放。");
-                break;
-            }
-
-            // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
-            for i in 0..(width * height) {
-                let r = rgb_buffer[i * 3] as u32;
-                let g = rgb_buffer[i * 3 + 1] as u32;
-                let b = rgb_buffer[i * 3 + 2] as u32;
-                // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
-                window_buffer[i] = (r << 16) | (g << 8) | b;
-            }
-
-            // 更新視窗畫面
-            window.update_with_buffer(&window_buffer, width, height).unwrap();
+    let output_thread_handle = if config.window {
+        info!("[Client] 啟動 Window Player 模式...");
+        thread::spawn(move || {
+            let width = 800;
+            let height = 800;
             
-            // 可以選擇印出目前幀數 (不想洗版可以註解掉)
-            // info!("[Player] 📺 播放 Frame {}", frame_index);
-        }
+            // 1. 建立視窗
+            let mut window = Window::new(
+                "3DGS Streaming Player - MOQtail",
+                width,
+                height,
+                WindowOptions::default(),
+            ).expect("無法開啟播放器視窗！");
+
+            // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
+            window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
+
+            // minifb 需要的格式是 ARGB 的 u32 陣列
+            let mut window_buffer = vec![0u32; width * height];
+
+            // 2. 持續接收渲染好的 RGB 畫面並播放
+            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+                // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
+                if !window.is_open() || window.is_key_down(Key::Escape) {
+                    info!("[Player] 🛑 視窗被關閉，停止播放。");
+                    break;
+                }
+
+                // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
+                for i in 0..(width * height) {
+                    let r = rgb_buffer[i * 3] as u32;
+                    let g = rgb_buffer[i * 3 + 1] as u32;
+                    let b = rgb_buffer[i * 3 + 2] as u32;
+                    // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
+                    window_buffer[i] = (r << 16) | (g << 8) | b;
+                }
+
+                // 更新視窗畫面
+                window.update_with_buffer(&window_buffer, width, height).unwrap();
+                
+                // 可以選擇印出目前幀數 (不想洗版可以註解掉)
+                // info!("[Player] 📺 播放 Frame {}", frame_index);
+            }
+            
+            info!("[Player] 播放器安全下班！");
+        })
+    } else {
+        info!("[Client] 啟動 Save to File 模式...");
+        thread::spawn(move || {
+            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+                let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
+                let _ = image::save_buffer(
+                    &file_name, 
+                    &rgb_buffer, 
+                    width as u32, 
+                    height as u32, 
+                    image::ColorType::Rgb8
+                ).unwrap();
+                info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+            }
+            info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
+        })
+    };
+
+    // // =========================================================
+    // // Updated Thread 1: 啟動 Player (即時顯示渲染結果)
+    // // =========================================================
+    // let player_thread_handle = thread::spawn(move || {
+    //     let width = 800;
+    //     let height = 800;
         
-        info!("[Player] 🎉 播放器安全下班！");
-    });
+    //     // 1. 建立視窗
+    //     let mut window = Window::new(
+    //         "3DGS Streaming Player - MOQtail",
+    //         width,
+    //         height,
+    //         WindowOptions::default(),
+    //     ).expect("無法開啟播放器視窗！");
+
+    //     // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
+    //     window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
+
+    //     // minifb 需要的格式是 ARGB 的 u32 陣列
+    //     let mut window_buffer = vec![0u32; width * height];
+
+    //     // 2. 持續接收渲染好的 RGB 畫面並播放
+    //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+    //         // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
+    //         if !window.is_open() || window.is_key_down(Key::Escape) {
+    //             info!("[Player] 🛑 視窗被關閉，停止播放。");
+    //             break;
+    //         }
+
+    //         // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
+    //         for i in 0..(width * height) {
+    //             let r = rgb_buffer[i * 3] as u32;
+    //             let g = rgb_buffer[i * 3 + 1] as u32;
+    //             let b = rgb_buffer[i * 3 + 2] as u32;
+    //             // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
+    //             window_buffer[i] = (r << 16) | (g << 8) | b;
+    //         }
+
+    //         // 更新視窗畫面
+    //         window.update_with_buffer(&window_buffer, width, height).unwrap();
+            
+    //         // 可以選擇印出目前幀數 (不想洗版可以註解掉)
+    //         // info!("[Player] 📺 播放 Frame {}", frame_index);
+    //     }
+        
+    //     info!("[Player] 🎉 播放器安全下班！");
+    // });
 
     // =========================================================
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     tokio::spawn(async move {
-        let mut trace_window = VecDeque::new();
-        let mut chunk_id = 0;
-        let total_chunks = 3; // 設定你目前擁有的 Point Cloud 數量
-
-        // 1：手動發出冷啟動請求 (point_cloud_0)
-        let target_track = format!("point_cloud_{}", chunk_id);
-        info!("[Scheduler] 觸發冷啟動！發送首個請求: {}", target_track);
-        if tx_req.send(NetworkCommand::Subscribe {
-            track_name: target_track,
-            priority: 1,
-        }).await.is_err() {
-            return; // 網路通道異常，退出
-        }
-        chunk_id += 1; // 接下來要從 1 開始要
-
-        // 2：原地等待 Renderer 完成冷啟動
-        info!("[Scheduler] 等待 Renderer 下載完成並開始畫第一幀...");
-        if let Some(first_cam_pos) = rx_trace.recv().await {
-            trace_window.push_back(first_cam_pos);
-            info!("[Scheduler] 收到 Renderer 起跑訊號！正式啟動排程計時器！");
-        } else {
-            // Renderer 還沒跑就死掉了 (通道關閉)
-            return;
-        }
-
-        // 設定排程頻率，例如每 1 秒要一個新的 Chunk
-        // 注意：Tokio 的 interval 第一次 tick() 會「立刻」觸發，剛好作為冷啟動！
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        
-        // 關鍵小細節：Tokio 的 interval 建立後，第一次 tick() 會「瞬間」觸發 (t=0)
-        // 因為我們已經要過 chunk 0 了，所以先把這「瞬間」的第一次消耗掉，
-        // 這樣下一次觸發才會是真正的 N 秒後。
-        interval.tick().await;
-
-        loop {
-            tokio::select! {
-                msg = rx_trace.recv() => {
-                    match msg {
-                        Some(cam_pos) => {
-                            // 正常收到 Renderer 送來的視角
-                            if trace_window.len() >= window_size {
-                                trace_window.pop_front();
-                            }
-                            trace_window.push_back(cam_pos);
-                        }
-                        None => {
-                            // Renderer 已經結束迴圈並關閉通道
-                            info!("[Scheduler] 渲染引擎已畫完所有 User Trace，準備自動關閉系統！");
-                            break; 
-                        }
-                    } 
-                }
-                
-                _ = interval.tick() => {
-                    // 判斷是否還有檔案可以要
-                    if chunk_id < total_chunks {
-                        let target_track = format!("point_cloud_{}", chunk_id);
-                        
-                        if chunk_id == 0 {
-                            info!("[Scheduler] 觸發冷啟動！發送首個請求: {}", target_track);
-                        } else {
-                            info!("[Scheduler] 觸發定時排程！發送請求: {}", target_track);
-                        }
-
-                        if tx_req.send(NetworkCommand::Subscribe {
-                            track_name: target_track,
-                            priority: 1,
-                        }).await.is_err() {
-                            break; 
-                        }
-
-                        chunk_id += 1;
-                    } else {
-                        // 當要完 0, 1, 2 之後，這裡每 3 秒會進來一次空轉
-                        // 為了避免洗版，你可以只用 debug!，或者乾脆什麼都不寫
-                        info!("[Scheduler] 閒置中，已索取所有可用的點雲，等待 Renderer 畫完...");
-                    }
-                }
-            }
-        }
+        my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
     });
 
     // =========================================================
@@ -927,8 +1055,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // 等待存檔執行緒把 Channel 裡的圖片都消化完才准關機
     info!("[Client] ⏳ 等待 Save Worker 將所有圖片存入硬碟...");
     
-    // let _ = save_thread_handle.join();
-    let _ = player_thread_handle.join();
+    let _ = output_thread_handle.join();
+    // let _ = player_thread_handle.join();
 
     info!("[Client] 所有任務皆已完成，優雅關閉連線！");
     Ok(())
