@@ -19,6 +19,7 @@ mod publisher;
 mod stats;
 mod subscriber;
 mod utils;
+mod scheduler; // 告訴編譯器把 scheduler.rs 納入編譯清單
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -92,6 +93,7 @@ async fn main() -> Result<(), anyhow::Error> {
         joining_start: cli.joining_start,
         joining_type: cli.joining_type.into(),
         update_forward_after: cli.update_forward_after,
+        window: cli.window, // [YC] add
       };
       subscriber::run(moq_conn, config).await
     }
