@@ -52,6 +52,9 @@ use serde_json;
 // Scheduler
 use crate::scheduler::my_custom_scheduler;
 
+// Mesh rendering (wgpu)
+use crate::mesh_renderer::MeshRenderer;
+
 use minifb::{Key, Window, WindowOptions}; // For player
 
 // C++ FFI 函式宣告
@@ -71,29 +74,6 @@ unsafe extern "C" {
         tan_fovy: f32,
     );
     fn free_gpu_memory();
-
-    // Mesh part
-    // 將解析好的 Mesh 資料上傳到 GPU 記憶體
-    fn load_mesh_to_gpu(
-        verts: *const f32, 
-        colors: *const f32, 
-        faces: *const i32, 
-        num_verts: usize, 
-        num_faces: usize
-    );
-    
-    // 執行 Mesh 渲染，並將 RGB 和 Depth 寫入準備好的 Buffer
-    fn render_mesh_gbuffer(
-        width: i32, 
-        height: i32,
-        view_matrix: *const f32,
-        proj_matrix: *const f32,
-        out_rgb_buffer: *mut u8,     // 對應 bg_color
-        out_depth_buffer: *mut f32   // 對應 bg_depth (Z-Buffer)
-    );
-    
-    // 釋放 Mesh 佔用的 GPU 記憶體
-    fn free_mesh_gpu_memory();
 }
 
 // =========================================================
@@ -155,6 +135,7 @@ struct GaussianPoint {
     rot_0: f32, rot_1: f32, rot_2: f32, rot_3: f32,
     // 增加一個長度為 45 的 f32 陣列來儲存 f_rest_0 到 f_rest_44
     f_rest: [f32; 45],
+    r: f32, g: f32, b: f32, // 新增這三個，用來接標準 Mesh 的 RGB
 }
 
 impl Default for GaussianPoint {
@@ -166,6 +147,7 @@ impl Default for GaussianPoint {
             scale_0: 0.0, scale_1: 0.0, scale_2: 0.0,
             rot_0: 0.0, rot_1: 0.0, rot_2: 0.0, rot_3: 0.0,
             f_rest: [0.0; 45], // 直接將 45 個元素全部初始化為 0.0
+            r: -1.0, g: -1.0, b: -1.0, // 初始化為 -1，代表「沒讀到標準顏色」
         }
     }
 }
@@ -177,46 +159,42 @@ impl PropertyAccess for GaussianPoint {
     }
 
     fn set_property(&mut self, key: String, property: Property) {
-        // PLY 檔案裡的屬性通常是 f32 (在 ply-rs 裡稱為 Float)
-        if let Property::Float(v) = property {
-            match key.as_str() {
-                "x" => self.x = v,
-                "y" => self.y = v,
-                "z" => self.z = v,
-                "f_dc_0" => self.f_dc_0 = v,
-                "f_dc_1" => self.f_dc_1 = v,
-                "f_dc_2" => self.f_dc_2 = v,
-                "opacity" => self.opacity = v,
-                "scale_0" => self.scale_0 = v,
-                "scale_1" => self.scale_1 = v,
-                "scale_2" => self.scale_2 = v,
-                "rot_0" => self.rot_0 = v,
-                "rot_1" => self.rot_1 = v,
-                "rot_2" => self.rot_2 = v,
-                "rot_3" => self.rot_3 = v,
-                _ => {
-                    // 如果屬性名稱以 "f_rest_" 開頭
-                    if key.starts_with("f_rest_") {
-                        // 擷取 "_" 後面的數字部分
-                        if let Some(index_str) = key.strip_prefix("f_rest_") {
-                            // 將字串轉為 usize 數字
-                            if let Ok(index) = index_str.parse::<usize>() {
-                                // 確保索引不會超出陣列邊界 (0 ~ 44)
-                                if index < 45 {
-                                    self.f_rest[index] = v;
+        match property {
+            Property::Float(v) => {
+                match key.as_str() {
+                    "x" => self.x = v, "y" => self.y = v, "z" => self.z = v,
+                    "f_dc_0" => self.f_dc_0 = v, "f_dc_1" => self.f_dc_1 = v, "f_dc_2" => self.f_dc_2 = v,
+                    "red" => self.r = v / 255.0, "green" => self.g = v / 255.0, "blue" => self.b = v / 255.0, // 有些 Mesh 是存 float
+                    "opacity" => self.opacity = v,
+                    "scale_0" => self.scale_0 = v, "scale_1" => self.scale_1 = v, "scale_2" => self.scale_2 = v,
+                    "rot_0" => self.rot_0 = v, "rot_1" => self.rot_1 = v, "rot_2" => self.rot_2 = v, "rot_3" => self.rot_3 = v,
+                    _ => {
+                        if key.starts_with("f_rest_") {
+                            if let Some(index_str) = key.strip_prefix("f_rest_") {
+                                if let Ok(index) = index_str.parse::<usize>() {
+                                    if index < 45 { self.f_rest[index] = v; }
                                 }
                             }
                         }
                     }
                 }
-            }
+            },
+            Property::UChar(v) => {
+                // 🌟 標準 Mesh 的顏色通常存在這裡 (0~255)
+                match key.as_str() {
+                    "red" => self.r = v as f32 / 255.0,
+                    "green" => self.g = v as f32 / 255.0,
+                    "blue" => self.b = v as f32 / 255.0,
+                    _ => {}
+                }
+            },
+            _ => {}
         }
     }
 }
 
-
 // =========================================================
-// Mesh
+// Mesh 解析器
 // =========================================================
 #[derive(Debug, Default)]
 struct MeshFace {
@@ -224,9 +202,7 @@ struct MeshFace {
 }
 
 impl PropertyAccess for MeshFace {
-    fn new() -> Self {
-        MeshFace::default()
-    }
+    fn new() -> Self { MeshFace::default() }
     fn set_property(&mut self, key: String, property: Property) {
         if key == "vertex_indices" || key == "vertex_index" {
             if let Property::ListInt(indices) = property {
@@ -238,39 +214,38 @@ impl PropertyAccess for MeshFace {
 
 fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec<i32>)> {
     let mut cursor = std::io::Cursor::new(payload);
-    
-    // 建立一個能同時解析 GaussianPoint 和 MeshFace 的 Parser
-    let mut p = ply_rs::parser::Parser::<GaussianPoint>::new();
+    let p = ply_rs::parser::Parser::<GaussianPoint>::new();
     let face_parser = ply_rs::parser::Parser::<MeshFace>::new();
     
     let ply = p.read_ply(&mut cursor).ok()?;
-    
     let mut verts = Vec::new();
     let mut colors = Vec::new();
     let mut faces = Vec::new();
 
-    // 1. 讀取頂點與顏色 (假設 Mesh 的顏色存在 f_dc 或是 x,y,z 後面的 r,g,b)
     if let Some(vertices) = ply.payload.get("vertex") {
         for point in vertices {
-            verts.push(point.x);
-            verts.push(point.y);
-            verts.push(point.z);
-            
-            // 根據你的 Mesh 格式，顏色可能是 f_dc_0 或是額外的 red, green, blue 屬性
-            // 這裡假設我們用原本的 f_dc (需視你的資料而定，也可以預設填 0.7 灰色)
-            colors.push(point.f_dc_0);
-            colors.push(point.f_dc_1);
-            colors.push(point.f_dc_2);
+            verts.push(point.x); verts.push(point.y); verts.push(point.z);
+            // 🌟 智慧判斷顏色來源
+            if point.r >= 0.0 {
+                // 情況 A：這是一個標準 Mesh (讀到了 red, green, blue)
+                colors.push(point.r);
+                colors.push(point.g);
+                colors.push(point.b);
+            } else {
+                // 情況 B：這是一個 3DGS 產生的 Mesh，只有 f_dc_0
+                // 將 3DGS 球諧函數 (SH) 的直流分量轉換回正常 RGB 色彩
+                let sh_c0 = 0.28209479177387814;
+                colors.push((point.f_dc_0 * sh_c0 + 0.5).clamp(0.0, 1.0));
+                colors.push((point.f_dc_1 * sh_c0 + 0.5).clamp(0.0, 1.0));
+                colors.push((point.f_dc_2 * sh_c0 + 0.5).clamp(0.0, 1.0));
+            }
         }
     }
 
-    // 2. 讀取三角形面片 (Faces)
-    // 注意：讀取 face 時需要重新 parse，因為 ply-rs 需要針對不同的 element 使用不同的 Parser
     let mut cursor_face = std::io::Cursor::new(payload);
     if let Ok(ply_faces) = face_parser.read_ply(&mut cursor_face) {
         if let Some(face_elements) = ply_faces.payload.get("face") {
             for face in face_elements {
-                // 確保它是三角形 (3個頂點)
                 if face.vertex_indices.len() == 3 {
                     faces.push(face.vertex_indices[0]);
                     faces.push(face.vertex_indices[1]);
@@ -280,10 +255,7 @@ fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec
         }
     }
 
-    if verts.is_empty() || faces.is_empty() {
-        return None;
-    }
-
+    if verts.is_empty() || faces.is_empty() { return None; }
     Some((verts, colors, faces))
 }
 
@@ -763,9 +735,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // [通道 A] Scheduler -> Network Engine (下指令)
     let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
     // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲)
-    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize)>();
+    // let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize)>();
+    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, Vec<f32>, Vec<i32>)>();
     // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer)
-    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, usize)>();
+    // let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, usize)>();
+    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, Vec<f32>, usize)>();
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
 
@@ -824,7 +798,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             let mut window_buffer = vec![0u32; width * height];
 
             // 2. 持續接收渲染好的 RGB 畫面並播放
-            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+            while let Ok((rgb_buffer, _depth_buffer, frame_index)) = rx_img.recv() {
                 // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
                 if !window.is_open() || window.is_key_down(Key::Escape) {
                     info!("[Player] 🛑 視窗被關閉，停止播放。");
@@ -850,70 +824,42 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             info!("[Player] 播放器安全下班！");
         })
     } else {
+        // info!("[Client] 啟動 Save to File 模式...");
+        // thread::spawn(move || {
+        //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+        //         let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
+        //         let _ = image::save_buffer(
+        //             &file_name, 
+        //             &rgb_buffer, 
+        //             width as u32, 
+        //             height as u32, 
+        //             image::ColorType::Rgb8
+        //         ).unwrap();
+        //         info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+        //     }
+        //     info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
+        // })
         info!("[Client] 啟動 Save to File 模式...");
         thread::spawn(move || {
-            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-                let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
-                let _ = image::save_buffer(
-                    &file_name, 
-                    &rgb_buffer, 
-                    width as u32, 
-                    height as u32, 
-                    image::ColorType::Rgb8
-                ).unwrap();
-                info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+            while let Ok((rgb_buffer, depth_buffer, frame_index)) = rx_img.recv() {
+                // 1. 存 RGB 圖片
+                let rgb_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_rgb_{:04}.png", frame_index);
+                let _ = image::save_buffer(&rgb_name, &rgb_buffer, width as u32, height as u32, image::ColorType::Rgb8).unwrap();
+                // 2. 存 Depth 圖片 (將 0.0~1.0 的 f32 轉換為 0~255 的 u8 灰階)
+                let mut depth_u8 = Vec::with_capacity(width * height);
+                for &d in depth_buffer.iter() {
+                    // 通常越近的值越小(0.0)，越遠越大(1.0)，這裡轉成 u8
+                    let pixel_val = (d.clamp(0.0, 1.0) * 255.0) as u8;
+                    depth_u8.push(pixel_val);
+                }
+                let depth_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_depth_{:04}.png", frame_index);
+                // 注意：深度圖是單通道灰階，所以用 L8
+                let _ = image::save_buffer(&depth_name, &depth_u8, width as u32, height as u32, image::ColorType::L8).unwrap();
+                info!("[Save Worker] Frame {} 已成功寫入 RGB 與 Depth 圖片。", frame_index);
             }
             info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
         })
     };
-
-    // // =========================================================
-    // // Updated Thread 1: 啟動 Player (即時顯示渲染結果)
-    // // =========================================================
-    // let player_thread_handle = thread::spawn(move || {
-    //     let width = 800;
-    //     let height = 800;
-        
-    //     // 1. 建立視窗
-    //     let mut window = Window::new(
-    //         "3DGS Streaming Player - MOQtail",
-    //         width,
-    //         height,
-    //         WindowOptions::default(),
-    //     ).expect("無法開啟播放器視窗！");
-
-    //     // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
-    //     window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
-
-    //     // minifb 需要的格式是 ARGB 的 u32 陣列
-    //     let mut window_buffer = vec![0u32; width * height];
-
-    //     // 2. 持續接收渲染好的 RGB 畫面並播放
-    //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-    //         // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
-    //         if !window.is_open() || window.is_key_down(Key::Escape) {
-    //             info!("[Player] 🛑 視窗被關閉，停止播放。");
-    //             break;
-    //         }
-
-    //         // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
-    //         for i in 0..(width * height) {
-    //             let r = rgb_buffer[i * 3] as u32;
-    //             let g = rgb_buffer[i * 3 + 1] as u32;
-    //             let b = rgb_buffer[i * 3 + 2] as u32;
-    //             // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
-    //             window_buffer[i] = (r << 16) | (g << 8) | b;
-    //         }
-
-    //         // 更新視窗畫面
-    //         window.update_with_buffer(&window_buffer, width, height).unwrap();
-            
-    //         // 可以選擇印出目前幀數 (不想洗版可以註解掉)
-    //         // info!("[Player] 📺 播放 Frame {}", frame_index);
-    //     }
-        
-    //     info!("[Player] 🎉 播放器安全下班！");
-    // });
 
     // =========================================================
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
@@ -925,64 +871,107 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     // Thread 3: 啟動 Render Thread (只管畫圖)
     // =========================================================
+    // thread::spawn(move || {
+    //     let frame_duration = Duration::from_secs_f32(1.0 / target_fps as f32);
+
+    //     let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
+    //     // 初始化 GPU 記憶體 (挖好最大的 VRAM 空間)
+    //     unsafe { 
+    //         init_gpu_memory(max_total_points, floats_per_point);
+    //     }
+
+    //     // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
+    //     info!("[Render] 正在阻塞等待初始點雲 (等待 Scheduler 觸發網路下載)...");
+    //     // 這裡會卡死，直到 Network 收到 point_cloud_0 並送過來
+    //     if let Ok((init_buffer, num_points, fpp)) = rx_data.recv() {
+    //         info!("[Render] 收到初始點雲，上傳至 GPU ({} 點)...", num_points);
+    //         unsafe { update_gaussians_on_gpu(init_buffer.as_ptr(), num_points, fpp); }
+    //     }
+
+    //     // --- 階段 2: 30 FPS 即時渲染迴圈 ---
+    //     info!("[Render] 進入 30 FPS 即時渲染迴圈...");
+    //     for (frame_index, trace) in trace_list.iter().enumerate() {
+    //         let frame_start = Instant::now();
+
+    //         // A. 把當前視角丟給 Scheduler
+    //         let _ = tx_trace.send(trace.cam_pos);
+
+    //         // B. 檢查網路資料 (非阻塞，不卡渲染！)
+    //         while let Ok((new_buffer, num_points, fpp)) = rx_data.try_recv() {
+    //             info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點)...", num_points);
+    //             unsafe { update_gaussians_on_gpu(new_buffer.as_ptr(), num_points, fpp); }
+    //         }
+
+    //         // C. 執行 C++ 渲染
+    //         unsafe {
+    //             render_frame_with_camera(
+    //                 frame_index as i32, 
+    //                 rgb_buffer.as_mut_ptr(), 
+    //                 width as i32, height as i32,
+    //                 trace.view_matrix.as_ptr(), 
+    //                 trace.full_proj_matrix.as_ptr(), 
+    //                 trace.cam_pos.as_ptr(),
+    //                 trace.tan_fovx, trace.tan_fovy,
+    //             );
+    //         }
+            
+    //         // 4. 丟給 Save Thread
+    //         let _ = tx_img.send((rgb_buffer.clone(), frame_index));
+
+    //         let elapsed = frame_start.elapsed();
+    //         if elapsed < frame_duration {
+    //             thread::sleep(frame_duration - elapsed);
+    //         }
+    //     }
+    //     unsafe { 
+    //         free_gpu_memory();
+    //     }
+    //     info!("[Render] 渲染迴圈結束！");
+    // });
+    
+    // =========================================================
+    // Thread 3: 啟動 Render Thread (純 Rust wgpu 渲染！)
+    // =========================================================
     thread::spawn(move || {
         let frame_duration = Duration::from_secs_f32(1.0 / target_fps as f32);
 
-        let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
-        // 初始化 GPU 記憶體 (挖好最大的 VRAM 空間)
-        unsafe { 
-            init_gpu_memory(max_total_points, floats_per_point);
+        // 🌟 初始化 wgpu 渲染器 (阻塞等待非同步完成)
+        let mut renderer = pollster::block_on(MeshRenderer::new(width as u32, height as u32));
+
+        info!("[Render] 正在阻塞等待初始點雲...");
+        // 🌟 接收到 Mesh 資料，上傳至 GPU
+        if let Ok((verts, colors, faces)) = rx_data.recv() {
+            info!("[Render] 收到初始點雲，上傳至 wgpu...");
+            renderer.load_mesh(&verts, &colors, &faces);
         }
 
-        // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
-        info!("[Render] 正在阻塞等待初始點雲 (等待 Scheduler 觸發網路下載)...");
-        // 這裡會卡死，直到 Network 收到 point_cloud_0 並送過來
-        if let Ok((init_buffer, num_points, fpp)) = rx_data.recv() {
-            info!("[Render] 收到初始點雲，上傳至 GPU ({} 點)...", num_points);
-            unsafe { update_gaussians_on_gpu(init_buffer.as_ptr(), num_points, fpp); }
-        }
-
-        // --- 階段 2: 30 FPS 即時渲染迴圈 ---
-        info!("[Render] 進入 30 FPS 即時渲染迴圈...");
+        info!("[Render] 進入即時渲染迴圈...");
         for (frame_index, trace) in trace_list.iter().enumerate() {
             let frame_start = Instant::now();
 
-            // A. 把當前視角丟給 Scheduler
             let _ = tx_trace.send(trace.cam_pos);
 
-            // B. 檢查網路資料 (非阻塞，不卡渲染！)
-            while let Ok((new_buffer, num_points, fpp)) = rx_data.try_recv() {
-                info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點)...", num_points);
-                unsafe { update_gaussians_on_gpu(new_buffer.as_ptr(), num_points, fpp); }
+            // 檢查網路資料
+            while let Ok((verts, colors, faces)) = rx_data.try_recv() {
+                info!("[Render] 背景收到新資料，正在更新 GPU...");
+                renderer.load_mesh(&verts, &colors, &faces);
             }
 
-            // C. 執行 C++ 渲染
-            unsafe {
-                render_frame_with_camera(
-                    frame_index as i32, 
-                    rgb_buffer.as_mut_ptr(), 
-                    width as i32, height as i32,
-                    trace.view_matrix.as_ptr(), 
-                    trace.full_proj_matrix.as_ptr(), 
-                    trace.cam_pos.as_ptr(),
-                    trace.tan_fovx, trace.tan_fovy,
-                );
+            // 🌟 直接執行 wgpu 渲染，回傳 RGB 與 Depth Buffer
+            let (rgb_buffer, depth_buffer) = pollster::block_on(renderer.render(&trace.full_proj_matrix));
+            
+            if tx_img.send((rgb_buffer, depth_buffer, frame_index)).is_err() {
+                break;
             }
-
-            // 4. 丟給 Save Thread
-            let _ = tx_img.send((rgb_buffer.clone(), frame_index));
 
             let elapsed = frame_start.elapsed();
             if elapsed < frame_duration {
                 thread::sleep(frame_duration - elapsed);
             }
         }
-        unsafe { 
-            free_gpu_memory();
-        }
         info!("[Render] 渲染迴圈結束！");
     });
-    
+
     // =========================================================
     // Thread 4: 主迴圈：Network Engine (專心處理網路請求與任務管理)
     // =========================================================
@@ -1019,8 +1008,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                             match receive_single_file(&conn_clone, layer_alias).await {
                                 Ok(payload) => {
                                     info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
-                                    if let Some((flat_buffer, num_points, fpp)) = parse_ply_from_memory(&payload) {
-                                        let _ = tx_data_clone.send((flat_buffer, num_points, fpp));
+                                    // [YC] 3DGS
+                                    // if let Some((flat_buffer, num_points, fpp)) = parse_ply_from_memory(&payload) {
+                                    //     let _ = tx_data_clone.send((flat_buffer, num_points, fpp));
+                                    // }
+                                    // [YC] Mesh
+                                    if let Some((verts, colors, faces)) = parse_mesh_ply_from_memory(&payload) {
+                                        info!("[Network Worker] 成功解析 Mesh: {} 頂點, {} 個面片", verts.len()/3, faces.len()/3);
+                                        let _ = tx_data_clone.send((verts, colors, faces));
+                                    } else {
+                                        error!("[Network Worker] Mesh PLY 解析失敗！請檢查檔案格式。");
                                     }
                                 }
                                 Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
