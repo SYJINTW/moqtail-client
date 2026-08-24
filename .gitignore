@@ -241,4 +241,4 @@ relay.log.*
 
 ### [YC] Additional ###
 # Ignore all exp files
-apps/client/output/*
+output/
