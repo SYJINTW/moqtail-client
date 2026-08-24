@@ -23,5 +23,10 @@ ply-rs = "0.1.3" # For 3DGS
 
 minifb = "0.27" # For player
 
+# For mesh
+wgpu = "0.20"                                          # 純 Rust 的圖形 API，Mesh 後端用它光柵化
+bytemuck = { version = "1.15", features = ["derive"] } # 把資料安全轉換為 GPU 看得懂的 bytes
+pollster = "0.3"                                       # 在同步的 Render Thread 裡等 wgpu 的非同步初始化
+
 [build-dependencies]
 cc = "1.0" # For C++

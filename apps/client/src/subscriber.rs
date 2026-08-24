@@ -54,6 +54,7 @@ use crate::scheduler::my_custom_scheduler;
 
 use minifb::{Key, Window, WindowOptions}; // For player
 
+use crate::mesh_renderer::MeshRenderer;
 use crate::models::{RasterizerConfig, RasterizerType};
 
 // C++ FFI 函式宣告
@@ -91,60 +92,83 @@ unsafe extern "C" {
         tan_fovy: f32,
     );
     fn lapisgs_free_gpu_memory();
-    
-    // Mesh part
-    // 將解析好的 Mesh 資料上傳到 GPU 記憶體
-    fn load_mesh_to_gpu(
-        verts: *const f32, 
-        colors: *const f32, 
-        faces: *const i32, 
-        num_verts: usize, 
-        num_faces: usize
-    );
-    
-    // 執行 Mesh 渲染，並將 RGB 和 Depth 寫入準備好的 Buffer
-    fn render_mesh_gbuffer(
-        width: i32, 
-        height: i32,
-        view_matrix: *const f32,
-        proj_matrix: *const f32,
-        out_rgb_buffer: *mut u8,     // 對應 bg_color
-        out_depth_buffer: *mut f32   // 對應 bg_depth (Z-Buffer)
-    );
-    
-    // 釋放 Mesh 佔用的 GPU 記憶體
-    fn free_mesh_gpu_memory();
+}
+
+// =========================================================
+// Network Worker -> Render Thread 之間傳遞的一塊場景資料
+// 不同後端吃的資料形狀不一樣，用 enum 包起來走同一條通道
+// =========================================================
+pub enum SceneChunk {
+    /// 3DGS / LapisGS：攤平成 num_points * floats_per_point 的 f32 陣列
+    Gaussians {
+        buffer: Vec<f32>,
+        num_points: usize,
+        floats_per_point: usize,
+        resolution: f32,
+    },
+    /// Mesh：頂點 (每點 3 個 f32)、頂點顏色 (每點 3 個 f32)、三角面片索引 (每面 3 個 i32)
+    Mesh {
+        verts: Vec<f32>,
+        colors: Vec<f32>,
+        faces: Vec<i32>,
+    },
 }
 
 // =========================================================
 // 統一的渲染器介面 (Trait)
 // =========================================================
-pub trait GSRasterizerBackend: Send + Sync {
+pub trait RendererBackend: Send + Sync {
     fn init(&mut self, max_points: usize, floats_per_point: usize);
-    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, resolution: f32);
+    /// 把新收到的一塊場景資料上傳到 GPU
+    fn upload(&mut self, chunk: SceneChunk);
     fn render(
         &self, 
         // Rendering views
-        frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32,
+        frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, width: i32, height: i32,
         // User traces
         view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3],
         tan_fovx: f32, tan_fovy: f32
     );
     fn free(&mut self);
+    /// 這個後端的 render() 會不會填 depth_out (目前只有 Mesh 會)
+    fn produces_depth(&self) -> bool { false }
+}
+
+fn describe_chunk(chunk: &SceneChunk) -> String {
+    match chunk {
+        SceneChunk::Gaussians { num_points, resolution, .. } => {
+            format!("{} 點, resolution={}", num_points, resolution)
+        }
+        SceneChunk::Mesh { verts, faces, .. } => {
+            format!("{} 頂點, {} 個面片", verts.len() / 3, faces.len() / 3)
+        }
+    }
+}
+
+/// 3DGS 家族共用：收到 Mesh 資料代表 Metadata 的 rasterizer 與 layer format 對不起來
+fn warn_unexpected_chunk(backend: &str, chunk: &SceneChunk) {
+    if let SceneChunk::Mesh { .. } = chunk {
+        error!("[Render] {} 後端收到 Mesh 資料，請檢查 Metadata 的 rasterizer.backend 與 layer.format 是否一致。", backend);
+    }
 }
 
 // =========================================================
 // 實作 Original 3DGS 包裝
 // =========================================================
 pub struct OriginalRasterizer;
-impl GSRasterizerBackend for OriginalRasterizer {
+impl RendererBackend for OriginalRasterizer {
     fn init(&mut self, max_points: usize, floats_per_point: usize) {
         unsafe { orig_init_gpu_memory(max_points, floats_per_point); }
     }
-    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, _resolution: f32) {
-        unsafe { orig_update_gaussians_on_gpu(data.as_ptr(), num_points, floats_per_point); }
+    fn upload(&mut self, chunk: SceneChunk) {
+        match chunk {
+            SceneChunk::Gaussians { buffer, num_points, floats_per_point, .. } => {
+                unsafe { orig_update_gaussians_on_gpu(buffer.as_ptr(), num_points, floats_per_point); }
+            }
+            other => warn_unexpected_chunk("Original 3DGS", &other),
+        }
     }
-    fn render(&self, frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
+    fn render(&self, frame_index: i32, rgb_out: &mut [u8], _depth_out: Option<&mut [f32]>, width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
         unsafe { orig_render_frame_with_camera(frame_index, rgb_out.as_mut_ptr(), width, height, view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(), tan_fovx, tan_fovy); }
     }
     fn free(&mut self) { unsafe { orig_free_gpu_memory(); } }
@@ -154,17 +178,61 @@ impl GSRasterizerBackend for OriginalRasterizer {
 // 實作 LapisGS 包裝
 // =========================================================
 pub struct LapisRasterizer;
-impl GSRasterizerBackend for LapisRasterizer {
+impl RendererBackend for LapisRasterizer {
     fn init(&mut self, max_points: usize, floats_per_point: usize) {
         unsafe { lapisgs_init_gpu_memory(max_points, floats_per_point); }
     }
-    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, resolution: f32) {
-        unsafe { lapisgs_update_gaussians_on_gpu(data.as_ptr(), num_points, floats_per_point, resolution); }
+    fn upload(&mut self, chunk: SceneChunk) {
+        match chunk {
+            SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution } => {
+                unsafe { lapisgs_update_gaussians_on_gpu(buffer.as_ptr(), num_points, floats_per_point, resolution); }
+            }
+            other => warn_unexpected_chunk("LapisGS", &other),
+        }
     }
-    fn render(&self, frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
+    fn render(&self, frame_index: i32, rgb_out: &mut [u8], _depth_out: Option<&mut [f32]>,width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
         unsafe { lapisgs_render_frame_with_camera(frame_index, rgb_out.as_mut_ptr(), width, height, view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(), tan_fovx, tan_fovy); }
     }
     fn free(&mut self) { unsafe { lapisgs_free_gpu_memory(); } }
+}
+
+// =========================================================
+// 實作 Mesh 包裝 (純 Rust wgpu，不經過 CUDA FFI)
+// =========================================================
+pub struct MeshRasterizer {
+    renderer: MeshRenderer,
+}
+
+impl MeshRasterizer {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        let renderer = pollster::block_on(MeshRenderer::new(width, height))
+            .map_err(|e| anyhow::anyhow!("初始化 Mesh (wgpu) 渲染器失敗: {}", e))?;
+        Ok(Self { renderer })
+    }
+}
+
+impl RendererBackend for MeshRasterizer {
+    fn init(&mut self, _max_points: usize, _floats_per_point: usize) {
+        // wgpu 的 buffer 是在 upload() 收到實際頂點數時才配置，不需要預先挖 VRAM
+    }
+    fn upload(&mut self, chunk: SceneChunk) {
+        match chunk {
+            SceneChunk::Mesh { verts, colors, faces } => {
+                self.renderer.add_mesh(&verts, &colors, &faces);
+            }
+            SceneChunk::Gaussians { .. } => {
+                error!("[Render] Mesh 後端收到 3DGS 點雲資料，請檢查 Metadata 的 rasterizer.backend 與 layer.format 是否一致。");
+            }
+        }
+    }
+    fn render(&self, _frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, _width: i32, _height: i32, _view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], _cam_pos: &[f32; 3], _tan_fovx: f32, _tan_fovy: f32) {
+        // full_proj_matrix 已經是 view * proj，直接當成 shader 的 view_proj 使用
+        self.renderer.render_into(full_proj_matrix, rgb_out, depth_out);
+    }
+    fn free(&mut self) {
+        // wgpu 的資源會隨著 MeshRenderer 被 drop 自動釋放
+    }
+    fn produces_depth(&self) -> bool { true }
 }
 
 // =========================================================
@@ -229,6 +297,8 @@ struct GaussianPoint {
     rot_0: f32, rot_1: f32, rot_2: f32, rot_3: f32,
     // 增加一個長度為 45 的 f32 陣列來儲存 f_rest_0 到 f_rest_44
     f_rest: [f32; 45],
+    // 標準 Mesh 的頂點顏色 (red/green/blue)，負值代表這個 PLY 沒有這些屬性
+    r: f32, g: f32, b: f32,
 }
 
 impl Default for GaussianPoint {
@@ -240,6 +310,7 @@ impl Default for GaussianPoint {
             scale_0: 0.0, scale_1: 0.0, scale_2: 0.0,
             rot_0: 0.0, rot_1: 0.0, rot_2: 0.0, rot_3: 0.0,
             f_rest: [0.0; 45], // 直接將 45 個元素全部初始化為 0.0
+            r: -1.0, g: -1.0, b: -1.0,
         }
     }
 }
@@ -252,14 +323,19 @@ impl PropertyAccess for GaussianPoint {
 
     fn set_property(&mut self, key: String, property: Property) {
         // PLY 檔案裡的屬性通常是 f32 (在 ply-rs 裡稱為 Float)
-        if let Property::Float(v) = property {
-            match key.as_str() {
+        match property {
+            // PLY 檔案裡的屬性通常是 f32 (在 ply-rs 裡稱為 Float)
+            Property::Float(v) => match key.as_str() {
                 "x" => self.x = v,
                 "y" => self.y = v,
                 "z" => self.z = v,
                 "f_dc_0" => self.f_dc_0 = v,
                 "f_dc_1" => self.f_dc_1 = v,
                 "f_dc_2" => self.f_dc_2 = v,
+                // 有些 Mesh 會把顏色存成 0~255 的 float
+                "red" => self.r = v / 255.0,
+                "green" => self.g = v / 255.0,
+                "blue" => self.b = v / 255.0,
                 "opacity" => self.opacity = v,
                 "scale_0" => self.scale_0 = v,
                 "scale_1" => self.scale_1 = v,
@@ -283,7 +359,15 @@ impl PropertyAccess for GaussianPoint {
                         }
                     }
                 }
-            }
+            },
+            // 標準 Mesh 的顏色通常是 uchar (0~255)
+            Property::UChar(v) => match key.as_str() {
+                "red" => self.r = v as f32 / 255.0,
+                "green" => self.g = v as f32 / 255.0,
+                "blue" => self.b = v as f32 / 255.0,
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -310,11 +394,14 @@ impl PropertyAccess for MeshFace {
     }
 }
 
+/// 3DGS 球諧函數 (SH) 的直流分量常數，用來把 f_dc 轉回一般 RGB
+const SH_C0: f32 = 0.28209479177387814;
+
 fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec<i32>)> {
     let mut cursor = std::io::Cursor::new(payload);
     
     // 建立一個能同時解析 GaussianPoint 和 MeshFace 的 Parser
-    let mut p = ply_rs::parser::Parser::<GaussianPoint>::new();
+    let p = ply_rs::parser::Parser::<GaussianPoint>::new();
     let face_parser = ply_rs::parser::Parser::<MeshFace>::new();
     
     let ply = p.read_ply(&mut cursor).ok()?;
@@ -323,18 +410,24 @@ fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec
     let mut colors = Vec::new();
     let mut faces = Vec::new();
 
-    // 1. 讀取頂點與顏色 (假設 Mesh 的顏色存在 f_dc 或是 x,y,z 後面的 r,g,b)
+    // 1. 讀取頂點與顏色
     if let Some(vertices) = ply.payload.get("vertex") {
         for point in vertices {
             verts.push(point.x);
             verts.push(point.y);
             verts.push(point.z);
             
-            // 根據你的 Mesh 格式，顏色可能是 f_dc_0 或是額外的 red, green, blue 屬性
-            // 這裡假設我們用原本的 f_dc (需視你的資料而定，也可以預設填 0.7 灰色)
-            colors.push(point.f_dc_0);
-            colors.push(point.f_dc_1);
-            colors.push(point.f_dc_2);
+            if point.r >= 0.0 {
+                // 情況 A：標準 Mesh，直接讀到了 red/green/blue
+                colors.push(point.r);
+                colors.push(point.g);
+                colors.push(point.b);
+            } else {
+                // 情況 B：3DGS 產生的 Mesh，只有 f_dc_*，需要從 SH 轉回 RGB
+                colors.push((point.f_dc_0 * SH_C0 + 0.5).clamp(0.0, 1.0));
+                colors.push((point.f_dc_1 * SH_C0 + 0.5).clamp(0.0, 1.0));
+                colors.push((point.f_dc_2 * SH_C0 + 0.5).clamp(0.0, 1.0));
+            }
         }
     }
 
@@ -359,6 +452,33 @@ fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec
     }
 
     Some((verts, colors, faces))
+}
+
+/// 把線性深度 (w_clip) 正規化成 8-bit 灰階預覽圖。背景 (BACKGROUND_DEPTH) 一律畫成純黑。
+fn save_depth_preview(output_dir: &str, frame_index: usize, depth: &[f32], width: usize, height: usize) {
+    let (mut near, mut far) = (f32::MAX, f32::MIN);
+    for &d in depth.iter().filter(|d| **d > 0.0 && d.is_finite()) {
+        near = near.min(d);
+        far = far.max(d);
+    }
+    let span = if far > near { far - near } else { 1.0 };
+
+    let preview: Vec<u8> = depth
+        .iter()
+        .map(|&d| {
+            if d <= 0.0 || !d.is_finite() {
+                0 // 背景
+            } else {
+                // 越近越亮，方便肉眼判斷前後關係
+                (255.0 * (1.0 - (d - near) / span)).clamp(1.0, 255.0) as u8
+            }
+        })
+        .collect();
+
+    let file_name = format!("{}/depth_{:04}.png", output_dir, frame_index);
+    if let Err(e) = image::save_buffer(&file_name, &preview, width as u32, height as u32, image::ColorType::L8) {
+        error!("[Save Worker] 寫入 {} 失敗: {:?}", file_name, e);
+    }
 }
 
 // =========================================================
@@ -523,6 +643,20 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
     None
 }
 
+/// 依 Metadata 宣告的 layer 格式挑選對應的 PLY 解析器
+fn parse_layer_payload(payload: &[u8], format: &LayerFormat, resolution: f32) -> Option<SceneChunk> {
+    match format {
+        LayerFormat::Mesh | LayerFormat::LMGMesh => {
+            let (verts, colors, faces) = parse_mesh_ply_from_memory(payload)?;
+            Some(SceneChunk::Mesh { verts, colors, faces })
+        }
+        _ => {
+            let (buffer, num_points, floats_per_point) = parse_ply_from_memory(payload)?;
+            Some(SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution })
+        }
+    }
+}
+
 // =========================================================
 // STREAMING
 // =========================================================
@@ -532,6 +666,8 @@ pub enum NetworkCommand {
         track_name: String,
         priority: u8,
         resolution: f32,
+        /// Metadata 裡宣告的 layer 格式，決定下載完要用哪個 PLY 解析器
+        format: LayerFormat,
     },
     Drop {
         track_name: String,
@@ -828,10 +964,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     // [通道 A] Scheduler -> Network Engine (下指令)
     let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
-    // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲)
-    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize, f32)>();
-    // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer)
-    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, usize)>();
+    // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲或網格)
+    let (tx_data, rx_data) = std_mpsc::channel::<SceneChunk>();
+    // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer，Mesh 會多帶一份 Depth)
+    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, Option<Vec<f32>>, usize)>();
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
 
@@ -889,8 +1025,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             // minifb 需要的格式是 ARGB 的 u32 陣列
             let mut window_buffer = vec![0u32; width * height];
 
-            // 2. 持續接收渲染好的 RGB 畫面並播放
-            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+            // 2. 持續接收渲染好的 RGB 畫面並播放 (播放器不需要 Depth)
+            while let Ok((rgb_buffer, _depth_buffer, frame_index)) = rx_img.recv() {
                 // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
                 if !window.is_open() || window.is_key_down(Key::Escape) {
                     info!("[Player] 🛑 視窗被關閉，停止播放。");
@@ -924,7 +1060,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         });
         
         thread::spawn(move || {
-            while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
+            while let Ok((rgb_buffer, depth_buffer, frame_index)) = rx_img.recv() {
                 let file_name = format!("{}/frame_{:04}.png", output_dir, frame_index);
                 let _ = image::save_buffer(
                     &file_name, 
@@ -933,6 +1069,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                     height as u32, 
                     image::ColorType::Rgb8
                 ).unwrap();
+
+                // Mesh 後端會額外輸出線性深度：原始 f32 供下游分析，PNG 只是給人眼看的預覽
+                if let Some(depth) = depth_buffer {
+                    let raw_name = format!("{}/depth_{:04}.bin", output_dir, frame_index);
+                    if let Err(e) = std::fs::write(&raw_name, bytemuck::cast_slice(&depth)) {
+                        error!("[Save Worker] 寫入 {} 失敗: {:?}", raw_name, e);
+                    }
+                    save_depth_preview(&output_dir, frame_index, &depth, width, height);
+                }
+
                 info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
             }
             info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
@@ -961,7 +1107,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
         
         // 動態選擇渲染引擎！(工廠模式)
-        let mut renderer: Box<dyn GSRasterizerBackend> = match rasterizer_type {
+        let mut renderer: Box<dyn RendererBackend> = match rasterizer_type {
             RasterizerType::Gaussian => {
                 info!("[Render] 偵測到 Original 3DGS 配置，初始化原版渲染引擎...");
                 Box::new(OriginalRasterizer)
@@ -970,17 +1116,32 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 info!("[Render] 偵測到 LapisGS 配置，初始化 Lapis 渲染引擎...");
                 Box::new(LapisRasterizer)
             },
+            RasterizerType::Mesh => {
+                info!("[Render] 偵測到 Mesh 配置，初始化 wgpu 網格渲染引擎...");
+                match MeshRasterizer::new(width as u32, height as u32) {
+                    Ok(mesh) => Box::new(mesh),
+                    Err(e) => {
+                        error!("[Render] {:?}", e);
+                        return;
+                    }
+                }
+            },
         };
+
+        // Mesh 後端會多輸出一張線性深度圖
+        let mut depth_buffer = renderer
+            .produces_depth()
+            .then(|| vec![0f32; (width * height) as usize]);
 
         // 透過 Trait 初始化 GPU，完全不需要寫 unsafe
         renderer.init(max_total_points, floats_per_point);
 
         // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
-        info!("[Render] 正在阻塞等待初始點雲 (等待 Scheduler 觸發網路下載)...");
-        // 這裡會卡死，直到 Network 收到 point_cloud_0 並送過來
-        if let Ok((init_buffer, num_points, fpp, resolution)) = rx_data.recv() {
-            info!("[Render] 收到初始點雲，上傳至 GPU ({} 點, resolution={})...", num_points, resolution);
-            renderer.update_points(&init_buffer, num_points, fpp, resolution);
+        info!("[Render] 正在阻塞等待初始資料 (等待 Scheduler 觸發網路下載)...");
+        // 這裡會卡死，直到 Network 收到第一個 layer 並送過來
+        if let Ok(chunk) = rx_data.recv() {
+            info!("[Render] 收到初始資料，上傳至 GPU ({})...", describe_chunk(&chunk));
+            renderer.upload(chunk);
         }
 
         // --- 階段 2: 30 FPS 即時渲染迴圈 ---
@@ -992,15 +1153,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             let _ = tx_trace.send(trace.cam_pos);
 
             // B. 檢查網路資料 (非阻塞，不卡渲染！)
-            while let Ok((new_buffer, num_points, fpp, resolution)) = rx_data.try_recv() {
-                info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點, resolution={})...", num_points, resolution);
-                renderer.update_points(&new_buffer, num_points, fpp, resolution);
+            while let Ok(chunk) = rx_data.try_recv() {
+                info!("[Render] 背景收到新資料，正在更新 GPU ({})...", describe_chunk(&chunk));
+                renderer.upload(chunk);
             }
 
             // C. 執行 C++ 渲染 / 透過 Trait 執行渲染
             renderer.render(
                 frame_index as i32, 
                 &mut rgb_buffer, 
+                depth_buffer.as_deref_mut(),
                 width as i32, height as i32,
                 &trace.view_matrix, 
                 &trace.full_proj_matrix, 
@@ -1009,7 +1171,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             );
 
             // 4. 丟給 Save Thread
-            let _ = tx_img.send((rgb_buffer.clone(), frame_index));
+            if tx_img.send((rgb_buffer.clone(), depth_buffer.clone(), frame_index)).is_err() {
+                info!("[Render] 下游已關閉，停止渲染。");
+                break;
+            }
 
             let elapsed = frame_start.elapsed();
             if elapsed < frame_duration {
@@ -1030,8 +1195,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // 只要 Scheduler 或 Render 發送指令過來，這裡就會觸發
     while let Some(command) = rx_req.recv().await {
         match command {
-            NetworkCommand::Subscribe { track_name, priority, resolution} => {
-                info!("[Network Engine] 啟動下載任務: {}", track_name);
+            NetworkCommand::Subscribe { track_name, priority, resolution, format } => {
+                info!("[Network Engine] 啟動下載任務: {} (format={:?})", track_name, format);
                 
                 let req_id = request_counter;
                 request_counter += 1;
@@ -1057,8 +1222,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                             match receive_single_file(&conn_clone, layer_alias).await {
                                 Ok(payload) => {
                                     info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
-                                    if let Some((flat_buffer, num_points, fpp)) = parse_ply_from_memory(&payload) {
-                                        let _ = tx_data_clone.send((flat_buffer, num_points, fpp, resolution));
+                                    match parse_layer_payload(&payload, &format, resolution) {
+                                        Some(chunk) => { let _ = tx_data_clone.send(chunk); }
+                                        None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
                                     }
                                 }
                                 Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),

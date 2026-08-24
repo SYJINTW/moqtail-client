@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tracing::info;
 
 // 引入你原本寫在 subscriber 裡面的定義
-use crate::subscriber::{NetworkCommand, SceneMetadata};
+use crate::subscriber::{NetworkCommand, SceneMetadata, LayerFormat};
 
 /// 獨立的 Scheduler 演算法 1：Base-Layer First 策略
 pub async fn my_custom_scheduler(
@@ -20,13 +20,13 @@ pub async fn my_custom_scheduler(
     info!("[Scheduler] 裝載決策地圖完畢！總共有 {} 個 Tiles。", scene_metadata.total_tiles);
 
     // 1. 預先規劃「下載清單 (Queue)」
-    let mut request_queue: Vec<(String, f32)> = Vec::new();
+    let mut request_queue: Vec<(String, f32, LayerFormat)> = Vec::new();
     let max_layers = 10; 
     for layer_idx in 0..max_layers {
         let mut added_any = false;
         for tile in &scene_metadata.tiles {
             if let Some(layer) = tile.layers.iter().find(|l| l.layer_id == layer_idx) {
-                request_queue.push((layer.track_name.clone(), layer.resolutions));
+                request_queue.push((layer.track_name.clone(), layer.resolutions, layer.format.clone()));
                 added_any = true;
             }
         }
@@ -34,8 +34,8 @@ pub async fn my_custom_scheduler(
     }
     
     info!("[Scheduler] 規劃好的下載順序總共 {} 筆：", request_queue.len());
-    for (i, (track_name, res)) in request_queue.iter().enumerate() {
-        info!("  [{}] {} (res: {})", i, track_name, res);
+    for (i, (track_name, res, format)) in request_queue.iter().enumerate() {
+        info!("  [{}] {} (res: {}, format: {:?})", i, track_name, res, format);
     }
 
     let total_requests = request_queue.len();
@@ -43,13 +43,14 @@ pub async fn my_custom_scheduler(
 
     // 2. 手動發出冷啟動請求
     if current_req_idx < total_requests {
-        let (target_track, target_res) = request_queue[current_req_idx].clone();
+        let (target_track, target_res, target_format) = request_queue[current_req_idx].clone();
         info!("[Scheduler] 觸發冷啟動！發送首個請求: {}", target_track);
         
         if tx_req.send(NetworkCommand::Subscribe {
             track_name: target_track,
             priority: 0, 
             resolution: target_res,
+            format: target_format,
         }).await.is_err() {
             return;
         }
@@ -88,13 +89,14 @@ pub async fn my_custom_scheduler(
             
             _ = interval.tick() => {
                 if current_req_idx < total_requests {
-                    let (target_track, target_res) = request_queue[current_req_idx].clone();
+                    let (target_track, target_res, target_format) = request_queue[current_req_idx].clone();
                     info!("[Scheduler] 觸發定時排程！發送請求: {}", target_track);
 
                     if tx_req.send(NetworkCommand::Subscribe {
                         track_name: target_track,
                         priority: 1, 
                         resolution: target_res,
+                        format: target_format,
                     }).await.is_err() {
                         break; 
                     }

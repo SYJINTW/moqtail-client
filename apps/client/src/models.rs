@@ -7,6 +7,9 @@ pub enum RasterizerType {
     Gaussian,
     #[serde(rename = "LAPISGS")]
     LAPISGS,
+    /// 傳統三角網格，由 wgpu 光柵化 (不需要 CUDA)
+    #[serde(rename = "Mesh")]
+    Mesh,
 }
 
 #[derive(Deserialize, Debug, Clone)]
