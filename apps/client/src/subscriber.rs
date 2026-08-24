@@ -654,7 +654,8 @@ pub struct SubscribeConfig {
   pub joining_start: u64,
   pub joining_type: FetchType,
   pub update_forward_after: u64,
-  pub window: bool // [YC] add: view directly or save as images
+  pub window: bool, // [YC] add: view directly or save as images
+  pub output_dir: String // [YC] add: output directory for saving images
 }
 
 /// Issue a Joining FETCH referencing an existing subscription and log the
@@ -917,11 +918,14 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     } else {
         info!("[Client] 啟動 Save to File 模式...");
 
-        std::fs::create_dir_all("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output").unwrap();
+        let output_dir = config.output_dir.clone(); 
+        std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
+            error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
+        });
         
         thread::spawn(move || {
             while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-                let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
+                let file_name = format!("{}/frame_{:04}.png", output_dir, frame_index);
                 let _ = image::save_buffer(
                     &file_name, 
                     &rgb_buffer, 

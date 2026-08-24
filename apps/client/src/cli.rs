@@ -87,132 +87,136 @@ pub enum Command {
   about = "MOQtail test client"
 )]
 pub struct Cli {
-  /// Command to run (publish, publish-namespace, subscribe, or fetch)
-  #[arg(long, short, value_enum)]
-  pub command: Command,
+    /// Command to run (publish, publish-namespace, subscribe, or fetch)
+    #[arg(long, short, value_enum)]
+    pub command: Command,
 
-  /// Server address (moqt:// URI, e.g. moqt://127.0.0.1:4433/path#type:value)
-  #[arg(long, short, default_value = "moqt://127.0.0.1:4433")]
-  pub server: String,
+    /// Server address (moqt:// URI, e.g. moqt://127.0.0.1:4433/path#type:value)
+    #[arg(long, short, default_value = "moqt://127.0.0.1:4433")]
+    pub server: String,
 
-  /// Transport to establish the moqt:// session over
-  #[arg(long, value_enum, default_value = "web-transport")]
-  pub transport: Transport,
+    /// Transport to establish the moqt:// session over
+    #[arg(long, value_enum, default_value = "web-transport")]
+    pub transport: Transport,
 
-  /// Track namespace
-  #[arg(long, short, default_value = "moqtail")]
-  pub namespace: String,
+    /// Track namespace
+    #[arg(long, short, default_value = "moqtail")]
+    pub namespace: String,
 
-  /// Track name
-  #[arg(long, short = 'T', default_value = "demo")]
-  pub track_name: String,
+    /// Track name
+    #[arg(long, short = 'T', default_value = "demo")]
+    pub track_name: String,
 
-  /// Skip certificate validation (for testing with self-signed certs)
-  #[arg(long, default_value_t = false)]
-  pub no_cert_validation: bool,
+    /// Skip certificate validation (for testing with self-signed certs)
+    #[arg(long, default_value_t = false)]
+    pub no_cert_validation: bool,
 
-  /// Delivery mode: how objects are sent/received (subgroup streams or QUIC datagrams)
-  #[arg(long, value_enum, default_value = "subgroup")]
-  pub delivery_mode: DeliveryMode,
+    /// Delivery mode: how objects are sent/received (subgroup streams or QUIC datagrams)
+    #[arg(long, value_enum, default_value = "subgroup")]
+    pub delivery_mode: DeliveryMode,
 
-  /// Number of groups to send (publish only)
-  #[arg(long, default_value_t = 100)]
-  pub group_count: u64,
+    /// Number of groups to send (publish only)
+    #[arg(long, default_value_t = 100)]
+    pub group_count: u64,
 
-  /// Interval between objects in milliseconds (publish only)
-  #[arg(long, short, default_value_t = 1000)]
-  pub interval: u64,
+    /// Interval between objects in milliseconds (publish only)
+    #[arg(long, short, default_value_t = 1000)]
+    pub interval: u64,
 
-  /// Number of objects per group (publish only)
-  #[arg(long, default_value_t = 10)]
-  pub objects_per_group: u64,
+    /// Number of objects per group (publish only)
+    #[arg(long, default_value_t = 10)]
+    pub objects_per_group: u64,
 
-  /// Stride between object IDs within a group (publish only). >1 leaves gaps in
-  /// the object IDs (e.g. 2 emits 0, 2, 4) and sets the Prior Object ID Gap
-  /// property so gaps are communicated explicitly.
-  #[arg(long, default_value_t = 1)]
-  pub object_id_step: u64,
+    /// Stride between object IDs within a group (publish only). >1 leaves gaps in
+    /// the object IDs (e.g. 2 emits 0, 2, 4) and sets the Prior Object ID Gap
+    /// property so gaps are communicated explicitly.
+    #[arg(long, default_value_t = 1)]
+    pub object_id_step: u64,
 
-  /// Stride between group IDs (publish only). >1 leaves gaps in the group IDs
-  /// (e.g. 2 emits 0, 2, 4) and sets the Prior Group ID Gap property
-  /// so gaps are communicated explicitly.
-  #[arg(long, default_value_t = 1)]
-  pub group_id_step: u64,
+    /// Stride between group IDs (publish only). >1 leaves gaps in the group IDs
+    /// (e.g. 2 emits 0, 2, 4) and sets the Prior Group ID Gap property
+    /// so gaps are communicated explicitly.
+    #[arg(long, default_value_t = 1)]
+    pub group_id_step: u64,
 
-  /// Payload size in bytes (publish only)
-  #[arg(long, default_value_t = 1200)]
-  pub payload_size: usize,
+    /// Payload size in bytes (publish only)
+    #[arg(long, default_value_t = 1200)]
+    pub payload_size: usize,
 
-  /// Track alias (publish only, random if not specified)
-  #[arg(long)]
-  pub track_alias: Option<u64>,
+    /// Track alias (publish only, random if not specified)
+    #[arg(long)]
+    pub track_alias: Option<u64>,
 
-  /// Duration to listen in seconds, 0 = indefinite (subscribe only)
-  #[arg(long, short, default_value_t = 0)]
-  pub duration: u64,
+    /// Duration to listen in seconds, 0 = indefinite (subscribe only)
+    #[arg(long, short, default_value_t = 0)]
+    pub duration: u64,
 
-  /// Start group ID (fetch only)
-  #[arg(long, default_value_t = 1)]
-  pub start_group: u64,
+    /// Start group ID (fetch only)
+    #[arg(long, default_value_t = 1)]
+    pub start_group: u64,
 
-  /// Start object ID (fetch only)
-  #[arg(long, default_value_t = 0)]
-  pub start_object: u64,
+    /// Start object ID (fetch only)
+    #[arg(long, default_value_t = 0)]
+    pub start_object: u64,
 
-  /// End group ID (fetch only)
-  #[arg(long, default_value_t = 5)]
-  pub end_group: u64,
+    /// End group ID (fetch only)
+    #[arg(long, default_value_t = 5)]
+    pub end_group: u64,
 
-  /// End object ID (fetch only)
-  #[arg(long, default_value_t = 3)]
-  pub end_object: u64,
+    /// End object ID (fetch only)
+    #[arg(long, default_value_t = 3)]
+    pub end_object: u64,
 
-  /// Cancel the fetch after receiving N objects (fetch only, 0 = no cancel)
-  #[arg(long, default_value_t = 0)]
-  pub cancel_after: u64,
+    /// Cancel the fetch after receiving N objects (fetch only, 0 = no cancel)
+    #[arg(long, default_value_t = 0)]
+    pub cancel_after: u64,
 
-  /// Subscriber priority 0 (highest) – 255 (lowest) (subscribe only)
-  #[arg(long, default_value_t = 128)]
-  pub subscriber_priority: u8,
+    /// Subscriber priority 0 (highest) – 255 (lowest) (subscribe only)
+    #[arg(long, default_value_t = 128)]
+    pub subscriber_priority: u8,
 
-  /// Publisher priority 0 (highest) – 255 (lowest) (publish only)
-  #[arg(long, default_value_t = 128)]
-  pub publisher_priority: u8,
+    /// Publisher priority 0 (highest) – 255 (lowest) (publish only)
+    #[arg(long, default_value_t = 128)]
+    pub publisher_priority: u8,
 
-  /// Group order for the track (subscribe only)
-  #[arg(long, value_enum, default_value = "ascending")]
-  pub group_order: CliGroupOrder,
+    /// Group order for the track (subscribe only)
+    #[arg(long, value_enum, default_value = "ascending")]
+    pub group_order: CliGroupOrder,
 
-  /// Additional track to subscribe to for priority testing: "track-name:priority"
-  /// e.g. --extra-track demo2:200
-  #[arg(long)]
-  pub extra_track: Option<String>,
+    /// Additional track to subscribe to for priority testing: "track-name:priority"
+    /// e.g. --extra-track demo2:200
+    #[arg(long)]
+    pub extra_track: Option<String>,
 
-  /// Subscription Forward State (subscribe only). Set false to test that a
-  /// joining FETCH against a non-forwarding subscription is rejected.
-  #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-  pub forward: bool,
+    /// Subscription Forward State (subscribe only). Set false to test that a
+    /// joining FETCH against a non-forwarding subscription is rejected.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub forward: bool,
 
-  /// Seconds after subscribing to send a REQUEST_UPDATE setting Forward State 1
-  /// (subscribe only, 0 = never). Use with --forward false to test that delivery
-  /// resumes after Forward flips 0->1.
-  #[arg(long, default_value_t = 0)]
-  pub update_forward_after: u64,
+    /// Seconds after subscribing to send a REQUEST_UPDATE setting Forward State 1
+    /// (subscribe only, 0 = never). Use with --forward false to test that delivery
+    /// resumes after Forward flips 0->1.
+    #[arg(long, default_value_t = 0)]
+    pub update_forward_after: u64,
 
-  /// After subscribing, issue a Joining FETCH referencing the subscription
-  /// (subscribe only).
-  #[arg(long, default_value_t = false)]
-  pub joining_fetch: bool,
+    /// After subscribing, issue a Joining FETCH referencing the subscription
+    /// (subscribe only).
+    #[arg(long, default_value_t = false)]
+    pub joining_fetch: bool,
 
-  /// Joining FETCH start group (subscribe + --joining-fetch only)
-  #[arg(long, default_value_t = 0)]
-  pub joining_start: u64,
+    /// Joining FETCH start group (subscribe + --joining-fetch only)
+    #[arg(long, default_value_t = 0)]
+    pub joining_start: u64,
 
-  /// Joining FETCH type (subscribe + --joining-fetch only)
-  #[arg(long, value_enum, default_value = "relative")]
-  pub joining_type: CliJoiningType,
+    /// Joining FETCH type (subscribe + --joining-fetch only)
+    #[arg(long, value_enum, default_value = "relative")]
+    pub joining_type: CliJoiningType,
 
-  // [YC] add: window player
-  #[arg(long, help = "啟動即時視窗播放模式 (Window Player)")]
-  pub window: bool,
+    // [YC] add: window player
+    #[arg(long, help = "啟動即時視窗播放模式 (Window Player)")]
+    pub window: bool,
+
+    /// [YC] add: 設定輸出圖片的資料夾路徑
+    #[arg(long, default_value = "./output")]
+    pub save_frame_dir: String,
 }

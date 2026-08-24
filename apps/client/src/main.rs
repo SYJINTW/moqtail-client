@@ -76,6 +76,7 @@ async fn main() -> Result<(), anyhow::Error> {
       };
       publisher::run_namespace(moq_conn, config).await
     }
+    // [YC] Main part
     Command::Subscribe => {
       let config = subscriber::SubscribeConfig {
         namespace: cli.namespace,
@@ -95,6 +96,7 @@ async fn main() -> Result<(), anyhow::Error> {
         joining_type: cli.joining_type.into(),
         update_forward_after: cli.update_forward_after,
         window: cli.window, // [YC] add
+        output_dir: cli.save_frame_dir, // [YC] add
       };
       subscriber::run(moq_conn, config).await
     }
