@@ -54,12 +54,15 @@ use crate::scheduler::my_custom_scheduler;
 
 use minifb::{Key, Window, WindowOptions}; // For player
 
+use crate::models::{RasterizerConfig, RasterizerType};
+
 // C++ FFI 函式宣告
 unsafe extern "C" {
-    fn init_gpu_memory(max_points: usize, floats_per_point: usize);
-    fn update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize);
-    fn render_dummy_frame(frame_index: i32, out_rgb_buffer: *mut u8, width: i32, height: i32);
-    fn render_frame_with_camera(
+    // Original 3DGS
+    fn orig_init_gpu_memory(max_points: usize, floats_per_point: usize);
+    fn orig_update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize);
+    fn orig_render_dummy_frame(frame_index: i32, out_rgb_buffer: *mut u8, width: i32, height: i32);
+    fn orig_render_frame_with_camera(
         frame_index: i32,
         out_rgb_buffer: *mut u8,
         width: i32,
@@ -70,8 +73,25 @@ unsafe extern "C" {
         tan_fovx: f32,
         tan_fovy: f32,
     );
-    fn free_gpu_memory();
+    fn orig_free_gpu_memory();
 
+    // LapisGS
+    fn lapisgs_init_gpu_memory(max_points: usize, floats_per_point: usize);
+    fn lapisgs_update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize, resolution: f32);
+    fn lapisgs_render_dummy_frame(frame_index: i32, out_rgb_buffer: *mut u8, width: i32, height: i32);
+    fn lapisgs_render_frame_with_camera(
+        frame_index: i32,
+        out_rgb_buffer: *mut u8,
+        width: i32,
+        height: i32,
+        view_matrix: *const f32,
+        full_proj_matrix: *const f32,
+        cam_pos: *const f32,
+        tan_fovx: f32,
+        tan_fovy: f32,
+    );
+    fn lapisgs_free_gpu_memory();
+    
     // Mesh part
     // 將解析好的 Mesh 資料上傳到 GPU 記憶體
     fn load_mesh_to_gpu(
@@ -97,12 +117,64 @@ unsafe extern "C" {
 }
 
 // =========================================================
+// 統一的渲染器介面 (Trait)
+// =========================================================
+pub trait GSRasterizerBackend: Send + Sync {
+    fn init(&mut self, max_points: usize, floats_per_point: usize);
+    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, resolution: f32);
+    fn render(
+        &self, 
+        // Rendering views
+        frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32,
+        // User traces
+        view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3],
+        tan_fovx: f32, tan_fovy: f32
+    );
+    fn free(&mut self);
+}
+
+// =========================================================
+// 實作 Original 3DGS 包裝
+// =========================================================
+pub struct OriginalRasterizer;
+impl GSRasterizerBackend for OriginalRasterizer {
+    fn init(&mut self, max_points: usize, floats_per_point: usize) {
+        unsafe { orig_init_gpu_memory(max_points, floats_per_point); }
+    }
+    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, _resolution: f32) {
+        unsafe { orig_update_gaussians_on_gpu(data.as_ptr(), num_points, floats_per_point); }
+    }
+    fn render(&self, frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
+        unsafe { orig_render_frame_with_camera(frame_index, rgb_out.as_mut_ptr(), width, height, view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(), tan_fovx, tan_fovy); }
+    }
+    fn free(&mut self) { unsafe { orig_free_gpu_memory(); } }
+}
+
+// =========================================================
+// 實作 LapisGS 包裝
+// =========================================================
+pub struct LapisRasterizer;
+impl GSRasterizerBackend for LapisRasterizer {
+    fn init(&mut self, max_points: usize, floats_per_point: usize) {
+        unsafe { lapisgs_init_gpu_memory(max_points, floats_per_point); }
+    }
+    fn update_points(&mut self, data: &[f32], num_points: usize, floats_per_point: usize, resolution: f32) {
+        unsafe { lapisgs_update_gaussians_on_gpu(data.as_ptr(), num_points, floats_per_point, resolution); }
+    }
+    fn render(&self, frame_index: i32, rgb_out: &mut [u8], width: i32, height: i32, view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3], tan_fovx: f32, tan_fovy: f32) {
+        unsafe { lapisgs_render_frame_with_camera(frame_index, rgb_out.as_mut_ptr(), width, height, view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(), tan_fovx, tan_fovy); }
+    }
+    fn free(&mut self) { unsafe { lapisgs_free_gpu_memory(); } }
+}
+
+// =========================================================
 // Metadata Parser
 // =========================================================
 #[derive(Deserialize, Debug, Clone)]
 pub struct SceneMetadata {
     pub scene_id: String,
     pub version: String,
+    pub rasterizer: RasterizerConfig,
     pub global_bounding_box: BoundingBox,
     pub total_tiles: usize,
     pub tiles: Vec<TileInfo>,
@@ -121,14 +193,15 @@ pub struct TileInfo {
     pub layers: Vec<LayerInfo>,
 }
 
-// 🌟 新增這個 Enum 來嚴格定義支援的 3D 格式
+// 新增這個 Enum 來嚴格定義支援的 3D 格式
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub enum LayerFormat {
     PointCloud,
     Mesh,
     Gaussian,
     LMGMesh,
-    LMGGaussian
+    LMGGaussian,
+    LAPISGS
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -139,6 +212,7 @@ pub struct LayerInfo {
     pub dependency: Vec<u32>,     // 依賴的層級
     pub num_points: usize,        // 點雲數量 (預先分配 GPU 記憶體用)
     pub size_bytes: usize,        // 檔案大小 (Scheduler 計算頻寬用)
+    pub resolutions: f32,         // 通常用 float，這裡直接宣告為 f32 方便轉換
 }
 
 /* -------------------------------------------------------------------------- */
@@ -409,9 +483,9 @@ pub fn load_traces_from_nerf_json(json_path: &str) -> Result<Vec<FrameTrace>, Bo
     Ok(traces)
 }
 
-/* -------------------------------------------------------------------------- */
-/*                            新增這個函式，直接吃記憶體裡的二進位資料                            */
-/* -------------------------------------------------------------------------- */
+// =========================================================
+// 新增這個函式，直接吃記憶體裡的二進位資料
+// =========================================================
 fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
     // 🌟 魔法在這裡：Cursor 會把 Vec<u8> 包裝成一個「虛擬檔案」，讓 Parser 可以讀取
     let mut cursor = Cursor::new(payload);
@@ -449,25 +523,15 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
     None
 }
 
-/* -------------------------------------------------------------------------- */
-/*                                     GPU                                    */
-/* -------------------------------------------------------------------------- */
-// 實作 Drop 確保資源釋放 (優良習慣)
-struct GpuGuard;
-impl Drop for GpuGuard {
-    fn drop(&mut self) {
-        unsafe { free_gpu_memory(); }
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-/*                                  STREAMING                                 */
-/* -------------------------------------------------------------------------- */
+// =========================================================
+// STREAMING
+// =========================================================
 #[derive(Debug)]
 pub enum NetworkCommand {
     Subscribe {
         track_name: String,
         priority: u8,
+        resolution: f32,
     },
     Drop {
         track_name: String,
@@ -740,7 +804,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/nerf_synthetic/hotdog/transforms_train.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
@@ -763,7 +828,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // [通道 A] Scheduler -> Network Engine (下指令)
     let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
     // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲)
-    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize)>();
+    let (tx_data, rx_data) = std_mpsc::channel::<(Vec<f32>, usize, usize, f32)>();
     // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer)
     let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, usize)>();
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
@@ -851,6 +916,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         })
     } else {
         info!("[Client] 啟動 Save to File 模式...");
+
+        std::fs::create_dir_all("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output").unwrap();
+        
         thread::spawn(move || {
             while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
                 let file_name = format!("/home/syjintw/Desktop/streaming/moqtail-client/apps/client/output/frame_{:04}.png", frame_index);
@@ -867,54 +935,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         })
     };
 
-    // // =========================================================
-    // // Updated Thread 1: 啟動 Player (即時顯示渲染結果)
-    // // =========================================================
-    // let player_thread_handle = thread::spawn(move || {
-    //     let width = 800;
-    //     let height = 800;
-        
-    //     // 1. 建立視窗
-    //     let mut window = Window::new(
-    //         "3DGS Streaming Player - MOQtail",
-    //         width,
-    //         height,
-    //         WindowOptions::default(),
-    //     ).expect("無法開啟播放器視窗！");
-
-    //     // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
-    //     window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
-
-    //     // minifb 需要的格式是 ARGB 的 u32 陣列
-    //     let mut window_buffer = vec![0u32; width * height];
-
-    //     // 2. 持續接收渲染好的 RGB 畫面並播放
-    //     while let Ok((rgb_buffer, frame_index)) = rx_img.recv() {
-    //         // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
-    //         if !window.is_open() || window.is_key_down(Key::Escape) {
-    //             info!("[Player] 🛑 視窗被關閉，停止播放。");
-    //             break;
-    //         }
-
-    //         // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
-    //         for i in 0..(width * height) {
-    //             let r = rgb_buffer[i * 3] as u32;
-    //             let g = rgb_buffer[i * 3 + 1] as u32;
-    //             let b = rgb_buffer[i * 3 + 2] as u32;
-    //             // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
-    //             window_buffer[i] = (r << 16) | (g << 8) | b;
-    //         }
-
-    //         // 更新視窗畫面
-    //         window.update_with_buffer(&window_buffer, width, height).unwrap();
-            
-    //         // 可以選擇印出目前幀數 (不想洗版可以註解掉)
-    //         // info!("[Player] 📺 播放 Frame {}", frame_index);
-    //     }
-        
-    //     info!("[Player] 🎉 播放器安全下班！");
-    // });
-
+    // 先把 Metadata 的資訊拷貝出來
+    let rasterizer_type = scene_metadata.rasterizer.backend.clone();
+    let rasterizer_params = serde_json::Value::Null;
+    
     // =========================================================
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
@@ -925,21 +949,34 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     // Thread 3: 啟動 Render Thread (只管畫圖)
     // =========================================================
+    
+
     thread::spawn(move || {
         let frame_duration = Duration::from_secs_f32(1.0 / target_fps as f32);
 
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
-        // 初始化 GPU 記憶體 (挖好最大的 VRAM 空間)
-        unsafe { 
-            init_gpu_memory(max_total_points, floats_per_point);
-        }
+        
+        // 動態選擇渲染引擎！(工廠模式)
+        let mut renderer: Box<dyn GSRasterizerBackend> = match rasterizer_type {
+            RasterizerType::Gaussian => {
+                info!("[Render] 偵測到 Original 3DGS 配置，初始化原版渲染引擎...");
+                Box::new(OriginalRasterizer)
+            },
+            RasterizerType::LAPISGS => {
+                info!("[Render] 偵測到 LapisGS 配置，初始化 Lapis 渲染引擎...");
+                Box::new(LapisRasterizer)
+            },
+        };
+
+        // 透過 Trait 初始化 GPU，完全不需要寫 unsafe
+        renderer.init(max_total_points, floats_per_point);
 
         // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
         info!("[Render] 正在阻塞等待初始點雲 (等待 Scheduler 觸發網路下載)...");
         // 這裡會卡死，直到 Network 收到 point_cloud_0 並送過來
-        if let Ok((init_buffer, num_points, fpp)) = rx_data.recv() {
-            info!("[Render] 收到初始點雲，上傳至 GPU ({} 點)...", num_points);
-            unsafe { update_gaussians_on_gpu(init_buffer.as_ptr(), num_points, fpp); }
+        if let Ok((init_buffer, num_points, fpp, resolution)) = rx_data.recv() {
+            info!("[Render] 收到初始點雲，上傳至 GPU ({} 點, resolution={})...", num_points, resolution);
+            renderer.update_points(&init_buffer, num_points, fpp, resolution);
         }
 
         // --- 階段 2: 30 FPS 即時渲染迴圈 ---
@@ -951,23 +988,21 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             let _ = tx_trace.send(trace.cam_pos);
 
             // B. 檢查網路資料 (非阻塞，不卡渲染！)
-            while let Ok((new_buffer, num_points, fpp)) = rx_data.try_recv() {
-                info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點)...", num_points);
-                unsafe { update_gaussians_on_gpu(new_buffer.as_ptr(), num_points, fpp); }
+            while let Ok((new_buffer, num_points, fpp, resolution)) = rx_data.try_recv() {
+                info!("[Render] 背景收到新資料，正在更新 GPU (新增 {} 點, resolution={})...", num_points, resolution);
+                renderer.update_points(&new_buffer, num_points, fpp, resolution);
             }
 
-            // C. 執行 C++ 渲染
-            unsafe {
-                render_frame_with_camera(
-                    frame_index as i32, 
-                    rgb_buffer.as_mut_ptr(), 
-                    width as i32, height as i32,
-                    trace.view_matrix.as_ptr(), 
-                    trace.full_proj_matrix.as_ptr(), 
-                    trace.cam_pos.as_ptr(),
-                    trace.tan_fovx, trace.tan_fovy,
-                );
-            }
+            // C. 執行 C++ 渲染 / 透過 Trait 執行渲染
+            renderer.render(
+                frame_index as i32, 
+                &mut rgb_buffer, 
+                width as i32, height as i32,
+                &trace.view_matrix, 
+                &trace.full_proj_matrix, 
+                &trace.cam_pos,
+                trace.tan_fovx, trace.tan_fovy,
+            );
 
             // 4. 丟給 Save Thread
             let _ = tx_img.send((rgb_buffer.clone(), frame_index));
@@ -977,9 +1012,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 thread::sleep(frame_duration - elapsed);
             }
         }
-        unsafe { 
-            free_gpu_memory();
-        }
+        
+        renderer.free();
         info!("[Render] 渲染迴圈結束！");
     });
     
@@ -992,7 +1026,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // 只要 Scheduler 或 Render 發送指令過來，這裡就會觸發
     while let Some(command) = rx_req.recv().await {
         match command {
-            NetworkCommand::Subscribe { track_name, priority } => {
+            NetworkCommand::Subscribe { track_name, priority, resolution} => {
                 info!("[Network Engine] 啟動下載任務: {}", track_name);
                 
                 let req_id = request_counter;
@@ -1020,7 +1054,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                 Ok(payload) => {
                                     info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
                                     if let Some((flat_buffer, num_points, fpp)) = parse_ply_from_memory(&payload) {
-                                        let _ = tx_data_clone.send((flat_buffer, num_points, fpp));
+                                        let _ = tx_data_clone.send((flat_buffer, num_points, fpp, resolution));
                                     }
                                 }
                                 Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),

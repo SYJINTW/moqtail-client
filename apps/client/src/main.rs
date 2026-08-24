@@ -20,6 +20,7 @@ mod stats;
 mod subscriber;
 mod utils;
 mod scheduler; // 告訴編譯器把 scheduler.rs 納入編譯清單
+mod models; // 告訴編譯器把 model.rs 納入編譯清單
 
 use clap::Parser;
 use cli::{Cli, Command};
