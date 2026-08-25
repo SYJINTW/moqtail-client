@@ -940,9 +940,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let floats_per_point = 59;
 
     // User Traces
-    // let trace_path = "/home/syjintw/Desktop/dataset/nerf_synthetic/hotdog/transforms_train.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
