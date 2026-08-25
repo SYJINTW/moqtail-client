@@ -219,6 +219,8 @@ impl RendererBackend for MeshRasterizer {
         match chunk {
             SceneChunk::Mesh { verts, colors, faces } => {
                 self.renderer.add_mesh(&verts, &colors, &faces);
+                let (total_verts, total_faces) = self.renderer.mesh_stats();
+                info!("[Render] Mesh 已累積 {} 頂點, {} 個面片。", total_verts, total_faces);
             }
             SceneChunk::Gaussians { .. } => {
                 error!("[Render] Mesh 後端收到 3DGS 點雲資料，請檢查 Metadata 的 rasterizer.backend 與 layer.format 是否一致。");
@@ -299,6 +301,8 @@ struct GaussianPoint {
     f_rest: [f32; 45],
     // 標準 Mesh 的頂點顏色 (red/green/blue)，負值代表這個 PLY 沒有這些屬性
     r: f32, g: f32, b: f32,
+    // f_dc_* 預設是 0.0，無法用值本身分辨「真的是 0」還是「這個 PLY 沒有這個屬性」
+    has_f_dc: bool,
 }
 
 impl Default for GaussianPoint {
@@ -311,6 +315,7 @@ impl Default for GaussianPoint {
             rot_0: 0.0, rot_1: 0.0, rot_2: 0.0, rot_3: 0.0,
             f_rest: [0.0; 45], // 直接將 45 個元素全部初始化為 0.0
             r: -1.0, g: -1.0, b: -1.0,
+            has_f_dc: false,
         }
     }
 }
@@ -329,9 +334,9 @@ impl PropertyAccess for GaussianPoint {
                 "x" => self.x = v,
                 "y" => self.y = v,
                 "z" => self.z = v,
-                "f_dc_0" => self.f_dc_0 = v,
-                "f_dc_1" => self.f_dc_1 = v,
-                "f_dc_2" => self.f_dc_2 = v,
+                "f_dc_0" => { self.f_dc_0 = v; self.has_f_dc = true; }
+                "f_dc_1" => { self.f_dc_1 = v; self.has_f_dc = true; }
+                "f_dc_2" => { self.f_dc_2 = v; self.has_f_dc = true; }
                 // 有些 Mesh 會把顏色存成 0~255 的 float
                 "red" => self.r = v / 255.0,
                 "green" => self.g = v / 255.0,
@@ -397,6 +402,9 @@ impl PropertyAccess for MeshFace {
 /// 3DGS 球諧函數 (SH) 的直流分量常數，用來把 f_dc 轉回一般 RGB
 const SH_C0: f32 = 0.28209479177387814;
 
+/// 完全沒有顏色資訊時的灰階，與 Python 的 `torch.ones_like(verts) * 0.7` 一致
+const GRAY_FALLBACK: f32 = 0.7;
+
 fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec<i32>)> {
     let mut cursor = std::io::Cursor::new(payload);
     
@@ -417,16 +425,21 @@ fn parse_mesh_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, Vec<f32>, Vec
             verts.push(point.y);
             verts.push(point.z);
             
+            // 顏色來源的優先順序刻意對齊 Python 的 mesh_renderer_nvdiffrast：
+            // 有頂點色就用頂點色，否則退回灰色 0.7。中間多一層 f_dc 是給 3DGS
+            // 產生的 mesh 用的，那種檔案沒有 red/green/blue 但有球諧函數。
             if point.r >= 0.0 {
-                // 情況 A：標準 Mesh，直接讀到了 red/green/blue
                 colors.push(point.r);
                 colors.push(point.g);
                 colors.push(point.b);
-            } else {
-                // 情況 B：3DGS 產生的 Mesh，只有 f_dc_*，需要從 SH 轉回 RGB
+            } else if point.has_f_dc {
                 colors.push((point.f_dc_0 * SH_C0 + 0.5).clamp(0.0, 1.0));
                 colors.push((point.f_dc_1 * SH_C0 + 0.5).clamp(0.0, 1.0));
                 colors.push((point.f_dc_2 * SH_C0 + 0.5).clamp(0.0, 1.0));
+            } else {
+                colors.push(GRAY_FALLBACK);
+                colors.push(GRAY_FALLBACK);
+                colors.push(GRAY_FALLBACK);
             }
         }
     }

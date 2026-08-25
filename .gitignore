@@ -241,4 +241,5 @@ relay.log.*
 
 ### [YC] Additional ###
 # Ignore all exp files
-output/
+# 涵蓋 output/ 以及自訂的 --save-frame-dir (例如 output_3dgs/, output_mesh/)
+output*/

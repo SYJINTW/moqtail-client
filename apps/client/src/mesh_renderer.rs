@@ -9,6 +9,18 @@ use wgpu::util::DeviceExt;
 /// 背景 (沒有任何三角面片覆蓋) 的線性深度值，對齊 Python 端的 bg_mask 慣例。
 pub const BACKGROUND_DEPTH: f32 = -1.0;
 
+/// 背景顏色。Python 那邊 mesh_renderer_nvdiffrast 的預設是白色 (1.0, 1.0, 1.0)，
+/// 這裡跟 3DGS 後端一致用黑色；要換成白底只要改這一行。
+const BACKGROUND_COLOR: [f32; 3] = [0.0, 0.0, 0.0];
+
+/// 輸出貼圖用非 sRGB 的 Unorm。
+///
+/// 這點必須跟 Python 對齊：nvdiffrast 是把 dr.interpolate 出來的 0~1 頂點顏色
+/// 原封不動存進 tensor，之後直接乘 255 落地。如果這裡用 Rgba8UnormSrgb，wgpu 會
+/// 把 fragment shader 的輸出當成 linear 值再編碼成 sRGB，0.5 會變成 187 而不是
+/// 128，整張圖偏亮、對比被壓掉，看起來就是顏色很淡。
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 // 頂點結構
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -120,7 +132,7 @@ impl MeshRenderer {
                 targets: &[
                     // Target 0: RGB Color
                     Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: COLOR_FORMAT,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
@@ -161,7 +173,7 @@ impl MeshRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: COLOR_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         };
@@ -278,9 +290,11 @@ impl MeshRenderer {
         rgb_out: &mut [u8],
         depth_out: Option<&mut [f32]>,
     ) {
-        // 還沒收到任何面片時輸出純黑背景，避免下游拿到空 buffer。
+        // 還沒收到任何面片時輸出純背景色，避免下游拿到空 buffer。
         if self.indices.is_empty() || self.vertex_buffer.is_none() {
-            rgb_out.fill(0);
+            for (i, px) in rgb_out.iter_mut().enumerate() {
+                *px = (BACKGROUND_COLOR[i % 3] * 255.0).round() as u8;
+            }
             if let Some(depth) = depth_out {
                 depth.fill(BACKGROUND_DEPTH);
             }
@@ -328,7 +342,12 @@ impl MeshRenderer {
                         view: &color_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: BACKGROUND_COLOR[0] as f64,
+                                g: BACKGROUND_COLOR[1] as f64,
+                                b: BACKGROUND_COLOR[2] as f64,
+                                a: 1.0,
+                            }),
                             store: wgpu::StoreOp::Store,
                         },
                     }),
