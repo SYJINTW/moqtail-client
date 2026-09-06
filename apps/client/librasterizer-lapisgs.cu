@@ -6,6 +6,15 @@
 
 #include "cuda_rasterizer/rasterizer.h"
 
+#define CUDA_CHECK(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            std::cerr << "[CUDA ERROR] " << cudaGetErrorString(err) \
+                       << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
+        } \
+    } while (0)
+
 namespace
 {
     std::mutex gpu_mutex; // 用來防止「正在拷貝資料」時「又同時去渲染它」
@@ -245,7 +254,8 @@ extern "C"
         cudaMalloc((void **)&d_opacities, max_points * sizeof(float));
         cudaMalloc((void **)&d_scales, max_points * 3 * sizeof(float));
         cudaMalloc((void **)&d_rotations, max_points * 4 * sizeof(float));
-        
+        cudaMalloc((void **)&d_radii, max_points * sizeof(int));
+
         // 配置 resolutions 記憶體 (每個點 1 個 float)
         cudaMalloc((void**)&d_resolutions, max_points * sizeof(float));
         // // 如果初始值需要是 1 或特定數值，可以在這裡 cudaMemset
@@ -278,6 +288,7 @@ extern "C"
         // 2. 拷貝 Rust 傳來的新資料到 GPU 的尾端
         // 注意：目標指標變成了 d_raw_aos_data + aos_offset
         cudaMemcpy(d_raw_aos_data + aos_offset, host_new_data, new_points * floats_per_point * sizeof(float), cudaMemcpyHostToDevice);
+        // CUDA_CHECK(cudaGetLastError());   // ← 加這行 Debug，確認拷貝本身沒問題
 
         // 3. 啟動 Kernel，只針對這批「新進來」的點進行 AoS -> SoA 轉換
         int threads = 256;
@@ -289,7 +300,9 @@ extern "C"
             d_raw_aos_data, d_means3D, d_shs, d_opacities, d_scales, d_rotations,
             resolution, d_resolutions
         );
+        // CUDA_CHECK(cudaGetLastError()); // ← 加這行 Debug
         cudaDeviceSynchronize();
+        // CUDA_CHECK(cudaGetLastError()); // ← 加這行 Debug
 
         // 4. 累加系統總點數！
         // 這樣一來，下一幀 Rasterizer 在 forward 時，就會自動畫出全部 (舊+新) 的高斯球
@@ -547,6 +560,8 @@ extern "C"
             {
                 std::cerr << "[C++] Rasterizer 執行失敗！" << std::endl;
             }
+            // CUDA_CHECK(cudaGetLastError());   // ← 加這行 Debug，這是最關鍵的一行，之前完全沒有
+            // CUDA_CHECK(cudaDeviceSynchronize());  // ← 確認 forward() 內部的 kernel 真的跑完、沒出錯
 
             // --- 4. 將 Float (C,H,W) 轉成 RGB (H,W,C) ---
             // 注意：我們必須借用一塊 GPU 記憶體來裝 RGB，因為 out_rgb_buffer 在 CPU 上
@@ -555,12 +570,15 @@ extern "C"
             dim3 threads(16, 16);
             dim3 blocks((width + 15) / 16, (height + 15) / 16);
             convert_image_format_kernel<<<blocks, threads>>>(width, height, d_render_out_float, d_temp_rgb);
-
+            // CUDA_CHECK(cudaGetLastError()); // ← 再檢查一次
+            
             // 等待 GPU 運算全部完成
             cudaDeviceSynchronize();
+            // CUDA_CHECK(cudaGetLastError()); // ← 再檢查一次
 
             // --- 5. 將結果拷貝回 Rust 提供的 CPU 記憶體 ---
             cudaMemcpy(out_rgb_buffer, d_temp_rgb, width * height * 3, cudaMemcpyDeviceToHost);
+            // CUDA_CHECK(cudaGetLastError());   // ← 拷貝回 host 是否成功
 
             // --- 6. 釋放本次 Frame 借用的所有 GPU Workspace ---
             for (void *ptr : temp_buffers)

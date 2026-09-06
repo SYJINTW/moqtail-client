@@ -95,6 +95,26 @@ unsafe extern "C" {
 }
 
 // =========================================================
+// Log
+// =========================================================
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DownloadLogEntry {
+    pub timestamp_ms: u128,      // wall clock (epoch ms)，方便對到其他系統的 log
+    pub track_name: String,
+    pub tile_id: String,
+    pub layer_id: u32,
+    pub relay_url: String,       // 你連線用的 relay 位址
+    pub subscribe_rtt_ms: f64,   // 送出 SUBSCRIBE -> 收到 SubscribeOk
+    pub ttfb_ms: f64,            // SubscribeOk -> 收到第一個 object (Time to First Byte)
+    pub download_ms: f64,        // 第一個 object -> 收完整份
+    pub total_ms: f64,           // 從頭到尾
+    pub size_bytes: usize,
+    pub throughput_mbps: f64,
+    pub cache_hit_guess: bool,   // 用 TTFB 猜的，非權威，見下方說明
+}
+
+
+// =========================================================
 // Network Worker -> Render Thread 之間傳遞的一塊場景資料
 // 不同後端吃的資料形狀不一樣，用 enum 包起來走同一條通道
 // =========================================================
@@ -233,6 +253,49 @@ impl RendererBackend for MeshRasterizer {
         // wgpu 的資源會隨著 MeshRenderer 被 drop 自動釋放
     }
     fn produces_depth(&self) -> bool { true }
+}
+
+// =========================================================
+// 實作 LMG 包裝
+// =========================================================
+pub struct LmgRasterizer {
+    mesh_renderer: MeshRenderer,      // 复用你现有 wgpu mesh 渲染器
+    // gaussian 部分透过 FFI 呼叫 lmg 专属的 CUDA 函式
+}
+
+impl RendererBackend for LmgRasterizer {
+    fn upload(&mut self, chunk: SceneChunk) {
+        match chunk {
+            SceneChunk::Mesh { verts, colors, faces } => {
+                self.mesh_renderer.add_mesh(&verts, &colors, &faces);
+            }
+            SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution } => {
+                unsafe {
+                    lmg_update_gaussians_on_gpu(buffer.as_ptr(), num_points, floats_per_point, resolution);
+                }
+            }
+        }
+    }
+
+    fn render(&self, frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, width: i32, height: i32, view_matrix: &[f32;16], full_proj_matrix: &[f32;16], cam_pos: &[f32;3], tan_fovx: f32, tan_fovy: f32) {
+        // 第一階段：渲染 mesh，拿到 RGB + depth（CPU 端）
+        let mut mesh_depth = vec![0f32; (width * height) as usize];
+        self.mesh_renderer.render_into(full_proj_matrix, rgb_out, Some(&mut mesh_depth));
+
+        // 第二階段：把 mesh 的 RGB+depth 當背景，餵給 LMG Gaussian rasterizer
+        unsafe {
+            lmg_render_frame_with_camera(
+                frame_index,
+                rgb_out.as_mut_ptr(),   // in-place：LMG 直接在這塊 buffer 上疊加/覆寫最終合成結果
+                mesh_depth.as_ptr(),    // 新增：mesh 深度圖，給 occlusion 判斷用
+                width, height,
+                view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(),
+                tan_fovx, tan_fovy,
+            );
+        }
+    }
+
+    fn produces_depth(&self) -> bool { false } // 最終輸出只需要 RGB，depth 是內部中繼資料
 }
 
 // =========================================================
@@ -683,9 +746,10 @@ pub enum NetworkCommand {
 async fn receive_single_file(
     connection: &Arc<TransportConnection>,
     expected_alias: u64,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Instant)> {
     let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
-    
+    let mut first_byte_at: Option<Instant> = None;
+
     info!("[Client] 等待 Publisher 開啟資料通道 (期待 track_alias={})...", expected_alias);
     loop {
         let stream = connection.accept_uni().await?;
@@ -702,6 +766,9 @@ async fn receive_single_file(
             let (next_handler, object) = handler.next_object().await;
             match object {
                 Some(obj) => {
+                    if first_byte_at.is_none() {
+                        first_byte_at = Some(Instant::now()); // ttfb
+                    }
                     if obj.track_alias == expected_alias {
                         let chunk = obj.payload.unwrap_or_default().to_vec();
                         full_payload.extend_from_slice(&chunk); // 將積木接上去
@@ -714,7 +781,7 @@ async fn receive_single_file(
                     // Object 為 None 代表 Server 發送完畢並強制 Flush() 關閉通道了
                     info!("[Client] 資料通道關閉，接收完畢！");
                     if !full_payload.is_empty() {
-                        return Ok(full_payload);
+                        return Ok((full_payload, first_byte_at.unwrap_or_else(Instant::now)));
                     } else {
                         // 如果這個通道是空的，就跳出內層迴圈，繼續等下一個通道
                         break;
@@ -936,7 +1003,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let target_fps = 10;
     let width = 800;
     let height = 800;
-    let max_total_points = 5_000_000; // 假設你整個場景疊加起來最多不會超過 500 萬點
+    let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 500 萬點
     let floats_per_point = 59;
 
     // User Traces
@@ -970,6 +1037,23 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, Option<Vec<f32>>, usize)>();
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
+    // [通道 E] Network Worker -> Log Thread
+    let (tx_log, rx_log) = std_mpsc::channel::<DownloadLogEntry>();
+    
+    let output_dir = config.output_dir.clone(); 
+    std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
+        error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
+    });
+    let log_path = format!("{}/download_log.csv", config.output_dir);
+    thread::spawn(move || {
+        let mut wtr = csv::Writer::from_path(&log_path).expect("無法建立 log 檔案");
+        while let Ok(entry) = rx_log.recv() {
+            let _ = wtr.serialize(&entry);
+            let _ = wtr.flush(); // 即時 flush，方便邊跑邊尾看
+        }
+        info!("[Log Worker] Log 執行緒安全下班！");
+    });
+    
 
     // =========================================================
     // 請求 Metadata (同步等待)
@@ -984,7 +1068,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         config.group_order,
         config.forward,
     ).await?;
-    let meta_payload = receive_single_file(&connection, meta_alias).await?;
+    let (meta_payload, _) = receive_single_file(&connection, meta_alias).await?;
     drop(meta_stream);
     
     info!("[Client] 成功收到 Metadata 字節 (大小: {} bytes)，準備解析...", meta_payload.len());
@@ -1001,6 +1085,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         return Err(anyhow::anyhow!("Metadata parsing failed: {}", e));
       }
     };
+
+    let track_meta: Arc<HashMap<String, (String, u32)>> = Arc::new(
+        scene_metadata.tiles.iter()
+            .flat_map(|t| {
+                let tile_id = t.tile_id.clone();
+                t.layers.iter().map(move |l| (l.track_name.clone(), (tile_id.clone(), l.layer_id)))
+            })
+            .collect()
+        );
+    info!("[Client] 已建立 track_name -> (tile_id, layer_id) 對照表，共 {} 筆", track_meta.len());
     
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -1053,11 +1147,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         })
     } else {
         info!("[Client] 啟動 Save to File 模式...");
-
-        let output_dir = config.output_dir.clone(); 
-        std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
-            error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
-        });
         
         thread::spawn(move || {
             while let Ok((rgb_buffer, depth_buffer, frame_index)) = rx_img.recv() {
@@ -1204,12 +1293,20 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let conn_clone = connection.clone();
                 let ns = config.namespace.clone();
                 let tx_data_clone = tx_data.clone();
+                let tx_log_clone = tx_log.clone();
                 let track_clone = track_name.clone();
+                // let relay_url = config.relay_url.clone();
+                let relay_url = "unknown".to_string();
+                let (tile_id, layer_id) = track_meta.get(&track_name).cloned().unwrap_or(("unknown".into(), 0));
                 let order = config.group_order;
                 let forward = config.forward;
 
                 // 派一個 Worker 去處理網路下載
                 let handle = tokio::spawn(async move {
+                    let t0 = Instant::now();
+                    let wall_clock_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+
                     match subscribe_track(
                         &conn_clone, 
                         &ns, 
@@ -1218,24 +1315,46 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                         priority, 
                         order, 
                         forward
-                    ).await {Ok((layer_alias, stream)) => {
+                    ).await {
+                        Ok((layer_alias, stream)) => {
+                            let t1 = Instant::now(); // SubscribeOk 到手的時刻
                             match receive_single_file(&conn_clone, layer_alias).await {
-                                Ok(payload) => {
+                                Ok((payload, t_first_byte)) => {
                                     info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
+                                    let t3 = Instant::now();
+                                    let size = payload.len();
+                                    let subscribe_rtt_ms = (t1 - t0).as_secs_f64() * 1000.0;
+                                    let ttfb_ms = (t_first_byte - t1).as_secs_f64() * 1000.0;
+                                    let download_ms = (t3 - t_first_byte).as_secs_f64() * 1000.0;
+                                    let total_ms = (t3 - t0).as_secs_f64() * 1000.0;
+                                    let throughput_mbps = if download_ms > 0.0 {
+                                        (size as f64 * 8.0) / (download_ms / 1000.0) / 1_000_000.0
+                                    } else { 0.0 };
+                                    const CACHE_HIT_TTFB_THRESHOLD_MS: f64 = 5.0; // ⚠️ 需要你實測校準
+                                    let cache_hit_guess = ttfb_ms < CACHE_HIT_TTFB_THRESHOLD_MS;
+                                    
+                                    let _ = tx_log_clone.send(DownloadLogEntry {
+                                        timestamp_ms: wall_clock_ms,
+                                        track_name: track_clone.clone(),
+                                        tile_id, layer_id, relay_url,
+                                        subscribe_rtt_ms, ttfb_ms, download_ms, total_ms,
+                                        size_bytes: size, throughput_mbps, cache_hit_guess,
+                                    });
+
                                     match parse_layer_payload(&payload, &format, resolution) {
                                         Some(chunk) => { let _ = tx_data_clone.send(chunk); }
                                         None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
                                     }
                                 }
-                                Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
-                            }
-                            drop(stream);
+                            Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
                         }
-                        Err(e) => error!("訂閱 {} 失敗: {:?}", track_clone, e),
+                        drop(stream);
                     }
-                });
+                    Err(e) => error!("訂閱 {} 失敗: {:?}", track_clone, e),
+                }
+            });
 
-                active_tasks.insert(track_name, handle);
+            active_tasks.insert(track_name, handle);
             }
             
             NetworkCommand::Drop { track_name } => {

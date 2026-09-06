@@ -32,13 +32,36 @@ namespace
     // 官方 Rasterizer 輸出的 Float 影像 (C, H, W)
     float *d_render_out_float = nullptr;
 
-    // // [LMG] 獨立的 Workspace 記憶體緩衝區
-    // char* d_geom_buffer = nullptr; size_t geom_buffer_size = 0;
-    // char* d_bin_buffer = nullptr;  size_t bin_buffer_size = 0;
-    // char* d_img_buffer = nullptr;  size_t img_buffer_size = 0;
+    // [LMG] 獨立的 Workspace 記憶體緩衝區 (grow-only，跨幀重複使用，不再每幀 malloc/free)
+    char* d_geom_buffer = nullptr; size_t geom_buffer_size = 0;
+    char* d_bin_buffer = nullptr;  size_t bin_buffer_size = 0;
+    char* d_img_buffer = nullptr;  size_t img_buffer_size = 0;
+
+    // 每幀固定大小的 Workspace (相機參數 / 背景色 / RGB 輸出)，同樣在 init 時配置一次
+    float *d_cam_pos = nullptr;
+    float *d_view_matrix = nullptr;
+    float *d_full_proj_matrix = nullptr;
+    float *d_bg_color = nullptr;
+    uint8_t *d_temp_rgb = nullptr;
 
     // 記錄我們一開始在 init_gpu_memory 申請的最大容量，防止溢位
     size_t max_capacity_points = 0;
+
+    // 只有在需要的空間比目前保留的還大時，才重新配置；否則直接複用舊的 buffer。
+    // 對齊官方 3DGS binding 裡 resizeFunctional 的做法。
+    char *resize_buffer(char *&buffer, size_t &current_size, size_t required_size)
+    {
+        if (required_size > current_size)
+        {
+            if (buffer != nullptr)
+            {
+                cudaFree(buffer);
+            }
+            cudaMalloc((void **)&buffer, required_size);
+            current_size = required_size;
+        }
+        return buffer;
+    }
 
     // ==========================================
     // Kernel 1: 將 AoS 解包成 SoA (GPU 平行處理)
@@ -246,6 +269,13 @@ extern "C"
 
         // 假設最大解析度是 1920x1080
         cudaMalloc((void **)&d_render_out_float, 1920 * 1080 * 3 * sizeof(float));
+        cudaMalloc((void **)&d_temp_rgb, 1920 * 1080 * 3 * sizeof(uint8_t));
+
+        // [Perf] 每幀都要用到、大小固定的 Workspace，一次配置起來，避免每幀 malloc/free
+        cudaMalloc((void **)&d_cam_pos, 3 * sizeof(float));
+        cudaMalloc((void **)&d_view_matrix, 16 * sizeof(float));
+        cudaMalloc((void **)&d_full_proj_matrix, 16 * sizeof(float));
+        cudaMalloc((void **)&d_bg_color, 3 * sizeof(float));
     }
 
     // 2. 每 5 秒呼叫一次，只做資料覆蓋 (Zero-copy 從 Host 到 Device)
@@ -325,26 +355,15 @@ extern "C"
 
             float bg_color_cpu[3] = {0.0f, 0.0f, 0.0f}; // 黑色背景
 
-            // --- 2. 準備 Workspace 分配器 ---
-            std::vector<void *> temp_buffers;
-            auto allocate_workspace = [&temp_buffers](size_t size)
-            {
-                void *ptr = nullptr;
-                if (size > 0)
-                {
-                    cudaMalloc(&ptr, size);
-                    temp_buffers.push_back(ptr);
-                }
-                return (char *)ptr;
-            };
+            // --- 2. 準備 Workspace 分配器 (幾何 / 分箱 / 影像三塊都是 grow-only，重複使用) ---
+            auto geom_allocator = [](size_t size) -> char *
+            { return resize_buffer(d_geom_buffer, geom_buffer_size, size); };
+            auto binning_allocator = [](size_t size) -> char *
+            { return resize_buffer(d_bin_buffer, bin_buffer_size, size); };
+            auto img_allocator = [](size_t size) -> char *
+            { return resize_buffer(d_img_buffer, img_buffer_size, size); };
 
-            // 將 CPU 的參數拷貝到 GPU (這才是正確的指標！)
-            // 將本幀的攝影機參數傳至 GPU
-            float *d_cam_pos = (float *)allocate_workspace(3 * sizeof(float));
-            float *d_view_matrix = (float *)allocate_workspace(16 * sizeof(float));
-            float *d_full_proj_matrix = (float *)allocate_workspace(16 * sizeof(float));
-            float *d_bg_color = (float *)allocate_workspace(3 * sizeof(float));
-
+            // 相機參數／背景色 buffer 是 init 時就配置好的固定大小，這裡只做覆蓋內容
             cudaMemcpy(d_cam_pos, cam_pos_cpu, 3 * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemcpy(d_view_matrix, view_matrix_cpu, 16 * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemcpy(d_full_proj_matrix, full_proj_matrix_cpu, 16 * sizeof(float), cudaMemcpyHostToDevice);
@@ -357,7 +376,7 @@ extern "C"
             {
                 // [LMG] 使用改名後的 LMGRasterizer，並且完美對齊 LMG 的參數！
                 LMGRasterizer::Rasterizer::forward(
-                    allocate_workspace, allocate_workspace, allocate_workspace, // 🌟 傳入三個獨立的分配器
+                    geom_allocator, binning_allocator, img_allocator, // 🌟 傳入三個獨立的 grow-only 分配器
                     current_num_points, D, M,
                     d_bg_color, width, height, 
                     d_means3D, d_shs, nullptr, d_opacities, d_scales, 1.0f, d_rotations, nullptr,
@@ -376,9 +395,7 @@ extern "C"
             }
 
             // --- 4. 將 Float (C,H,W) 轉成 RGB (H,W,C) ---
-            // 注意：我們必須借用一塊 GPU 記憶體來裝 RGB，因為 out_rgb_buffer 在 CPU 上
-            uint8_t *d_temp_rgb = (uint8_t *)allocate_workspace(width * height * 3 * sizeof(uint8_t));
-
+            // d_temp_rgb 是 init 時就配置好的固定大小 buffer (依 1920x1080 上限)，這裡直接複用
             dim3 threads(16, 16);
             dim3 blocks((width + 15) / 16, (height + 15) / 16);
             convert_image_format_kernel<<<blocks, threads>>>(width, height, d_render_out_float, d_temp_rgb);
@@ -388,12 +405,6 @@ extern "C"
 
             // --- 5. 將結果拷貝回 Rust 提供的 CPU 記憶體 ---
             cudaMemcpy(out_rgb_buffer, d_temp_rgb, width * height * 3, cudaMemcpyDeviceToHost);
-
-            // --- 6. 釋放本次 Frame 借用的所有 GPU Workspace ---
-            for (void *ptr : temp_buffers)
-            {
-                cudaFree(ptr);
-            }
         }
 
         // ==========================================
@@ -448,10 +459,25 @@ extern "C"
             cudaFree(d_render_out_float);
             d_render_out_float = nullptr;
 
-            // [LMG] 釋放深度背景值與 Workspace 緩衝區
-            cudaFree(d_depth_background); 
+            // [LMG] 釋放深度背景值
+            cudaFree(d_depth_background);
             d_depth_background = nullptr;
-            
+
+            // [Perf] 釋放 grow-only 的 geom/binning/img workspace
+            if (d_geom_buffer != nullptr) { cudaFree(d_geom_buffer); d_geom_buffer = nullptr; }
+            geom_buffer_size = 0;
+            if (d_bin_buffer != nullptr) { cudaFree(d_bin_buffer); d_bin_buffer = nullptr; }
+            bin_buffer_size = 0;
+            if (d_img_buffer != nullptr) { cudaFree(d_img_buffer); d_img_buffer = nullptr; }
+            img_buffer_size = 0;
+
+            // [Perf] 釋放每幀固定大小的 workspace (相機參數／背景色／RGB 輸出)
+            cudaFree(d_cam_pos); d_cam_pos = nullptr;
+            cudaFree(d_view_matrix); d_view_matrix = nullptr;
+            cudaFree(d_full_proj_matrix); d_full_proj_matrix = nullptr;
+            cudaFree(d_bg_color); d_bg_color = nullptr;
+            cudaFree(d_temp_rgb); d_temp_rgb = nullptr;
+
             current_num_points = 0;
             std::cout << "[C++] 所有 GPU 記憶體已釋放。" << std::endl;
         }
