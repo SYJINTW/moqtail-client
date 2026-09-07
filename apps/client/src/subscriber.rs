@@ -32,7 +32,7 @@ use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::RecvDataStream;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Mutex as TokioMutex};
 use tracing::{debug, error, info};
 
 // [YC] add
@@ -119,19 +119,47 @@ pub struct DownloadLogEntry {
 // 不同後端吃的資料形狀不一樣，用 enum 包起來走同一條通道
 // =========================================================
 pub enum SceneChunk {
+    /// Mesh：頂點 (每點 3 個 f32)、頂點顏色 (每點 3 個 f32)、三角面片索引 (每面 3 個 i32)
+    Mesh {
+        tile_id: String,
+        layer_id: u32,
+        verts: Vec<f32>,
+        colors: Vec<f32>,
+        faces: Vec<i32>,
+    },
     /// 3DGS / LapisGS：攤平成 num_points * floats_per_point 的 f32 陣列
     Gaussians {
+        tile_id: String,
+        layer_id: u32,
         buffer: Vec<f32>,
         num_points: usize,
         floats_per_point: usize,
         resolution: f32,
     },
-    /// Mesh：頂點 (每點 3 個 f32)、頂點顏色 (每點 3 個 f32)、三角面片索引 (每面 3 個 i32)
-    Mesh {
-        verts: Vec<f32>,
-        colors: Vec<f32>,
-        faces: Vec<i32>,
-    },
+}
+
+// =========================================================
+// 通用 gating 機制：任何 layer 若宣告了 dependency，
+// 必須等被依賴的 layer 也「已上傳」才能放行；沒有 dependency 的 layer 永遠直接放行。
+// =========================================================
+#[derive(Default)]
+struct TileRegistry {
+    /// (tile_id, layer_id) -> 是否已經上傳成功
+    uploaded_layers: HashMap<(String, u32), bool>,
+    /// 還在等依賴的 layer，暫存的 chunk
+    pending: HashMap<(String, u32), (SceneChunk, Vec<u32>)>,
+}
+
+impl TileRegistry {
+    fn dependencies_ready(&self, tile_id: &str, dependency: &[u32]) -> bool {
+        dependency.iter().all(|dep_layer_id| {
+            self.uploaded_layers.get(&(tile_id.to_string(), *dep_layer_id)).copied().unwrap_or(false)
+        })
+    }
+
+    fn mark_uploaded(&mut self, tile_id: &str, layer_id: u32) {
+        self.uploaded_layers.insert((tile_id.to_string(), layer_id), true);
+    }
 }
 
 // =========================================================
@@ -204,7 +232,7 @@ impl RendererBackend for LapisRasterizer {
     }
     fn upload(&mut self, chunk: SceneChunk) {
         match chunk {
-            SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution } => {
+            SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution, .. } => {
                 unsafe { lapisgs_update_gaussians_on_gpu(buffer.as_ptr(), num_points, floats_per_point, resolution); }
             }
             other => warn_unexpected_chunk("LapisGS", &other),
@@ -237,7 +265,7 @@ impl RendererBackend for MeshRasterizer {
     }
     fn upload(&mut self, chunk: SceneChunk) {
         match chunk {
-            SceneChunk::Mesh { verts, colors, faces } => {
+            SceneChunk::Mesh { verts, colors, faces, .. } => {
                 self.renderer.add_mesh(&verts, &colors, &faces);
             }
             SceneChunk::Gaussians { .. } => {
@@ -255,48 +283,6 @@ impl RendererBackend for MeshRasterizer {
     fn produces_depth(&self) -> bool { true }
 }
 
-// =========================================================
-// 實作 LMG 包裝
-// =========================================================
-pub struct LmgRasterizer {
-    mesh_renderer: MeshRenderer,      // 复用你现有 wgpu mesh 渲染器
-    // gaussian 部分透过 FFI 呼叫 lmg 专属的 CUDA 函式
-}
-
-impl RendererBackend for LmgRasterizer {
-    fn upload(&mut self, chunk: SceneChunk) {
-        match chunk {
-            SceneChunk::Mesh { verts, colors, faces } => {
-                self.mesh_renderer.add_mesh(&verts, &colors, &faces);
-            }
-            SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution } => {
-                unsafe {
-                    lmg_update_gaussians_on_gpu(buffer.as_ptr(), num_points, floats_per_point, resolution);
-                }
-            }
-        }
-    }
-
-    fn render(&self, frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, width: i32, height: i32, view_matrix: &[f32;16], full_proj_matrix: &[f32;16], cam_pos: &[f32;3], tan_fovx: f32, tan_fovy: f32) {
-        // 第一階段：渲染 mesh，拿到 RGB + depth（CPU 端）
-        let mut mesh_depth = vec![0f32; (width * height) as usize];
-        self.mesh_renderer.render_into(full_proj_matrix, rgb_out, Some(&mut mesh_depth));
-
-        // 第二階段：把 mesh 的 RGB+depth 當背景，餵給 LMG Gaussian rasterizer
-        unsafe {
-            lmg_render_frame_with_camera(
-                frame_index,
-                rgb_out.as_mut_ptr(),   // in-place：LMG 直接在這塊 buffer 上疊加/覆寫最終合成結果
-                mesh_depth.as_ptr(),    // 新增：mesh 深度圖，給 occlusion 判斷用
-                width, height,
-                view_matrix.as_ptr(), full_proj_matrix.as_ptr(), cam_pos.as_ptr(),
-                tan_fovx, tan_fovy,
-            );
-        }
-    }
-
-    fn produces_depth(&self) -> bool { false } // 最終輸出只需要 RGB，depth 是內部中繼資料
-}
 
 // =========================================================
 // Metadata Parser
@@ -707,16 +693,57 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
 }
 
 /// 依 Metadata 宣告的 layer 格式挑選對應的 PLY 解析器
-fn parse_layer_payload(payload: &[u8], format: &LayerFormat, resolution: f32) -> Option<SceneChunk> {
+fn parse_layer_payload(payload: &[u8], format: &LayerFormat, resolution: f32, tile_id: String, layer_id: u32) -> Option<SceneChunk> {
     match format {
         LayerFormat::Mesh | LayerFormat::LMGMesh => {
             let (verts, colors, faces) = parse_mesh_ply_from_memory(payload)?;
-            Some(SceneChunk::Mesh { verts, colors, faces })
+            Some(SceneChunk::Mesh { tile_id, layer_id, verts, colors, faces })
         }
         _ => {
             let (buffer, num_points, floats_per_point) = parse_ply_from_memory(payload)?;
-            Some(SceneChunk::Gaussians { buffer, num_points, floats_per_point, resolution })
+            Some(SceneChunk::Gaussians { tile_id, layer_id, buffer, num_points, floats_per_point, resolution })
         }
+    }
+}
+
+/// 依 dependency 判斷是否放行；不放行就暫存，放行後順便檢查有沒有其他 pending 也跟著解鎖。
+async fn send_or_defer(
+    registry: &Arc<TokioMutex<TileRegistry>>,
+    tx_data: &std_mpsc::Sender<SceneChunk>,
+    tile_id: String,
+    layer_id: u32,
+    dependency: Vec<u32>,
+    chunk: SceneChunk,
+) {
+    let mut reg = registry.lock().await;
+
+    if reg.dependencies_ready(&tile_id, &dependency) {
+        reg.mark_uploaded(&tile_id, layer_id);
+        drop(reg);
+        info!("[TileRegistry] ✅ 放行 tile={} layer={} (dependency={:?} 已滿足)", tile_id, layer_id, dependency);
+        let _ = tx_data.send(chunk);
+
+        // 這個 layer 放行了，可能有其他同 tile 的 layer 正在等它 —— 反覆檢查直到沒有新的可以放行
+        loop {
+            let mut reg2 = registry.lock().await;
+            let ready_key = reg2.pending.iter()
+                .find(|((t, _), (_, dep))| t == &tile_id && reg2.dependencies_ready(t, dep))
+                .map(|(k, _)| k.clone());
+
+            match ready_key {
+                Some(key) => {
+                    let (pending_chunk, _dep) = reg2.pending.remove(&key).unwrap();
+                    reg2.mark_uploaded(&key.0, key.1);
+                    drop(reg2);
+                    info!("[TileRegistry] 🔓 因為 tile={} layer={} 到齊，連帶解鎖 pending 的 tile={} layer={}", tile_id, layer_id, key.0, key.1);
+                    let _ = tx_data.send(pending_chunk);
+                }
+                None => break,
+            }
+        }
+    } else {
+        info!("[TileRegistry] ⏸️  暫存 tile={} layer={} (等待 dependency={:?} 尚未到齊)", tile_id, layer_id, dependency);
+        reg.pending.insert((tile_id, layer_id), (chunk, dependency));
     }
 }
 
@@ -1003,13 +1030,14 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let target_fps = 10;
     let width = 800;
     let height = 800;
-    let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 500 萬點
+    let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
     let floats_per_point = 59;
 
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
@@ -1053,7 +1081,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         }
         info!("[Log Worker] Log 執行緒安全下班！");
     });
-    
 
     // =========================================================
     // 請求 Metadata (同步等待)
@@ -1086,16 +1113,20 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       }
     };
 
-    let track_meta: Arc<HashMap<String, (String, u32)>> = Arc::new(
+    let track_meta: Arc<HashMap<String, (String, u32, Vec<u32>)>> = Arc::new(
         scene_metadata.tiles.iter()
             .flat_map(|t| {
                 let tile_id = t.tile_id.clone();
-                t.layers.iter().map(move |l| (l.track_name.clone(), (tile_id.clone(), l.layer_id)))
+                t.layers.iter().map(move |l| {
+                    (l.track_name.clone(), (tile_id.clone(), l.layer_id, l.dependency.clone()))
+                })
             })
             .collect()
         );
     info!("[Client] 已建立 track_name -> (tile_id, layer_id) 對照表，共 {} 筆", track_meta.len());
     
+    let tile_registry: Arc<TokioMutex<TileRegistry>> = Arc::new(TokioMutex::new(TileRegistry::default()));
+
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
     // =========================================================
@@ -1182,7 +1213,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     tokio::spawn(async move {
-        my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
+        // my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
+        crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req).await;
+
     });
 
     // =========================================================
@@ -1295,9 +1328,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let tx_data_clone = tx_data.clone();
                 let tx_log_clone = tx_log.clone();
                 let track_clone = track_name.clone();
+                let tile_registry_clone = tile_registry.clone();
                 // let relay_url = config.relay_url.clone();
                 let relay_url = "unknown".to_string();
-                let (tile_id, layer_id) = track_meta.get(&track_name).cloned().unwrap_or(("unknown".into(), 0));
+                let (tile_id, layer_id, dependency) = track_meta.get(&track_name).cloned().unwrap_or(("unknown".into(), 0, vec![]));
                 let order = config.group_order;
                 let forward = config.forward;
 
@@ -1336,13 +1370,15 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                     let _ = tx_log_clone.send(DownloadLogEntry {
                                         timestamp_ms: wall_clock_ms,
                                         track_name: track_clone.clone(),
-                                        tile_id, layer_id, relay_url,
+                                        tile_id: tile_id.clone(), layer_id, relay_url,
                                         subscribe_rtt_ms, ttfb_ms, download_ms, total_ms,
                                         size_bytes: size, throughput_mbps, cache_hit_guess,
                                     });
 
-                                    match parse_layer_payload(&payload, &format, resolution) {
-                                        Some(chunk) => { let _ = tx_data_clone.send(chunk); }
+                                    match parse_layer_payload(&payload, &format, resolution, tile_id.clone(), layer_id) {
+                                        Some(chunk) => {
+                                            send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), chunk).await;
+                                        }
                                         None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
                                     }
                                 }
