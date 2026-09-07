@@ -10,6 +10,8 @@ pub enum RasterizerType {
     /// 傳統三角網格，由 wgpu 光柵化 (不需要 CUDA)
     #[serde(rename = "Mesh")]
     Mesh,
+    #[serde(rename = "LMG")]
+    LMG,
 }
 
 #[derive(Deserialize, Debug, Clone)]

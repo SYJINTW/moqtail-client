@@ -6,6 +6,8 @@ fn main() {
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization/");
     println!("cargo:rerun-if-changed=./librasterizer-lapisgs.cu");
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lapisgs/");
+    println!("cargo:rerun-if-changed=./librasterizer-lmg.cu");
+    println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lmg/");
     
     // ==========================================
     // 1. 編譯 Original 3DGS Backend
