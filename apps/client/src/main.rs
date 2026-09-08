@@ -22,6 +22,7 @@ mod utils;
 mod scheduler; // 告訴編譯器把 scheduler.rs 納入編譯清單
 mod models; // 告訴編譯器把 model.rs 納入編譯清單
 mod mesh_renderer; // Mesh 的 wgpu 渲染後端
+mod decoders;
 
 use clap::Parser;
 use cli::{Cli, Command};

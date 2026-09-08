@@ -8,6 +8,8 @@ fn main() {
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lapisgs/");
     println!("cargo:rerun-if-changed=./librasterizer-lmg.cu");
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lmg/");
+    println!("cargo:rerun-if-changed=./librasterizer-draco.cc");
+    println!("cargo:rerun-if-changed=./submodules/Draco-for-3DGS/src/");
     
     // ==========================================
     // 1. 編譯 Original 3DGS Backend
@@ -108,4 +110,21 @@ fn main() {
     // 告訴 Rust 必須連結 CUDA 的系統庫與 C++ 標準庫
     println!("cargo:rustc-link-lib=cudart"); 
     println!("cargo:rustc-link-lib=stdc++"); 
+
+    // ==========================================
+    // 4. 編譯 Draco Decoder Wrapper，連結現成的 libdraco.a
+    // ==========================================
+    let mut build_draco = cc::Build::new();
+    build_draco.cpp(true);
+    build_draco.file("./librasterizer-draco.cc");
+
+    build_draco.include("./submodules/Draco-for-3DGS/src");
+    build_draco.include("./submodules/Draco-for-3DGS/build_dir"); // draco_features.h 在這裡
+
+    build_draco.flag("-std=c++17"); // 待確認：跟 Draco 本身編譯時用的標準一致
+    build_draco.compile("draco_wrapper");
+
+    // 連結 Draco 官方 CMake 編出來的靜態庫
+    println!("cargo:rustc-link-search=native=./submodules/Draco-for-3DGS/build_dir");
+    println!("cargo:rustc-link-lib=static=draco");
 }

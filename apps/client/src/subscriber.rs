@@ -58,6 +58,8 @@ use minifb::{Key, Window, WindowOptions}; // For player
 use crate::mesh_renderer::MeshRenderer;
 use crate::models::{RasterizerConfig, RasterizerType};
 
+// Decoder
+use crate::decoders::{Decoder, DecoderRegistry};
 
 // C++ FFI 函式宣告
 unsafe extern "C" {
@@ -125,13 +127,16 @@ pub struct DownloadLogEntry {
     pub tile_id: String,
     pub layer_id: u32,
     pub relay_url: String,       // 你連線用的 relay 位址
+    pub codec: String,               // 這個 layer 用的 codec
     pub subscribe_rtt_ms: f64,   // 送出 SUBSCRIBE -> 收到 SubscribeOk
     pub ttfb_ms: f64,            // SubscribeOk -> 收到第一個 object (Time to First Byte)
     pub download_ms: f64,        // 第一個 object -> 收完整份
+    pub decode_ms: f64,              // 解碼耗時
     pub total_ms: f64,           // 從頭到尾
-    pub size_bytes: usize,
+    pub compressed_bytes: usize,     // 壓縮後大小（原本的 size_bytes 改名更清楚）
+    pub decompressed_bytes: usize,   // 解壓縮後大小
     pub throughput_mbps: f64,
-    pub cache_hit_guess: bool,   // 用 TTFB 猜的，非權威，見下方說明
+    pub cache_hit_guess: bool,        // 用 TTFB 猜的，非權威，見下方說明
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -456,11 +461,15 @@ pub struct LayerInfo {
     pub layer_id: u32,
     pub track_name: String,       // MOQ 實際訂閱用的 Track 名稱
     pub format: LayerFormat,
+    // #[serde(default = "default_codec")]
+    pub codec: String,            // 資料在線上的「壓縮方式」：例如 "raw", "draco", "gzip", "my_custom_codec"
     pub dependency: Vec<u32>,     // 依賴的層級
     pub num_points: usize,        // 點雲數量 (預先分配 GPU 記憶體用)
     pub size_bytes: usize,        // 檔案大小 (Scheduler 計算頻寬用)
     pub resolutions: f32,         // 通常用 float，這裡直接宣告為 f32 方便轉換
 }
+
+// fn default_codec() -> String { "raw".to_string() }
 
 /* -------------------------------------------------------------------------- */
 /*                           PLY 解析與資料格式 (59 floats)                     */
@@ -948,6 +957,58 @@ async fn receive_single_file(
         }
     }
 }
+
+// // =========================================================
+// // Decoder：把線上收到的（可能壓縮過的）bytes 還原成可以直接餵給
+// // parse_layer_payload 的原始格式 bytes。跟 RendererBackend 一樣走
+// // trait + registry 的可插拔設計。
+// // =========================================================
+// pub trait Decoder: Send + Sync {
+//     /// 解碼一份 payload。輸入是網路收到的原始 bytes，輸出是還原後、
+//     /// 可以直接交給 parse_layer_payload 的 bytes（通常就是標準 PLY）。
+//     fn decode(&self, compressed: &[u8]) -> Result<Vec<u8>>;
+
+//     /// 這個 decoder 對應的 codec 名稱，要跟 metadata 裡的 `codec` 欄位字串一致
+//     fn codec_name(&self) -> &'static str;
+// }
+
+// /// 目前系統預設：資料本來就沒壓縮，原封不動傳回去。
+// /// 這是你「現在」實際在用的行為，先把它變成一個顯式的 decoder，
+// /// 而不是隱含假設。
+// pub struct RawDecoder;
+// impl Decoder for RawDecoder {
+//     fn decode(&self, compressed: &[u8]) -> Result<Vec<u8>> {
+//         Ok(compressed.to_vec())
+//     }
+//     fn codec_name(&self) -> &'static str { "raw" }
+// }
+
+// // =========================================================
+// // Decoder Registry：codec 名稱 -> Decoder 實作
+// // =========================================================
+// pub struct DecoderRegistry {
+//     decoders: HashMap<String, Box<dyn Decoder>>,
+// }
+
+// impl DecoderRegistry {
+//     pub fn new() -> Self {
+//         let mut registry = Self { decoders: HashMap::new() };
+//         registry.register(Box::new(RawDecoder));
+//         // ↓↓↓ 未來要加新的 codec，就在這裡多一行 ↓↓↓
+//         // registry.register(Box::new(DracoDecoder::new()));
+//         // registry.register(Box::new(MyCustomCodecDecoder::new()));
+//         registry
+//     }
+
+//     pub fn register(&mut self, decoder: Box<dyn Decoder>) {
+//         self.decoders.insert(decoder.codec_name().to_string(), decoder);
+//     }
+
+//     pub fn get(&self, codec: &str) -> Option<&dyn Decoder> {
+//         self.decoders.get(codec).map(|b| b.as_ref())
+//     }
+// }
+
 // [YC] add
 
 
@@ -1161,8 +1222,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let target_fps = 60;
     let width = 800;
     let height = 800;
-    // let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
-    let max_total_points = 20_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
+    let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
+    // let max_total_points = 20_000_000; // 假設你整個場景疊加起來最多不會超過 2000 萬點
     let floats_per_point = 59;
 
     // User Traces
@@ -1265,12 +1326,12 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       }
     };
 
-    let track_meta: Arc<HashMap<String, (String, u32, Vec<u32>)>> = Arc::new(
+    let track_meta: Arc<HashMap<String, (String, u32, Vec<u32>, String)>> = Arc::new(
         scene_metadata.tiles.iter()
             .flat_map(|t| {
                 let tile_id = t.tile_id.clone();
                 t.layers.iter().map(move |l| {
-                    (l.track_name.clone(), (tile_id.clone(), l.layer_id, l.dependency.clone()))
+                    (l.track_name.clone(), (tile_id.clone(), l.layer_id, l.dependency.clone(), l.codec.clone()))
                 })
             })
             .collect()
@@ -1278,6 +1339,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     info!("[Client] 已建立 track_name -> (tile_id, layer_id) 對照表，共 {} 筆", track_meta.len());
     
     let tile_registry: Arc<TokioMutex<TileRegistry>> = Arc::new(TokioMutex::new(TileRegistry::default()));
+    let decoder_registry: Arc<DecoderRegistry> = Arc::new(DecoderRegistry::new());
 
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -1550,9 +1612,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let tx_log_clone = tx_log.clone();
                 let track_clone = track_name.clone();
                 let tile_registry_clone = tile_registry.clone();
+                let decoder_registry_clone = decoder_registry.clone();
                 // let relay_url = config.relay_url.clone();
                 let relay_url = "unknown".to_string();
-                let (tile_id, layer_id, dependency) = track_meta.get(&track_name).cloned().unwrap_or(("unknown".into(), 0, vec![]));
+                let (tile_id, layer_id, dependency, codec) = track_meta.get(&track_name).cloned()
+                    .unwrap_or(("unknown".into(), 0, vec![], "raw".into()));
                 let order = config.group_order;
                 let forward = config.forward;
 
@@ -1576,27 +1640,54 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                             match receive_single_file(&conn_clone, layer_alias).await {
                                 Ok((payload, t_first_byte)) => {
                                     info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
+                                    let t_download_done = Instant::now();
+                                    let decoded_payload = match decoder_registry_clone.get(&codec) {
+                                        Some(decoder) => match decoder.decode(&payload) {
+                                            Ok(bytes) => bytes,
+                                            Err(e) => {
+                                                error!("[Network Worker] {} 解碼失敗 (codec={}): {:?}", track_clone, codec, e);
+                                                return;
+                                            }
+                                        },
+                                        None => {
+                                            error!("[Network Worker] 找不到 codec={} 對應的 decoder，請確認 DecoderRegistry 有註冊", codec);
+                                            return;
+                                        }
+                                    };
                                     let t3 = Instant::now();
-                                    let size = payload.len();
+                                    
+                                    let compressed_size = payload.len();
+                                    let decompressed_size = decoded_payload.len();
                                     let subscribe_rtt_ms = (t1 - t0).as_secs_f64() * 1000.0;
                                     let ttfb_ms = (t_first_byte - t1).as_secs_f64() * 1000.0;
                                     let download_ms = (t3 - t_first_byte).as_secs_f64() * 1000.0;
+                                    let decode_ms = (t3 - t_download_done).as_secs_f64() * 1000.0;
                                     let total_ms = (t3 - t0).as_secs_f64() * 1000.0;
                                     let throughput_mbps = if download_ms > 0.0 {
-                                        (size as f64 * 8.0) / (download_ms / 1000.0) / 1_000_000.0
+                                        (compressed_size as f64 * 8.0) / (download_ms / 1000.0) / 1_000_000.0
                                     } else { 0.0 };
                                     const CACHE_HIT_TTFB_THRESHOLD_MS: f64 = 5.0; // ⚠️ 需要你實測校準
                                     let cache_hit_guess = ttfb_ms < CACHE_HIT_TTFB_THRESHOLD_MS;
                                     
+                                    info!(
+                                        "[Network Worker] {} 解碼完成: {} bytes -> {} bytes (壓縮率 {:.2}x), 耗時 {:.2}ms",
+                                        track_clone, compressed_size, decompressed_size,
+                                        decompressed_size as f64 / compressed_size.max(1) as f64,
+                                        decode_ms
+                                    );
+
                                     let _ = tx_log_clone.send(DownloadLogEntry {
                                         timestamp_ms: wall_clock_ms,
                                         track_name: track_clone.clone(),
                                         tile_id: tile_id.clone(), layer_id, relay_url,
-                                        subscribe_rtt_ms, ttfb_ms, download_ms, total_ms,
-                                        size_bytes: size, throughput_mbps, cache_hit_guess,
+                                        codec: codec.clone(),
+                                        subscribe_rtt_ms, ttfb_ms, download_ms, decode_ms, total_ms,
+                                        compressed_bytes: compressed_size,
+                                        decompressed_bytes: decompressed_size,
+                                        throughput_mbps, cache_hit_guess,
                                     });
 
-                                    match parse_layer_payload(&payload, &format, resolution, tile_id.clone(), layer_id) {
+                                    match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
                                         Some(chunk) => {
                                             send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), chunk).await;
                                         }

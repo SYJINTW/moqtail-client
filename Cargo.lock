@@ -372,6 +372,7 @@ dependencies = [
  "cc",
  "clap",
  "csv",
+ "flate2",
  "image",
  "minifb",
  "moqtail",
@@ -383,6 +384,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "wgpu",
  "wtransport",
 ]
