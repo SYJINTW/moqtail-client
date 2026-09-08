@@ -132,6 +132,54 @@ pub struct DownloadLogEntry {
     pub cache_hit_guess: bool,   // 用 TTFB 猜的，非權威，見下方說明
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RenderLogEntry {
+    pub frame_index: usize,
+    pub timestamp_ms: u128,       // wall clock，跟 DownloadLogEntry 對齊用
+    pub frame_total_ms: f64,   // 距離上一幀隔了多久（實際 FPS 的倒數）
+    pub render_ms: f64,           // renderer.render() 本身花多久
+    pub upload_count: usize,      // 這一幀 upload() 了幾個 chunk（backlog 深度指標）
+    pub upload_ms: f64,           // 這一幀處理 rx_data.try_recv() + upload() 總共花多久
+    pub sleep_ms: f64,            // 這一幀為了對齊 target_fps 睡了多久（0 代表已經來不及、沒得睡）
+}
+
+fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration, target_fps: u32) {
+    if entries.is_empty() {
+        info!("[Render Summary] 沒有任何帧被渲染，無法產生分析。");
+        return;
+    }
+
+    let n = entries.len();
+    let total_secs = total_elapsed.as_secs_f64();
+    let actual_fps = n as f64 / total_secs;
+
+    let render_times: Vec<f64> = entries.iter().map(|e| e.render_ms).collect();
+    let frame_total_times: Vec<f64> = entries.iter().map(|e| e.frame_total_ms).collect();
+    let upload_times: Vec<f64> = entries.iter().map(|e| e.upload_ms).collect();
+    let sleep_times: Vec<f64> = entries.iter().map(|e| e.sleep_ms).collect();
+
+    let mean = |v: &[f64]| -> f64 { v.iter().sum::<f64>() / v.len() as f64 };
+    let max = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::MIN, f64::max) };
+    let min = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::MAX, f64::min) };
+
+    // 掉幀比例：sleep_ms 接近 0 代表這一幀幾乎沒有餘裕，算是「跟不上」的警訊
+    let dropped_frames = entries.iter().filter(|e| e.sleep_ms < 1.0).count();
+
+    info!("========================================");
+    info!("[Render Summary] 渲染統計總結");
+    info!("========================================");
+    info!("總帧數: {}", n);
+    info!("總耗時: {:.2}s", total_secs);
+    info!("目標 FPS: {} | 實際平均 FPS: {:.2}", target_fps, actual_fps);
+    info!("----------------------------------------");
+    info!("Render 耗時 (ms)  — 平均: {:.2} | 最大: {:.2} | 最小: {:.2}", mean(&render_times), max(&render_times), min(&render_times));
+    info!("Frame 總耗時 (ms) — 平均: {:.2} | 最大: {:.2} | 最小: {:.2}", mean(&frame_total_times), max(&frame_total_times), min(&frame_total_times));
+    info!("Upload 耗時 (ms)  — 平均: {:.2} | 最大: {:.2}", mean(&upload_times), max(&upload_times));
+    info!("Sleep 剩餘 (ms)   — 平均: {:.2} | 最小: {:.2}", mean(&sleep_times), min(&sleep_times));
+    info!("----------------------------------------");
+    info!("跟不上目標 FPS 的帧數 (sleep<1ms): {} / {} ({:.1}%)", dropped_frames, n, dropped_frames as f64 / n as f64 * 100.0);
+    info!("========================================");
+}
 
 // =========================================================
 // Network Worker -> Render Thread 之間傳遞的一塊場景資料
@@ -1107,7 +1155,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let window_size = 30;
     
     // Rendering
-    let target_fps = 10;
+    // let target_fps = 10;
+    let target_fps = 60;
     let width = 800;
     let height = 800;
     // let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
@@ -1148,11 +1197,15 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
     // [通道 E] Network Worker -> Log Thread
     let (tx_log, rx_log) = std_mpsc::channel::<DownloadLogEntry>();
+    // [通道 F] Render Thread -> Render Log Thread
+    let (tx_render_log, rx_render_log) = std_mpsc::channel::<RenderLogEntry>();
     
     let output_dir = config.output_dir.clone(); 
     std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
         error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
     });
+
+    // Streaming log
     let log_path = format!("{}/download_log.csv", config.output_dir);
     thread::spawn(move || {
         let mut wtr = csv::Writer::from_path(&log_path).expect("無法建立 log 檔案");
@@ -1161,6 +1214,17 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             let _ = wtr.flush(); // 即時 flush，方便邊跑邊尾看
         }
         info!("[Log Worker] Log 執行緒安全下班！");
+    });
+
+    // Rendering log
+    let render_log_path = format!("{}/render_log.csv", config.output_dir);
+    thread::spawn(move || {
+        let mut wtr = csv::Writer::from_path(&render_log_path).expect("無法建立 render log 檔案");
+        while let Ok(entry) = rx_render_log.recv() {
+            let _ = wtr.serialize(&entry);
+            let _ = wtr.flush();
+        }
+        info!("[Render Log Worker] Log 執行緒安全下班！");
     });
 
     // =========================================================
@@ -1358,20 +1422,30 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         }
 
         // --- 階段 2: 30 FPS 即時渲染迴圈 ---
-        info!("[Render] 進入 30 FPS 即時渲染迴圈...");
+        info!("[Render] 進入 {} FPS 即時渲染迴圈...", target_fps);
+        let session_start = Instant::now();
+        let mut all_entries: Vec<RenderLogEntry> = Vec::new();
+
         for (frame_index, trace) in trace_list.iter().enumerate() {
             let frame_start = Instant::now();
-
+            let wall_clock_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+            
             // A. 把當前視角丟給 Scheduler
             let _ = tx_trace.send(trace.cam_pos);
 
             // B. 檢查網路資料 (非阻塞，不卡渲染！)
+            let upload_start = Instant::now();
+            let mut upload_count = 0;
             while let Ok(chunk) = rx_data.try_recv() {
                 info!("[Render] 背景收到新資料，正在更新 GPU ({})...", describe_chunk(&chunk));
                 renderer.upload(chunk);
+                upload_count += 1;
             }
+            let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
             // C. 執行 C++ 渲染 / 透過 Trait 執行渲染
+            let render_start = Instant::now();
             renderer.render(
                 frame_index as i32, 
                 &mut rgb_buffer, 
@@ -1382,6 +1456,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 &trace.cam_pos,
                 trace.tan_fovx, trace.tan_fovy,
             );
+            let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
             // 4. 丟給 Save Thread
             if tx_img.send((rgb_buffer.clone(), depth_buffer.clone(), frame_index)).is_err() {
@@ -1390,13 +1465,31 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             }
 
             let elapsed = frame_start.elapsed();
-            if elapsed < frame_duration {
-                thread::sleep(frame_duration - elapsed);
-            }
+            let sleep_ms = if elapsed < frame_duration {
+                let remaining = frame_duration - elapsed;
+                thread::sleep(remaining);
+                remaining.as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            // 送出這一幀的完整 log
+            let entry = RenderLogEntry {
+                frame_index,
+                timestamp_ms: wall_clock_ms,
+                frame_total_ms: upload_ms + render_ms + sleep_ms,
+                render_ms,
+                upload_count,
+                upload_ms,
+                sleep_ms,
+            };
+            let _ = tx_render_log.send(entry.clone());
+            all_entries.push(entry);
         }
         
         renderer.free();
         info!("[Render] 渲染迴圈結束！");
+        print_render_summary(&all_entries, session_start.elapsed(), target_fps);
     });
     
     // =========================================================
