@@ -32,8 +32,9 @@ use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::RecvDataStream;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::{RwLock, Mutex as TokioMutex};
-use tracing::{debug, error, info};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{RwLock, Mutex as TokioMutex, watch};
+use tracing::{debug, error, info, warn};
 
 // [YC] add
 use ply_rs::parser::Parser;
@@ -56,6 +57,7 @@ use minifb::{Key, Window, WindowOptions}; // For player
 
 use crate::mesh_renderer::MeshRenderer;
 use crate::models::{RasterizerConfig, RasterizerType};
+
 
 // C++ FFI 函式宣告
 unsafe extern "C" {
@@ -134,14 +136,14 @@ pub struct DownloadLogEntry {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RenderLogEntry {
-    pub frame_index: usize,
-    pub timestamp_ms: u128,       // wall clock，跟 DownloadLogEntry 對齊用
-    pub frame_total_ms: f64,   // 距離上一幀隔了多久（實際 FPS 的倒數）
-    pub render_ms: f64,           // renderer.render() 本身花多久
-    pub upload_count: usize,      // 這一幀 upload() 了幾個 chunk（backlog 深度指標）
-    pub upload_ms: f64,           // 這一幀處理 rx_data.try_recv() + upload() 總共花多久
-    pub sleep_ms: f64,            // 這一幀為了對齊 target_fps 睡了多久（0 代表已經來不及、沒得睡）
+    pub trace_index: usize,
+    pub expected_time_sec: f64,
+    pub timestamp_ms: u128,
+    pub render_ms: f64,
+    pub upload_count: usize,
+    pub upload_ms: f64,
 }
+
 
 fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration, target_fps: u32) {
     if entries.is_empty() {
@@ -154,31 +156,31 @@ fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration, tar
     let actual_fps = n as f64 / total_secs;
 
     let render_times: Vec<f64> = entries.iter().map(|e| e.render_ms).collect();
-    let frame_total_times: Vec<f64> = entries.iter().map(|e| e.frame_total_ms).collect();
     let upload_times: Vec<f64> = entries.iter().map(|e| e.upload_ms).collect();
-    let sleep_times: Vec<f64> = entries.iter().map(|e| e.sleep_ms).collect();
 
     let mean = |v: &[f64]| -> f64 { v.iter().sum::<f64>() / v.len() as f64 };
     let max = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::MIN, f64::max) };
     let min = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::MAX, f64::min) };
 
-    // 掉幀比例：sleep_ms 接近 0 代表這一幀幾乎沒有餘裕，算是「跟不上」的警訊
-    let dropped_frames = entries.iter().filter(|e| e.sleep_ms < 1.0).count();
-
     info!("========================================");
     info!("[Render Summary] 渲染統計總結");
     info!("========================================");
-    info!("總帧數: {}", n);
+    info!("真正渲染帧數: {}", n);
     info!("總耗時: {:.2}s", total_secs);
-    info!("目標 FPS: {} | 實際平均 FPS: {:.2}", target_fps, actual_fps);
+    info!("目標 FPS: {} | 實際渲染 FPS: {:.2}", target_fps, actual_fps);
     info!("----------------------------------------");
     info!("Render 耗時 (ms)  — 平均: {:.2} | 最大: {:.2} | 最小: {:.2}", mean(&render_times), max(&render_times), min(&render_times));
-    info!("Frame 總耗時 (ms) — 平均: {:.2} | 最大: {:.2} | 最小: {:.2}", mean(&frame_total_times), max(&frame_total_times), min(&frame_total_times));
     info!("Upload 耗時 (ms)  — 平均: {:.2} | 最大: {:.2}", mean(&upload_times), max(&upload_times));
-    info!("Sleep 剩餘 (ms)   — 平均: {:.2} | 最小: {:.2}", mean(&sleep_times), min(&sleep_times));
-    info!("----------------------------------------");
-    info!("跟不上目標 FPS 的帧數 (sleep<1ms): {} / {} ({:.1}%)", dropped_frames, n, dropped_frames as f64 / n as f64 * 100.0);
     info!("========================================");
+}
+
+// =========================================================
+// Render Thread 產出的最新畫面，Window/Save 各自 poll 取用
+// =========================================================
+pub struct FrameData {
+    pub rgb: Vec<u8>,
+    pub depth: Option<Vec<f32>>,
+    pub trace_index: usize,
 }
 
 // =========================================================
@@ -1191,8 +1193,13 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
     // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲或網格)
     let (tx_data, rx_data) = std_mpsc::channel::<SceneChunk>();
-    // [通道 C] Render Thread -> Save Thread (傳送圖片 RGB Buffer，Mesh 會多帶一份 Depth)
-    let (tx_img, rx_img) = std_mpsc::channel::<(Vec<u8>, Option<Vec<f32>>, usize)>();
+    // [通道 C] Render Thread -> Window/Save Thread：watch channel，永遠只存「最新畫面」
+    let (frame_tx, frame_rx) = watch::channel::<Option<Arc<FrameData>>>(None);
+    let frame_rx_window = frame_rx.clone();
+    let frame_rx_save = frame_rx.clone();
+    let render_done = Arc::new(AtomicBool::new(false));
+    let render_done_window = render_done.clone();
+    let render_done_save = render_done.clone();
     // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
     // [通道 E] Network Worker -> Log Thread
@@ -1200,7 +1207,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // [通道 F] Render Thread -> Render Log Thread
     let (tx_render_log, rx_render_log) = std_mpsc::channel::<RenderLogEntry>();
     
-    let output_dir = config.output_dir.clone(); 
+    let output_dir = config.output_dir.clone() + "/raw"; 
     std::fs::create_dir_all(&output_dir).unwrap_or_else(|e| {
         error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
     });
@@ -1278,74 +1285,89 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let output_thread_handle = if config.window {
         info!("[Client] 啟動 Window Player 模式...");
         thread::spawn(move || {
-            let width = 800;
-            let height = 800;
-            
-            // 1. 建立視窗
             let mut window = Window::new(
                 "3DGS Streaming Player - MOQtail",
-                width,
-                height,
+                width as usize,
+                height as usize,
                 WindowOptions::default(),
             ).expect("無法開啟播放器視窗！");
 
-            // 限制視窗本身的更新率 (這裡設為 ~60FPS，但實際更新由 Render Thread 決定)
             window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
 
-            // minifb 需要的格式是 ARGB 的 u32 陣列
-            let mut window_buffer = vec![0u32; width * height];
+            let mut window_buffer = vec![0u32; (width * height) as usize];
 
-            // 2. 持續接收渲染好的 RGB 畫面並播放 (播放器不需要 Depth)
-            while let Ok((rgb_buffer, _depth_buffer, frame_index)) = rx_img.recv() {
-                // 如果使用者按了 ESC，或點擊了右上角的 [X] 關閉視窗
+            loop {
                 if !window.is_open() || window.is_key_down(Key::Escape) {
                     info!("[Player] 🛑 視窗被關閉，停止播放。");
                     break;
                 }
 
-                // 將原本連續的 RGB u8 陣列，轉換成 minifb 需要的 0RGB u32 格式
-                for i in 0..(width * height) {
-                    let r = rgb_buffer[i * 3] as u32;
-                    let g = rgb_buffer[i * 3 + 1] as u32;
-                    let b = rgb_buffer[i * 3 + 2] as u32;
-                    // 用 Bitwise Shift 組合成一個 u32 (0x00RRGGBB)
-                    window_buffer[i] = (r << 16) | (g << 8) | b;
+                let maybe_frame = frame_rx_window.borrow().clone();
+                if let Some(frame) = maybe_frame {
+                    for i in 0..(width * height) as usize {
+                        let r = frame.rgb[i * 3] as u32;
+                        let g = frame.rgb[i * 3 + 1] as u32;
+                        let b = frame.rgb[i * 3 + 2] as u32;
+                        window_buffer[i] = (r << 16) | (g << 8) | b;
+                    }
+                    window.update_with_buffer(&window_buffer, width as usize, height as usize).unwrap();
+                } else {
+                    window.update();
                 }
 
-                // 更新視窗畫面
-                window.update_with_buffer(&window_buffer, width, height).unwrap();
-                
-                // 可以選擇印出目前幀數 (不想洗版可以註解掉)
-                // info!("[Player] 📺 播放 Frame {}", frame_index);
+                if render_done_window.load(Ordering::Relaxed) {
+                    info!("[Player] Render 已結束，安全下班！");
+                    break;
+                }
             }
-            
+
             info!("[Player] 播放器安全下班！");
         })
     } else {
         info!("[Client] 啟動 Save to File 模式...");
-        
-        thread::spawn(move || {
-            while let Ok((rgb_buffer, depth_buffer, frame_index)) = rx_img.recv() {
-                let file_name = format!("{}/frame_{:04}.png", output_dir, frame_index);
-                let _ = image::save_buffer(
-                    &file_name, 
-                    &rgb_buffer, 
-                    width as u32, 
-                    height as u32, 
-                    image::ColorType::Rgb8
-                ).unwrap();
 
-                // Mesh 後端會額外輸出線性深度：原始 f32 供下游分析，PNG 只是給人眼看的預覽
-                if let Some(depth) = depth_buffer {
-                    let raw_name = format!("{}/depth_{:04}.bin", output_dir, frame_index);
-                    if let Err(e) = std::fs::write(&raw_name, bytemuck::cast_slice(&depth)) {
-                        error!("[Save Worker] 寫入 {} 失敗: {:?}", raw_name, e);
+        let output_dir = output_dir.clone();
+        thread::spawn(move || {
+            let save_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+            let mut output_frame_counter: usize = 0;
+
+            loop {
+                let tick_start = Instant::now();
+
+                let maybe_frame = frame_rx_save.borrow().clone();
+                if let Some(frame) = maybe_frame {
+                    let file_name = format!("{}/frame_{:04}.png", output_dir, frame.trace_index);
+                    let _ = image::save_buffer(
+                        &file_name,
+                        &frame.rgb,
+                        width as u32,
+                        height as u32,
+                        image::ColorType::Rgb8,
+                    );
+
+                    if let Some(ref depth) = frame.depth {
+                        let raw_name = format!("{}/depth_{:04}.bin", output_dir, output_frame_counter);
+                        if let Err(e) = std::fs::write(&raw_name, bytemuck::cast_slice(depth)) {
+                            error!("[Save Worker] 寫入 {} 失敗: {:?}", raw_name, e);
+                        }
+                        save_depth_preview(&output_dir, output_frame_counter, depth, width as usize, height as usize);
                     }
-                    save_depth_preview(&output_dir, frame_index, &depth, width, height);
+
+                    info!("[Save Worker] Frame {} 已存檔 (對應 trace_index={})", output_frame_counter, frame.trace_index);
+                    output_frame_counter += 1;
                 }
 
-                info!("[Save Worker] Frame {} 已成功寫入硬碟。", frame_index);
+                if render_done_save.load(Ordering::Relaxed) {
+                    info!("[Save Worker] Render 已結束，安全下班！");
+                    break;
+                }
+
+                let elapsed = tick_start.elapsed();
+                if elapsed < save_interval {
+                    thread::sleep(save_interval - elapsed);
+                }
             }
+
             info!("[Save Worker] 所有圖片皆已存檔完畢，安全下班！");
         })
     };
@@ -1369,7 +1391,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     
 
     thread::spawn(move || {
-        let frame_duration = Duration::from_secs_f32(1.0 / target_fps as f32);
 
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
         
@@ -1422,19 +1443,42 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         }
 
         // --- 階段 2: 30 FPS 即時渲染迴圈 ---
-        info!("[Render] 進入 {} FPS 即時渲染迴圈...", target_fps);
+        info!("[Render] 進入 {} FPS 渲染迴圈...", target_fps);
         let session_start = Instant::now();
         let mut all_entries: Vec<RenderLogEntry> = Vec::new();
+        let mut last_rendered_index: Option<usize> = None;
 
-        for (frame_index, trace) in trace_list.iter().enumerate() {
-            let frame_start = Instant::now();
+        loop {
+            let elapsed = session_start.elapsed().as_secs_f64();
+            let target_index = (elapsed * target_fps as f64) as usize;
+
+            if target_index >= trace_list.len() {
+                info!("[Render] 已達到 trace 尾端，播放結束。");
+                break;
+            }
+
+            if Some(target_index) == last_rendered_index {
+                let next_frame_time = (last_rendered_index.unwrap() + 1) as f64 / target_fps as f64;
+                let now = session_start.elapsed().as_secs_f64();
+                if next_frame_time > now {
+                    thread::sleep(Duration::from_secs_f64(next_frame_time - now).min(Duration::from_millis(5)));
+                }
+                continue;
+            }
+
+            let skipped = last_rendered_index
+                .map(|prev| target_index.saturating_sub(prev + 1))
+                .unwrap_or(0);
+            if skipped > 0 {
+                warn!("[Render] 跳過了 {} 帧 trace（從 {:?} 跳到 {}）", skipped, last_rendered_index, target_index);
+            }
+
+            let trace = &trace_list[target_index];
             let wall_clock_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-            
-            // A. 把當前視角丟給 Scheduler
+
             let _ = tx_trace.send(trace.cam_pos);
 
-            // B. 檢查網路資料 (非阻塞，不卡渲染！)
             let upload_start = Instant::now();
             let mut upload_count = 0;
             while let Ok(chunk) = rx_data.try_recv() {
@@ -1444,53 +1488,46 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             }
             let upload_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
 
-            // C. 執行 C++ 渲染 / 透過 Trait 執行渲染
             let render_start = Instant::now();
             renderer.render(
-                frame_index as i32, 
-                &mut rgb_buffer, 
+                target_index as i32,
+                &mut rgb_buffer,
                 depth_buffer.as_deref_mut(),
                 width as i32, height as i32,
-                &trace.view_matrix, 
-                &trace.full_proj_matrix, 
+                &trace.view_matrix,
+                &trace.full_proj_matrix,
                 &trace.cam_pos,
                 trace.tan_fovx, trace.tan_fovy,
             );
             let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
-            // 4. 丟給 Save Thread
-            if tx_img.send((rgb_buffer.clone(), depth_buffer.clone(), frame_index)).is_err() {
-                info!("[Render] 下游已關閉，停止渲染。");
-                break;
-            }
+            // 直接覆寫最新畫面，不等任何消費端
+            let frame = Arc::new(FrameData {
+                rgb: rgb_buffer.clone(),
+                depth: depth_buffer.clone(),
+                trace_index: target_index,
+            });
+            let _ = frame_tx.send(Some(frame));
 
-            let elapsed = frame_start.elapsed();
-            let sleep_ms = if elapsed < frame_duration {
-                let remaining = frame_duration - elapsed;
-                thread::sleep(remaining);
-                remaining.as_secs_f64() * 1000.0
-            } else {
-                0.0
-            };
-
-            // 送出這一幀的完整 log
-            let entry = RenderLogEntry {
-                frame_index,
+            all_entries.push(RenderLogEntry {
+                trace_index: target_index,
+                expected_time_sec: target_index as f64 / target_fps as f64,
                 timestamp_ms: wall_clock_ms,
-                frame_total_ms: upload_ms + render_ms + sleep_ms,
                 render_ms,
                 upload_count,
                 upload_ms,
-                sleep_ms,
-            };
-            let _ = tx_render_log.send(entry.clone());
-            all_entries.push(entry);
+            });
+            let _ = tx_render_log.send(all_entries.last().unwrap().clone());
+
+            last_rendered_index = Some(target_index);
         }
-        
+
         renderer.free();
+        render_done.store(true, Ordering::Relaxed);
         info!("[Render] 渲染迴圈結束！");
         print_render_summary(&all_entries, session_start.elapsed(), target_fps);
     });
+
     
     // =========================================================
     // Thread 4: 主迴圈：Network Engine (專心處理網路請求與任務管理)
