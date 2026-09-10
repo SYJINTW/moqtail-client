@@ -152,7 +152,7 @@ pub struct RenderLogEntry {
 
 fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration, target_fps: u32) {
     if entries.is_empty() {
-        info!("[Render Summary] 沒有任何帧被渲染，無法產生分析。");
+        info!("[Render Summary] No frames were rendered, unable to generate analysis.");
         return;
     }
 
@@ -168,14 +168,14 @@ fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration, tar
     let min = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::MAX, f64::min) };
 
     info!("========================================");
-    info!("[Render Summary] 渲染統計總結");
+    info!("[Render Summary] Rendering Statistics Summary");
     info!("========================================");
-    info!("真正渲染帧數: {}", n);
-    info!("總耗時: {:.2}s", total_secs);
-    info!("目標 FPS: {} | 實際渲染 FPS: {:.2}", target_fps, actual_fps);
+    info!("Frames actually rendered: {}", n);
+    info!("Total elapsed time: {:.2}s", total_secs);
+    info!("Target FPS: {} | Actual rendered FPS: {:.2}", target_fps, actual_fps);
     info!("----------------------------------------");
-    info!("Render 耗時 (ms)  — 平均: {:.2} | 最大: {:.2} | 最小: {:.2}", mean(&render_times), max(&render_times), min(&render_times));
-    info!("Upload 耗時 (ms)  — 平均: {:.2} | 最大: {:.2}", mean(&upload_times), max(&upload_times));
+    info!("Render time (ms)  — mean: {:.2} | max: {:.2} | min: {:.2}", mean(&render_times), max(&render_times), min(&render_times));
+    info!("Upload time (ms)  — mean: {:.2} | max: {:.2}", mean(&upload_times), max(&upload_times));
     info!("========================================");
 }
 
@@ -1218,8 +1218,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let window_size = 30;
     
     // Rendering
-    // let target_fps = 10;
-    let target_fps = 60;
+    let target_fps = 15; // [10, 15, 30, 60, 120] fps
     let width = 800;
     let height = 800;
     let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
@@ -1228,9 +1227,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
@@ -1442,8 +1441,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     tokio::spawn(async move {
-        // my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
-        crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req).await;
+        my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
+        // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req).await;
 
     });
 
@@ -1452,7 +1451,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     
 
-    thread::spawn(move || {
+    let render_thread_handle = thread::spawn(move || {
 
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
         
@@ -1722,14 +1721,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     for (_, handle) in active_tasks {
         let _ = handle.await;
     }
+    
+    info!("[Client] ⏳ 等待 Render Thread 完成渲染與 GPU 資源釋放...");
+    let _ = render_thread_handle.join();
 
     // 等待存檔執行緒把 Channel 裡的圖片都消化完才准關機
     info!("[Client] ⏳ 等待 Save Worker 將所有圖片存入硬碟...");
-    
     let _ = output_thread_handle.join();
-    // let _ = player_thread_handle.join();
-
+    
     info!("[Client] 所有任務皆已完成，優雅關閉連線！");
+    std::process::exit(0);
     Ok(())
 }
 

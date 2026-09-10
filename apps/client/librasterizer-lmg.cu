@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <iostream>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -375,19 +376,22 @@ extern "C"
 
         if (!has_data)
         {
-            // ==========================================
-            // 情境 A：沒有資料 (CPU 繪製暗紅色警告底色)
-            // ==========================================
-            for (int y = 0; y < height; ++y)
-            {
-                for (int x = 0; x < width; ++x)
-                {
-                    int index = (y * width + x) * 3;
-                    out_rgb_buffer[index + 0] = 50 + (frame_index % 50);
-                    out_rgb_buffer[index + 1] = 0;
-                    out_rgb_buffer[index + 2] = 0;
-                }
-            }
+            // // ==========================================
+            // // 情境 A：沒有資料 (CPU 繪製暗紅色警告底色)
+            // // ==========================================
+            // for (int y = 0; y < height; ++y)
+            // {
+            //     for (int x = 0; x < width; ++x)
+            //     {
+            //         int index = (y * width + x) * 3;
+            //         out_rgb_buffer[index + 0] = 50 + (frame_index % 50);
+            //         out_rgb_buffer[index + 1] = 0;
+            //         out_rgb_buffer[index + 2] = 0;
+            //     }
+            // }
+            // 情境 A：還沒有 3DGS 資料，先顯示 mesh 本身的畫面
+            // mesh_rgb_in 已經是這一幀算好的 RGB (H,W,3 uint8)，直接搬過去即可
+            std::memcpy(out_rgb_buffer, mesh_rgb_in, width * height * 3 * sizeof(uint8_t));
         }
         else
         {

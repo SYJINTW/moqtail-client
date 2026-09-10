@@ -66,7 +66,7 @@ pub async fn my_custom_scheduler(
         return;
     }
 
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.tick().await; 
 
     // 4. 開始週期排程
