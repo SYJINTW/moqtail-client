@@ -61,6 +61,11 @@ use crate::models::{RasterizerConfig, RasterizerType};
 // Decoder
 use crate::decoders::{Decoder, DecoderRegistry};
 
+// Fetch
+use moqtail::model::common::location::Location;
+use moqtail::model::control::fetch::{StandaloneFetchProps};
+use moqtail::transport::data_stream_handler::FetchRequest;
+
 // C++ FFI 函式宣告
 unsafe extern "C" {
     // Original 3DGS
@@ -1062,6 +1067,100 @@ async fn subscribe_track(
   }
 }
 
+/// Fetch one track's full data via a standalone FETCH on its own bidirectional
+/// request stream, then read the response's uni-stream(s) until closed.
+/// Returns the concatenated payload bytes.
+async fn fetch_track(
+    connection: &Arc<TransportConnection>,
+    namespace: &str,
+    track_name: &str,
+    request_id: u64,
+) -> Result<(Vec<u8>, Instant)> {
+    let ns = Tuple::from_utf8_path(namespace);
+    info!(
+        "Fetching track: {}/{} (request_id={})",
+        namespace, track_name, request_id
+    );
+
+    let standalone_fetch_props = StandaloneFetchProps {
+        track_namespace: ns,
+        track_name: TupleField::from_utf8(track_name),
+        start_location: Location::new(0, 0),
+        end_location: Location::new(0, 0), // object=0 -> relay 視為「整個 group」，clamp 到實際 largest object
+    };
+
+    let parameters = vec![MessageParameter::new_subscriber_priority(200)];
+    let fetch = Fetch::new_standalone(request_id, standalone_fetch_props, parameters);
+
+    let (send, recv) = connection.open_bi().await?;
+    let mut request_stream = ControlStreamHandler::new(send, recv);
+    request_stream
+        .send(&ControlMessage::Fetch(Box::new(fetch.clone())))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to send FETCH: {:?}", e))?;
+
+    // 每個 fetch task 各自維護自己的 pending_fetches，只放自己這一筆 request，
+    // 避免跟其他 track 的 fetch 互相干擾。
+    let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+    pending_fetches
+        .write()
+        .await
+        .insert(request_id, FetchRequest::new(request_id, 1, fetch, 0));
+
+    match request_stream.next_message().await {
+        Ok(ControlMessage::FetchOk(m)) => {
+            info!(
+                "FETCH accepted for track={}: end_location={:?}",
+                track_name, m.end_location
+            );
+        }
+        Ok(ControlMessage::RequestError(m)) => {
+            anyhow::bail!("FETCH rejected for {}: {:?}", track_name, m);
+        }
+        Ok(m) => anyhow::bail!("Expected FetchOk for {}, got {:?}", track_name, m),
+        Err(e) => anyhow::bail!("Failed waiting for FetchOk for {}: {:?}", track_name, e),
+    }
+
+    // 拿到 FetchOk 之後，這條 request stream 沒有其他用途了，但要保留住直到
+    // 資料收完 —— 這跟 SUBSCRIBE 那邊的 `stream` 要保留住是同樣的道理，
+    // 讓 relay 知道這個 fetch 還「活著」。等收完資料再讓它自然被 drop。
+    let mut first_byte_at: Option<Instant> = None;
+    let mut full_payload = Vec::new();
+
+    info!("[Client] 等待 Publisher/Relay 開啟 FETCH 資料通道 (track={})...", track_name);
+    'outer: loop {
+        let stream = connection.accept_uni().await?;
+        let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
+        let mut handler = &stream_handler;
+
+        loop {
+            let (next_handler, object) = handler.next_object().await;
+            match object {
+                Some(obj) => {
+                    if first_byte_at.is_none() {
+                        first_byte_at = Some(Instant::now());
+                    }
+                    let chunk = obj.payload.unwrap_or_default().to_vec();
+                    full_payload.extend_from_slice(&chunk);
+                    handler = next_handler;
+                }
+                None => {
+                    info!("[Client] FETCH 資料通道關閉，track={} 接收完畢！", track_name);
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    drop(request_stream); // 收完資料，這時候才放掉 request stream
+
+    if full_payload.is_empty() {
+        anyhow::bail!("FETCH for {} returned no data", track_name);
+    }
+
+    Ok((full_payload, first_byte_at.unwrap_or_else(Instant::now)))
+}
+
 pub struct SubscribeConfig {
   pub namespace: String,
   pub track_name: String,
@@ -1076,7 +1175,9 @@ pub struct SubscribeConfig {
   pub joining_type: FetchType,
   pub update_forward_after: u64,
   pub window: bool, // [YC] add: view directly or save as images
-  pub output_dir: String // [YC] add: output directory for saving images
+  pub output_dir: String, // [YC] add: output directory for saving images
+  pub is_guard: bool, // [YC] add: if the subscriber is a guard
+  pub use_fetch: bool // [YC] add: if the subscriber uses FETCH
 }
 
 /// Issue a Joining FETCH referencing an existing subscription and log the
@@ -1337,6 +1438,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         );
     info!("[Client] 已建立 track_name -> (tile_id, layer_id) 對照表，共 {} 筆", track_meta.len());
     
+    info!("[Client] 是否為守護者: {}", config.is_guard);
+    if config.is_guard {
+        return run_guard(connection, scene_metadata, track_meta).await;
+    }
+
     let tile_registry: Arc<TokioMutex<TileRegistry>> = Arc::new(TokioMutex::new(TileRegistry::default()));
     let decoder_registry: Arc<DecoderRegistry> = Arc::new(DecoderRegistry::new());
 
@@ -1595,7 +1701,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     let mut request_counter = 1;
     let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-
+    
     // 只要 Scheduler 或 Render 發送指令過來，這裡就會觸發
     while let Some(command) = rx_req.recv().await {
         match command {
@@ -1618,88 +1724,95 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                     .unwrap_or(("unknown".into(), 0, vec![], "raw".into()));
                 let order = config.group_order;
                 let forward = config.forward;
-
+                let use_fetch = config.use_fetch;
+                
                 // 派一個 Worker 去處理網路下載
                 let handle = tokio::spawn(async move {
                     let t0 = Instant::now();
                     let wall_clock_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-
-                    match subscribe_track(
-                        &conn_clone, 
-                        &ns, 
-                        &track_clone, 
-                        req_id, 
-                        priority, 
-                        order, 
-                        forward
-                    ).await {
-                        Ok((layer_alias, stream)) => {
-                            let t1 = Instant::now(); // SubscribeOk 到手的時刻
-                            match receive_single_file(&conn_clone, layer_alias).await {
-                                Ok((payload, t_first_byte)) => {
-                                    info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
-                                    let t_download_done = Instant::now();
-                                    let decoded_payload = match decoder_registry_clone.get(&codec) {
-                                        Some(decoder) => match decoder.decode(&payload) {
-                                            Ok(bytes) => bytes,
-                                            Err(e) => {
-                                                error!("[Network Worker] {} 解碼失敗 (codec={}): {:?}", track_clone, codec, e);
-                                                return;
-                                            }
-                                        },
-                                        None => {
-                                            error!("[Network Worker] 找不到 codec={} 對應的 decoder，請確認 DecoderRegistry 有註冊", codec);
-                                            return;
-                                        }
-                                    };
-                                    let t3 = Instant::now();
-                                    
-                                    let compressed_size = payload.len();
-                                    let decompressed_size = decoded_payload.len();
-                                    let subscribe_rtt_ms = (t1 - t0).as_secs_f64() * 1000.0;
-                                    let ttfb_ms = (t_first_byte - t1).as_secs_f64() * 1000.0;
-                                    let download_ms = (t3 - t_first_byte).as_secs_f64() * 1000.0;
-                                    let decode_ms = (t3 - t_download_done).as_secs_f64() * 1000.0;
-                                    let total_ms = (t3 - t0).as_secs_f64() * 1000.0;
-                                    let throughput_mbps = if download_ms > 0.0 {
-                                        (compressed_size as f64 * 8.0) / (download_ms / 1000.0) / 1_000_000.0
-                                    } else { 0.0 };
-                                    const CACHE_HIT_TTFB_THRESHOLD_MS: f64 = 5.0; // ⚠️ 需要你實測校準
-                                    let cache_hit_guess = ttfb_ms < CACHE_HIT_TTFB_THRESHOLD_MS;
-                                    
-                                    info!(
-                                        "[Network Worker] {} 解碼完成: {} bytes -> {} bytes (壓縮率 {:.2}x), 耗時 {:.2}ms",
-                                        track_clone, compressed_size, decompressed_size,
-                                        decompressed_size as f64 / compressed_size.max(1) as f64,
-                                        decode_ms
-                                    );
-
-                                    let _ = tx_log_clone.send(DownloadLogEntry {
-                                        timestamp_ms: wall_clock_ms,
-                                        track_name: track_clone.clone(),
-                                        tile_id: tile_id.clone(), layer_id, relay_url,
-                                        codec: codec.clone(),
-                                        subscribe_rtt_ms, ttfb_ms, download_ms, decode_ms, total_ms,
-                                        compressed_bytes: compressed_size,
-                                        decompressed_bytes: decompressed_size,
-                                        throughput_mbps, cache_hit_guess,
-                                    });
-
-                                    match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
-                                        Some(chunk) => {
-                                            send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), chunk).await;
-                                        }
-                                        None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
-                                    }
-                                }
-                            Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
+                    
+                    let fetch_result: Result<(Vec<u8>, Instant, Instant)> = if use_fetch {
+                        // ===== FETCH 路徑 =====
+                        match fetch_track(&conn_clone, &ns, &track_clone, req_id).await {
+                            Ok((payload, t_first_byte)) => Ok((payload, t0, t_first_byte)),
+                            Err(e) => Err(e),
                         }
-                        drop(stream);
+                    } else {
+                        // ===== 原本 SUBSCRIBE 路徑 =====
+                        match subscribe_track(&conn_clone, &ns, &track_clone, req_id, priority, order, forward).await {
+                            Ok((layer_alias, stream)) => {
+                                let t1 = Instant::now();
+                                let result = receive_single_file(&conn_clone, layer_alias).await;
+                                info!("[UNSUB-TIMING] track={} dropping SUBSCRIBE stream at {:?}", track_clone, Instant::now());
+                                drop(stream);
+                                result.map(|(payload, t_first_byte)| (payload, t1, t_first_byte))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    // ===== 步驟 2：不管走哪條路徑收到資料，後續解碼/log/送進 GPU pipeline 完全一樣 =====
+                    match fetch_result {
+                        Ok((payload, t1, t_first_byte)) => {
+                            info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
+                            let t_download_done = Instant::now();
+                            let decoded_payload = match decoder_registry_clone.get(&codec) {
+                                Some(decoder) => match decoder.decode(&payload) {
+                                    Ok(bytes) => bytes,
+                                    Err(e) => {
+                                        error!("[Network Worker] {} 解碼失敗 (codec={}): {:?}", track_clone, codec, e);
+                                        return;
+                                    }
+                                },
+                                None => {
+                                    error!("[Network Worker] 找不到 codec={} 對應的 decoder，請確認 DecoderRegistry 有註冊", codec);
+                                    return;
+                                }
+                            };
+                            let t3 = Instant::now();
+
+                            let compressed_size = payload.len();
+                            let decompressed_size = decoded_payload.len();
+                            let subscribe_rtt_ms = (t1 - t0).as_secs_f64() * 1000.0;
+                            let ttfb_ms = (t_first_byte - t1).as_secs_f64() * 1000.0;
+                            let download_ms = (t3 - t_first_byte).as_secs_f64() * 1000.0;
+                            let decode_ms = (t3 - t_download_done).as_secs_f64() * 1000.0;
+                            let total_ms = (t3 - t0).as_secs_f64() * 1000.0;
+                            let throughput_mbps = if download_ms > 0.0 {
+                                (compressed_size as f64 * 8.0) / (download_ms / 1000.0) / 1_000_000.0
+                            } else { 0.0 };
+                            const CACHE_HIT_TTFB_THRESHOLD_MS: f64 = 5.0;
+                            let cache_hit_guess = ttfb_ms < CACHE_HIT_TTFB_THRESHOLD_MS;
+
+                            info!(
+                                "[Network Worker] {} 解碼完成: {} bytes -> {} bytes (壓縮率 {:.2}x), 耗時 {:.2}ms",
+                                track_clone, compressed_size, decompressed_size,
+                                decompressed_size as f64 / compressed_size.max(1) as f64,
+                                decode_ms
+                            );
+
+                            let _ = tx_log_clone.send(DownloadLogEntry {
+                                timestamp_ms: wall_clock_ms,
+                                track_name: track_clone.clone(),
+                                tile_id: tile_id.clone(), layer_id, relay_url,
+                                codec: codec.clone(),
+                                subscribe_rtt_ms, ttfb_ms, download_ms, decode_ms, total_ms,
+                                compressed_bytes: compressed_size,
+                                decompressed_bytes: decompressed_size,
+                                throughput_mbps, cache_hit_guess,
+                            });
+
+                            match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
+                                Some(chunk) => {
+                                    send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), chunk).await;
+                                }
+                                None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
+                            }
+                        }
+                        Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
                     }
-                    Err(e) => error!("訂閱 {} 失敗: {:?}", track_clone, e),
-                }
-            });
+                });
 
             active_tasks.insert(track_name, handle);
             }
@@ -1731,6 +1844,100 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     
     info!("[Client] 所有任務皆已完成，優雅關閉連線！");
     std::process::exit(0);
+    Ok(())
+}
+
+async fn run_guard(
+    connection: Arc<TransportConnection>,
+    scene_metadata: SceneMetadata,
+    track_meta: Arc<HashMap<String, (String, u32, Vec<u32>, String)>>,
+) -> Result<()> {
+    info!("[Guard] 啟動哨兵模式，準備訂閱全部 {} 個 track...", track_meta.len());
+
+    let mut kept_streams: Vec<ControlStreamHandler> = Vec::new();
+    let mut request_id_counter: u64 = 100; // 跟一般 client 的 request_id 分開，避免衝突
+
+    for (track_name, (tile_id, layer_id, _dep, _codec)) in track_meta.iter() {
+        let req_id = request_id_counter;
+        request_id_counter += 1;
+
+        match subscribe_track(
+            &connection,
+            "mymoqtail", // 或用你原本的 config.namespace
+            track_name,
+            req_id,
+            0,   // priority
+            GroupOrder::Ascending,
+            true, // forward
+        ).await {
+            Ok((_track_alias, stream)) => {
+                info!("[Guard] 已訂閱並保留 track={} (tile={} layer={})", track_name, tile_id, layer_id);
+                kept_streams.push(stream); // 關鍵：不 drop，塞進 Vec 保留住
+            }
+            Err(e) => {
+                error!("[Guard] 訂閱 track={} 失敗: {:?}", track_name, e);
+            }
+        }
+    }
+
+    info!("[Guard] 全部訂閱完成，共保留 {} 條 stream，哨兵進入常駐狀態...", kept_streams.len());
+
+    info!(
+        "[Guard] 全部訂閱完成，共保留 {} 條 stream，開始持續消費資料流...",
+        kept_streams.len()
+    );
+
+    // 關鍵新增：統一的 uni-stream 消費迴圈
+    // 所有 track 的 object 資料都是透過這條 connection 上陸續開啟的 uni-stream 送來的，
+    // 必須持續 accept 並讀取，否則會卡住 relay -> guard 的 flow control。
+    let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+    let mut total_objects_drained: u64 = 0;
+    let mut last_log_time = Instant::now();
+
+    loop {
+        match connection.accept_uni().await {
+            Ok(stream) => {
+                info!("[Guard-Drain] accepted a new uni-stream, spawning drain task");
+                let pending_fetches_clone = pending_fetches.clone();
+                tokio::spawn(async move {
+                    let stream_handler = RecvDataStream::new(stream, pending_fetches_clone);
+                    let mut handler = &stream_handler;
+                    let mut count_in_this_stream: u64 = 0;
+
+                    loop {
+                        let (next_handler, object) = handler.next_object().await;
+                        match object {
+                            Some(_obj) => {
+                                count_in_this_stream += 1;
+                                handler = next_handler;
+                            }
+                            None => {
+                                info!(
+                                    "[Guard-Drain] uni-stream closed after {} objects",
+                                    count_in_this_stream
+                                );
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                error!("[Guard] accept_uni 發生錯誤，連線可能已結束: {:?}", e);
+                break;
+            }
+        }
+
+        if last_log_time.elapsed() > Duration::from_secs(10) {
+            info!(
+                "[Guard] 仍然存活，保留 {} 條訂閱 stream，持續消費資料中...",
+                kept_streams.len()
+            );
+            last_log_time = Instant::now();
+        }
+    }
+
+    warn!("[Guard] connection 已結束，哨兵退出");
     Ok(())
 }
 

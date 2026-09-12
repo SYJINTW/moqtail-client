@@ -219,4 +219,12 @@ pub struct Cli {
     /// [YC] add: 設定輸出圖片的資料夾路徑
     #[arg(long, default_value = "./output")]
     pub save_frame_dir: String,
+
+    /// [YC] add: 設定是否為守護者模式
+    #[arg(long, default_value = "false")]
+    pub is_guard: bool,
+
+    /// [YC] add: 設定是否使用 FETCH
+    #[arg(long, default_value = "false")]
+    pub use_fetch: bool,
 }
