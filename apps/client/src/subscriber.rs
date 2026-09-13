@@ -1081,60 +1081,6 @@ async fn receive_single_file(
     }
 }
 
-// // =========================================================
-// // Decoder：把線上收到的（可能壓縮過的）bytes 還原成可以直接餵給
-// // parse_layer_payload 的原始格式 bytes。跟 RendererBackend 一樣走
-// // trait + registry 的可插拔設計。
-// // =========================================================
-// pub trait Decoder: Send + Sync {
-//     /// 解碼一份 payload。輸入是網路收到的原始 bytes，輸出是還原後、
-//     /// 可以直接交給 parse_layer_payload 的 bytes（通常就是標準 PLY）。
-//     fn decode(&self, compressed: &[u8]) -> Result<Vec<u8>>;
-
-//     /// 這個 decoder 對應的 codec 名稱，要跟 metadata 裡的 `codec` 欄位字串一致
-//     fn codec_name(&self) -> &'static str;
-// }
-
-// /// 目前系統預設：資料本來就沒壓縮，原封不動傳回去。
-// /// 這是你「現在」實際在用的行為，先把它變成一個顯式的 decoder，
-// /// 而不是隱含假設。
-// pub struct RawDecoder;
-// impl Decoder for RawDecoder {
-//     fn decode(&self, compressed: &[u8]) -> Result<Vec<u8>> {
-//         Ok(compressed.to_vec())
-//     }
-//     fn codec_name(&self) -> &'static str { "raw" }
-// }
-
-// // =========================================================
-// // Decoder Registry：codec 名稱 -> Decoder 實作
-// // =========================================================
-// pub struct DecoderRegistry {
-//     decoders: HashMap<String, Box<dyn Decoder>>,
-// }
-
-// impl DecoderRegistry {
-//     pub fn new() -> Self {
-//         let mut registry = Self { decoders: HashMap::new() };
-//         registry.register(Box::new(RawDecoder));
-//         // ↓↓↓ 未來要加新的 codec，就在這裡多一行 ↓↓↓
-//         // registry.register(Box::new(DracoDecoder::new()));
-//         // registry.register(Box::new(MyCustomCodecDecoder::new()));
-//         registry
-//     }
-
-//     pub fn register(&mut self, decoder: Box<dyn Decoder>) {
-//         self.decoders.insert(decoder.codec_name().to_string(), decoder);
-//     }
-
-//     pub fn get(&self, codec: &str) -> Option<&dyn Decoder> {
-//         self.decoders.get(codec).map(|b| b.as_ref())
-//     }
-// }
-
-// [YC] add
-
-
 /// Subscribe to one track on its own bidirectional request stream. Returns the
 /// assigned track alias and the request-stream handler, which the caller keeps
 /// alive for the subscription's lifetime.
@@ -1666,16 +1612,14 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     tokio::spawn(async move {
-        my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
+        // my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
         // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req).await;
-
+        crate::scheduler::base_first_in_order_scheduler(scene_metadata, rx_trace, tx_req).await;
     });
 
     // =========================================================
     // Thread 3: 啟動 Render Thread (只管畫圖)
     // =========================================================
-    
-
     let render_thread_handle = thread::spawn(move || {
 
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];

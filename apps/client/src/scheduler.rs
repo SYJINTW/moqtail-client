@@ -183,3 +183,69 @@ pub async fn dependency_gating_test_scheduler(
     tokio::time::sleep(Duration::from_secs(5)).await;
     info!("[GatingTest] 測試排程結束。");
 }
+
+/// 「正常順序」測試排程：跟 dependency_gating_test_scheduler 相反，
+/// 依序 tile-by-tile 送出 base layer -> enhancement layer，完全不觸發 gating 暫存，
+/// 拿來當作 baseline 對照組（比較兩種順序下 render 出來的畫面/log 差異）。
+pub async fn base_first_in_order_scheduler(
+    scene_metadata: SceneMetadata,
+    _rx_trace: UnboundedReceiver<[f32; 3]>,
+    tx_req: Sender<NetworkCommand>,
+) {
+    info!("[InOrderTest] ===== 開始「Base-First 依序送出」測試 =====");
+
+    // 找出所有「同時有 base（dependency 空）+ enhancement（dependency 非空）」的 tile，
+    // 跟 dependency_gating_test_scheduler 用同一組篩選條件，方便對照。
+    let target_tiles: Vec<_> = scene_metadata.tiles.iter().filter(|t| {
+        let has_base = t.layers.iter().any(|l| l.dependency.is_empty());
+        let has_enhancement = t.layers.iter().any(|l| !l.dependency.is_empty());
+        has_base && has_enhancement
+    }).collect();
+
+    if target_tiles.is_empty() {
+        info!("[InOrderTest] 找不到任何同時有 base+enhancement 的 tile，無法測試，直接結束。");
+        return;
+    }
+
+    info!("[InOrderTest] 共找到 {} 個可測試的 tile，將依序測試", target_tiles.len());
+
+    for (idx, tile) in target_tiles.iter().enumerate() {
+        let base_layer = tile.layers.iter().find(|l| l.dependency.is_empty()).unwrap();
+        let enhancement_layer = tile.layers.iter().find(|l| !l.dependency.is_empty()).unwrap();
+
+        info!(
+            "[InOrderTest] ----- 第 {} 個 tile: {} (base layer_id={}, enhancement layer_id={}) -----",
+            idx + 1, tile.tile_id, base_layer.layer_id, enhancement_layer.layer_id
+        );
+
+        info!(
+            "[InOrderTest] 步驟 A：訂閱 tile={} 的 base layer（track={}）",
+            tile.tile_id, base_layer.track_name
+        );
+        let _ = tx_req.send(NetworkCommand::Subscribe {
+            track_name: base_layer.track_name.clone(),
+            priority: 0,
+            resolution: base_layer.resolutions,
+            format: base_layer.format.clone(),
+        }).await;
+
+        info!(
+            "[InOrderTest] 步驟 B：訂閱 tile={} 的 enhancement layer（track={}），預期立即放行（base 已在路上或已完成）",
+            tile.tile_id, enhancement_layer.track_name
+        );
+        let _ = tx_req.send(NetworkCommand::Subscribe {
+            track_name: enhancement_layer.track_name.clone(),
+            priority: 0,
+            resolution: enhancement_layer.resolutions,
+            format: enhancement_layer.format.clone(),
+        }).await;
+
+        // 給這個 tile 的下載/decode/derive 一點時間完成，再進行下一個 tile
+        info!("[InOrderTest] 等待 3 秒讓這個 tile 處理完成，再進行下一個 tile");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    info!("[InOrderTest] ===== 所有 tile 已依序送出 =====");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    info!("[InOrderTest] 測試排程結束。");
+}
