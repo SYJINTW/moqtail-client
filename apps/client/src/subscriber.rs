@@ -221,12 +221,62 @@ pub enum SceneChunk {
 // 通用 gating 機制：任何 layer 若宣告了 dependency，
 // 必須等被依賴的 layer 也「已上傳」才能放行；沒有 dependency 的 layer 永遠直接放行。
 // =========================================================
+/// 一個 pending 項目，可能是已經解析好的 chunk，也可能是還缺 base mesh、
+/// 需要等 dependency 到位才能真正 derive 出來的 LMG enhancement layer。
+enum PendingPayload {
+    Ready(SceneChunk),
+    NeedsMesh {
+        metadata_bytes: Vec<u8>,
+        resolution: f32,
+    },
+}
+
+async fn check_pending(
+    registry: &Arc<TokioMutex<TileRegistry>>,
+    tx_data: &std_mpsc::Sender<SceneChunk>,
+    tile_id: &str,
+) {
+    loop {
+        // 找出這個 tile 裡，dependency 已經全部滿足的 pending layer
+        let ready_key: Option<(String, u32)> = {
+            let reg = registry.lock().await;
+            reg.pending.iter().find_map(|((t, l), (_, deps))| {
+                if t != tile_id {
+                    return None;
+                }
+                let ok = deps.iter().all(|d| {
+                    reg.uploaded_layers.get(&(t.clone(), *d)).copied().unwrap_or(false)
+                });
+                ok.then(|| (t.clone(), *l))
+            })
+        };
+
+        let Some(key) = ready_key else { break };
+
+        let (payload, _deps) = {
+            let mut reg = registry.lock().await;
+            reg.pending.remove(&key).expect("key just found under the same lock discipline")
+        };
+
+        if let Some(chunk) = resolve_payload(registry, &key.0, key.1, payload).await {
+            {
+                let mut reg = registry.lock().await;
+                reg.uploaded_layers.insert(key.clone(), true);
+            }
+            let _ = tx_data.send(chunk);
+            // 繼續 loop，看這次解鎖有沒有連鎖解鎖別的 layer
+        }
+    }
+}
+
 #[derive(Default)]
 struct TileRegistry {
     /// (tile_id, layer_id) -> 是否已經上傳成功
     uploaded_layers: HashMap<(String, u32), bool>,
+    /// 存住每個 tile 的 base mesh 原始 bytes，供該 tile 的 enhancement layer 之後使用
+    base_mesh_bytes: HashMap<String, Vec<u8>>,  
     /// 還在等依賴的 layer，暫存的 chunk
-    pending: HashMap<(String, u32), (SceneChunk, Vec<u32>)>,
+    pending: HashMap<(String, u32), (PendingPayload, Vec<u32>)>,
 }
 
 impl TileRegistry {
@@ -843,11 +893,62 @@ fn parse_layer_payload(payload: &[u8], format: &LayerFormat, resolution: f32, ti
             let (verts, colors, faces) = parse_mesh_ply_from_memory(payload)?;
             Some(SceneChunk::Mesh { tile_id, layer_id, verts, colors, faces })
         }
-        _ => {
+        LayerFormat::Gaussian | LayerFormat::LAPISGS | LayerFormat::PointCloud => {
             let (buffer, num_points, floats_per_point) = parse_ply_from_memory(payload)?;
             Some(SceneChunk::Gaussians { tile_id, layer_id, buffer, num_points, floats_per_point, resolution })
         }
+        LayerFormat::LMGGaussian => None,
     }
+}
+
+/// 把已下載的 base mesh bytes + LMG enhancement metadata bytes，
+/// 合成出一份完整的 3DGS SceneChunk::Gaussians。
+fn derive_lmg_gaussians(
+    mesh_bytes: &[u8],
+    metadata_bytes: &[u8],
+    tile_id: String,
+    layer_id: u32,
+    resolution: f32,
+) -> Option<SceneChunk> {
+    let mesh = lmg_format::ply::parse_mesh_bytes(mesh_bytes)
+        .map_err(|e| error!("[LMG] tile={} mesh 解析失敗: {}", tile_id, e))
+        .ok()?;
+
+    let bundle = lmg_format::Bundle::from_bytes(metadata_bytes)
+        .map_err(|e| error!("[LMG] tile={} bundle 解析失敗: {}", tile_id, e))
+        .ok()?;
+
+    let derived = bundle
+        .derive_with_mesh(&mesh)
+        .map_err(|e| error!("[LMG] tile={} derive 失敗: {}", tile_id, e))
+        .ok()?;
+
+    let num_points = derived.xyz.len();
+    if num_points == 0 {
+        warn!("[LMG] tile={} derive 出 0 個點", tile_id);
+        return None;
+    }
+    let n_rest = bundle.f_rest.len() / num_points;
+    let floats_per_point = 3 + 3 + n_rest + 1 + 3 + 4;
+
+    let mut buffer = Vec::with_capacity(num_points * floats_per_point);
+    for i in 0..num_points {
+        buffer.extend_from_slice(&derived.xyz[i]);
+        buffer.extend_from_slice(&bundle.f_dc[i * 3..i * 3 + 3]);
+        buffer.extend_from_slice(&bundle.f_rest[i * n_rest..(i + 1) * n_rest]);
+        buffer.push(bundle.opacity[i]);
+        buffer.extend_from_slice(&derived.scaling[i]);
+        buffer.extend_from_slice(&derived.rotation[i]);
+    }
+
+    Some(SceneChunk::Gaussians {
+        tile_id,
+        layer_id,
+        buffer,
+        num_points,
+        floats_per_point,
+        resolution,
+    })
 }
 
 /// 依 dependency 判斷是否放行；不放行就暫存，放行後順便檢查有沒有其他 pending 也跟著解鎖。
@@ -857,37 +958,54 @@ async fn send_or_defer(
     tile_id: String,
     layer_id: u32,
     dependency: Vec<u32>,
-    chunk: SceneChunk,
+    payload: PendingPayload,
 ) {
     let mut reg = registry.lock().await;
 
-    if reg.dependencies_ready(&tile_id, &dependency) {
-        reg.mark_uploaded(&tile_id, layer_id);
-        drop(reg);
-        info!("[TileRegistry] ✅ 放行 tile={} layer={} (dependency={:?} 已滿足)", tile_id, layer_id, dependency);
-        let _ = tx_data.send(chunk);
+    let ready = dependency
+        .iter()
+        .all(|dep| reg.uploaded_layers.get(&(tile_id.clone(), *dep)).copied().unwrap_or(false));
 
-        // 這個 layer 放行了，可能有其他同 tile 的 layer 正在等它 —— 反覆檢查直到沒有新的可以放行
-        loop {
-            let mut reg2 = registry.lock().await;
-            let ready_key = reg2.pending.iter()
-                .find(|((t, _), (_, dep))| t == &tile_id && reg2.dependencies_ready(t, dep))
-                .map(|(k, _)| k.clone());
-
-            match ready_key {
-                Some(key) => {
-                    let (pending_chunk, _dep) = reg2.pending.remove(&key).unwrap();
-                    reg2.mark_uploaded(&key.0, key.1);
-                    drop(reg2);
-                    info!("[TileRegistry] 🔓 因為 tile={} layer={} 到齊，連帶解鎖 pending 的 tile={} layer={}", tile_id, layer_id, key.0, key.1);
-                    let _ = tx_data.send(pending_chunk);
-                }
-                None => break,
-            }
+    if ready {
+        drop(reg); // 先釋放鎖，避免 resolve 過程中持鎖太久
+        if let Some(chunk) = resolve_payload(registry, &tile_id, layer_id, payload).await {
+            reg = registry.lock().await;
+            reg.uploaded_layers.insert((tile_id.clone(), layer_id), true);
+            drop(reg);
+            let _ = tx_data.send(chunk);
+            check_pending(registry, tx_data, &tile_id).await;
         }
     } else {
-        info!("[TileRegistry] ⏸️  暫存 tile={} layer={} (等待 dependency={:?} 尚未到齊)", tile_id, layer_id, dependency);
-        reg.pending.insert((tile_id, layer_id), (chunk, dependency));
+        reg.pending.insert((tile_id.clone(), layer_id), (payload, dependency));
+    }
+}
+
+/// 把 PendingPayload 真正轉成 SceneChunk：Ready 直接回傳，
+/// NeedsMesh 則去查 base_mesh_bytes，呼叫 derive_lmg_gaussians。
+async fn resolve_payload(
+    registry: &Arc<TokioMutex<TileRegistry>>,
+    tile_id: &str,
+    layer_id: u32,
+    payload: PendingPayload,
+) -> Option<SceneChunk> {
+    match payload {
+        PendingPayload::Ready(chunk) => Some(chunk),
+        PendingPayload::NeedsMesh { metadata_bytes, resolution } => {
+            let mesh_bytes = {
+                let reg = registry.lock().await;
+                reg.base_mesh_bytes.get(tile_id).cloned()
+            };
+            match mesh_bytes {
+                Some(mesh_bytes) => {
+                    // layer_id 這裡先傳 0 佔位，實際呼叫處會在下方 check_pending 補正確值
+                    derive_lmg_gaussians(&mesh_bytes, &metadata_bytes, tile_id.to_string(), layer_id, resolution)
+                }
+                None => {
+                    error!("[LMG] tile={} 缺少 base mesh bytes，無法 derive enhancement layer", tile_id);
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -1328,9 +1446,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
+    
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
@@ -1803,11 +1922,35 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                 throughput_mbps, cache_hit_guess,
                             });
 
-                            match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
-                                Some(chunk) => {
-                                    send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), chunk).await;
+                            match format {
+                                LayerFormat::LMGMesh => {
+                                    {
+                                        let mut reg = tile_registry_clone.lock().await;
+                                        reg.base_mesh_bytes.insert(tile_id.clone(), decoded_payload.clone());
+                                    }
+                                    match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
+                                        Some(chunk) => {
+                                            send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), PendingPayload::Ready(chunk)).await;
+                                        }
+                                        None => error!("[Network Worker] {} mesh 解析失敗", track_clone),
+                                    }
                                 }
-                                None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
+                                LayerFormat::LMGGaussian => {
+                                    info!("[Network Worker] {} 收到 LMGGaussian metadata，等待 tile={} 的 base mesh...", track_clone, tile_id);
+                                    let payload = PendingPayload::NeedsMesh {
+                                        metadata_bytes: decoded_payload.clone(),
+                                        resolution,
+                                    };
+                                    send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), payload).await;
+                                }
+                                _ => {
+                                    match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
+                                        Some(chunk) => {
+                                            send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), PendingPayload::Ready(chunk)).await;
+                                        }
+                                        None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
+                                    }
+                                }
                             }
                         }
                         Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
