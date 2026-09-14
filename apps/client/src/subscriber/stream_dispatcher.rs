@@ -22,7 +22,7 @@
 use crate::decoders::derive_lmg_gaussians;
 use crate::scene_model::SceneChunk;
 use moqtail::transport::connection::TransportConnection;
-use moqtail::transport::data_stream_handler::RecvDataStream;
+use moqtail::transport::data_stream_handler::{FetchRequest, HeaderInfo, RecvDataStream};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -111,6 +111,11 @@ impl TileRegistry {
 // 讀出每個 stream 完整的 payload 之後，依 track_alias 查表轉交給對應的 worker。
 // =========================================================
 pub(super) type StreamRoutes = Arc<TokioMutex<HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>>>;
+/// FETCH 專用的「目前這個 connection 上，還在等回應的 request_id」表，供
+/// `RecvDataStream::new()` 驗證收到的 FetchHeader；每個 `fetch_track()` 呼叫都要
+/// 在自己這裡登記，不能各自維護一份私有的表，否則 dispatcher 收到的 uni-stream
+/// 有可能不是自己這份表裡認得的 request_id（就是這次要修的 race condition）。
+pub(super) type PendingFetches = Arc<RwLock<BTreeMap<u64, FetchRequest>>>;
 
 /// 註冊一個 track_alias 的接收路由，回傳的 receiver 會在對應的 uni-stream
 /// 收完整份 payload 後收到一筆訊息。呼叫端負責在用完之後呼叫時自行從
@@ -125,12 +130,43 @@ pub(super) async fn register_route(
     rx
 }
 
+/// 依 routing key 查表，找到就送出 payload，找不到就丟棄並警告。
+/// SUBSCRIBE（`routes`，key 是 track_alias）跟 FETCH（`fetch_routes`，key 是
+/// request_id）共用同一套「查表 -> 送出 / 警告丟棄」邏輯，只是查的表不同。
+async fn route_payload(routes: &StreamRoutes, key: u64, kind: &str, full_payload: Vec<u8>) {
+    let sender = {
+        let map = routes.lock().await;
+        map.get(&key).cloned()
+    };
+    match sender {
+        Some(tx) => {
+            let _ = tx.send(full_payload);
+        }
+        None => {
+            warn!(
+                "[Dispatcher] {}={} 沒有註冊路由，丟棄 {} bytes",
+                kind, key, full_payload.len()
+            );
+        }
+    }
+}
+
 /// 啟動唯一的 dispatcher task：持續 accept_uni()，讀完每個 stream 的
-/// 完整 payload 後，依 object 帶的 track_alias 查路由表轉交出去。
-/// 沒有註冊路由的 track_alias（例如已經被移除、或從未註冊）就丟棄並警告。
-pub(super) fn spawn_stream_dispatcher(connection: Arc<TransportConnection>, routes: StreamRoutes) {
+/// 完整 payload 後，依 stream 的類型分流：
+/// - SUBSCRIBE 轉發的 Subgroup 資料流：依 object 帶的 track_alias 查 `routes`。
+/// - FETCH 的回應流：依 FetchHeader 帶的 request_id 查 `fetch_routes`。
+/// 兩種都查不到路由（例如已經被移除、或從未註冊）就丟棄並警告。
+///
+/// `pending_fetches` 是整條 connection 共用的一份表，`fetch_track()` 呼叫時
+/// 會把自己的 request_id 登記進去——這裡不能像以前一樣自己生一份永遠是空的
+/// local 表，否則 FetchHeader 驗證永遠找不到對應的 request_id。
+pub(super) fn spawn_stream_dispatcher(
+    connection: Arc<TransportConnection>,
+    routes: StreamRoutes,
+    pending_fetches: PendingFetches,
+    fetch_routes: StreamRoutes,
+) {
     tokio::spawn(async move {
-        let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
         loop {
             let stream = match connection.accept_uni().await {
                 Ok(s) => s,
@@ -141,6 +177,7 @@ pub(super) fn spawn_stream_dispatcher(connection: Arc<TransportConnection>, rout
             };
             let routes_clone = routes.clone();
             let pending_fetches_clone = pending_fetches.clone();
+            let fetch_routes_clone = fetch_routes.clone();
             tokio::spawn(async move {
                 let stream_handler = RecvDataStream::new(stream, pending_fetches_clone);
                 let mut handler = &stream_handler;
@@ -160,23 +197,18 @@ pub(super) fn spawn_stream_dispatcher(connection: Arc<TransportConnection>, rout
                     }
                 }
 
-                let Some(alias) = alias else {
-                    // 空 stream，沒有任何 object，沒有 track_alias 可查，直接丟棄。
-                    return;
-                };
-                let sender = {
-                    let map = routes_clone.lock().await;
-                    map.get(&alias).cloned()
-                };
-                match sender {
-                    Some(tx) => {
-                        let _ = tx.send(full_payload);
+                match handler.get_header_info().await {
+                    Some(HeaderInfo::Fetch { header, .. }) => {
+                        route_payload(&fetch_routes_clone, header.request_id, "request_id", full_payload).await;
                     }
-                    None => {
-                        warn!(
-                            "[Dispatcher] track_alias={} 沒有註冊路由，丟棄 {} bytes",
-                            alias, full_payload.len()
-                        );
+                    _ => {
+                        // Subgroup（一般 SUBSCRIBE 轉發），或是 stream 連 header 都還沒解出來就關閉了。
+                        // 這兩種情況都退回舊的 track_alias 查表邏輯，跟以前行為一致。
+                        let Some(alias) = alias else {
+                            // 空 stream，沒有任何 object，沒有 track_alias 可查，直接丟棄。
+                            return;
+                        };
+                        route_payload(&routes_clone, alias, "track_alias", full_payload).await;
                     }
                 }
             });

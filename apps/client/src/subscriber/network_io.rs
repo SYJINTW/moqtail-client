@@ -16,6 +16,7 @@
 //! 以及等待單一 track 完整 payload 收完的小工具。`run()` 直接呼叫這些函式，
 //! 不需要知道底層 control stream / data stream 的細節。
 
+use super::stream_dispatcher::{PendingFetches, StreamRoutes, register_route};
 use crate::stats::ReceptionStats;
 use crate::utils::should_log;
 use anyhow::Result;
@@ -142,11 +143,28 @@ pub(super) async fn subscribe_track(
 /// Fetch one track's full data via a standalone FETCH on its own bidirectional
 /// request stream, then read the response's uni-stream(s) until closed.
 /// Returns the concatenated payload bytes.
+///
+/// 資料流的接收完全交給 [`super::stream_dispatcher::spawn_stream_dispatcher`]（整條
+/// connection 唯一一個呼叫 `accept_uni()` 的地方），這裡只負責登記 request_id、
+/// 送出 FETCH，然後等 dispatcher 把組好的 payload 送過來——跟下面 `subscribe_track`
+/// 的呼叫端（見 `mod.rs`）用 `register_route` 等 track_alias 是同一套機制，只是
+/// key 換成 request_id。這裡如果自己呼叫 accept_uni()，會跟 dispatcher／其他併發的
+/// fetch_track() 呼叫互搶 uni-stream，收到不屬於自己的 FetchHeader。
+///
+/// 登記一定要在送出 FETCH 控制訊息「之前」完成：FETCH_OK（bidi control stream）
+/// 跟資料流（uni stream）是兩條獨立的 QUIC stream，順序不保證——尤其在併發流量大
+/// （例如同時有 guard 在吃頻寬）的時候，資料流有可能比 FETCH_OK 先送達 dispatcher。
+/// 如果那時候 pending_fetches 裡還沒有這個 request_id，dispatcher 會直接把這個
+/// stream 判定成「查無此 request_id」丟棄，而且不會重試——這個呼叫就會永遠卡在
+/// `rx_payload.recv()`，導致 shutdown 時 `active_tasks` 那個 join 永遠等不到，
+/// 整個 process 掛住不會結束。
 pub(super) async fn fetch_track(
     connection: &Arc<TransportConnection>,
     namespace: &str,
     track_name: &str,
     request_id: u64,
+    pending_fetches: &PendingFetches,
+    fetch_routes: &StreamRoutes,
 ) -> Result<(Vec<u8>, Instant)> {
     let ns = Tuple::from_utf8_path(namespace);
     info!(
@@ -164,73 +182,65 @@ pub(super) async fn fetch_track(
     let parameters = vec![MessageParameter::new_subscriber_priority(200)];
     let fetch = Fetch::new_standalone(request_id, standalone_fetch_props, parameters);
 
-    let (send, recv) = connection.open_bi().await?;
-    let mut request_stream = ControlStreamHandler::new(send, recv);
-    request_stream
-        .send(&ControlMessage::Fetch(Box::new(fetch.clone())))
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to send FETCH: {:?}", e))?;
-
-    // 每個 fetch task 各自維護自己的 pending_fetches，只放自己這一筆 request，
-    // 避免跟其他 track 的 fetch 互相干擾。
-    let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+    // 送出 FETCH 之前就先登記好 request_id / route：request_id 是我們自己選的，
+    // 送出前就已經知道，不像 SUBSCRIBE 的 track_alias 要等 relay 回應才分配，
+    // 所以這裡可以（也必須）提早登記，完全避免上面說的那個 race。
     pending_fetches
         .write()
         .await
-        .insert(request_id, FetchRequest::new(request_id, 1, fetch, 0));
+        .insert(request_id, FetchRequest::new(request_id, 1, fetch.clone(), 0));
+    let mut rx_payload = register_route(fetch_routes, request_id).await;
 
-    match request_stream.next_message().await {
-        Ok(ControlMessage::FetchOk(m)) => {
-            info!(
-                "FETCH accepted for track={}: end_location={:?}",
-                track_name, m.end_location
-            );
-        }
-        Ok(ControlMessage::RequestError(m)) => {
-            anyhow::bail!("FETCH rejected for {}: {:?}", track_name, m);
-        }
-        Ok(m) => anyhow::bail!("Expected FetchOk for {}, got {:?}", track_name, m),
-        Err(e) => anyhow::bail!("Failed waiting for FetchOk for {}: {:?}", track_name, e),
-    }
+    let result: Result<(Vec<u8>, Instant)> = async {
+        let (send, recv) = connection.open_bi().await?;
+        let mut request_stream = ControlStreamHandler::new(send, recv);
+        request_stream
+            .send(&ControlMessage::Fetch(Box::new(fetch)))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to send FETCH: {:?}", e))?;
 
-    // 拿到 FetchOk 之後，這條 request stream 沒有其他用途了，但要保留住直到
-    // 資料收完 —— 這跟 SUBSCRIBE 那邊的 `stream` 要保留住是同樣的道理，
-    // 讓 relay 知道這個 fetch 還「活著」。等收完資料再讓它自然被 drop。
-    let mut first_byte_at: Option<Instant> = None;
-    let mut full_payload = Vec::new();
-
-    info!("[Client] 等待 Publisher/Relay 開啟 FETCH 資料通道 (track={})...", track_name);
-    'outer: loop {
-        let stream = connection.accept_uni().await?;
-        let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
-        let mut handler = &stream_handler;
-
-        loop {
-            let (next_handler, object) = handler.next_object().await;
-            match object {
-                Some(obj) => {
-                    if first_byte_at.is_none() {
-                        first_byte_at = Some(Instant::now());
-                    }
-                    let chunk = obj.payload.unwrap_or_default().to_vec();
-                    full_payload.extend_from_slice(&chunk);
-                    handler = next_handler;
-                }
-                None => {
-                    info!("[Client] FETCH 資料通道關閉，track={} 接收完畢！", track_name);
-                    break 'outer;
-                }
+        match request_stream.next_message().await {
+            Ok(ControlMessage::FetchOk(m)) => {
+                info!(
+                    "FETCH accepted for track={}: end_location={:?}",
+                    track_name, m.end_location
+                );
             }
+            Ok(ControlMessage::RequestError(m)) => {
+                anyhow::bail!("FETCH rejected for {}: {:?}", track_name, m);
+            }
+            Ok(m) => anyhow::bail!("Expected FetchOk for {}, got {:?}", track_name, m),
+            Err(e) => anyhow::bail!("Failed waiting for FetchOk for {}: {:?}", track_name, e),
+        }
+
+        // 這條 request stream 沒有其他用途了，但要保留住直到資料收完 ——
+        // 讓 relay 知道這個 fetch 還「活著」。等收完資料再讓它自然被 drop。
+        info!("[Client] 等待 Publisher/Relay 開啟 FETCH 資料通道 (track={})...", track_name);
+        let payload = rx_payload.recv().await;
+        let first_byte_at = Instant::now();
+
+        drop(request_stream); // 收完資料，這時候才放掉 request stream
+
+        match payload {
+            Some(full_payload) if !full_payload.is_empty() => {
+                info!("[Client] FETCH 資料通道關閉，track={} 接收完畢！", track_name);
+                Ok((full_payload, first_byte_at))
+            }
+            Some(_) => anyhow::bail!("FETCH for {} returned no data", track_name),
+            None => anyhow::bail!(
+                "[Dispatcher] track={} 沒有收到任何資料 (channel 關閉)",
+                track_name
+            ),
         }
     }
+    .await;
 
-    drop(request_stream); // 收完資料，這時候才放掉 request stream
+    // 不管上面成功、失敗、還是哪一步提早 bail 出來，登記表都要清乾淨，
+    // 避免無限增長（跟 SUBSCRIBE 那邊的 stream_routes 同一套規矩）。
+    pending_fetches.write().await.remove(&request_id);
+    fetch_routes.lock().await.remove(&request_id);
 
-    if full_payload.is_empty() {
-        anyhow::bail!("FETCH for {} returned no data", track_name);
-    }
-
-    Ok((full_payload, first_byte_at.unwrap_or_else(Instant::now)))
+    result
 }
 
 /// Issue a Joining FETCH referencing an existing subscription and log the

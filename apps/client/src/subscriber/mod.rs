@@ -17,7 +17,7 @@ mod stream_dispatcher;
 
 use network_io::{fetch_track, receive_single_file, subscribe_track};
 use stream_dispatcher::{
-    PendingPayload, StreamRoutes, TileRegistry, register_route, send_or_defer,
+    PendingFetches, PendingPayload, StreamRoutes, TileRegistry, register_route, send_or_defer,
     spawn_stream_dispatcher,
 };
 
@@ -196,7 +196,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let width = 800;
     let height = 800;
     let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
-    // let max_total_points = 20_000_000; // 假設你整個場景疊加起來最多不會超過 2000 萬點
     let floats_per_point = 59;
 
     // User Traces
@@ -323,7 +322,14 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let decoder_registry: Arc<DecoderRegistry> = Arc::new(DecoderRegistry::new());
     let download_status: DownloadStatusMap = Arc::new(TokioMutex::new(HashMap::new()));
     let stream_routes: StreamRoutes = Arc::new(TokioMutex::new(HashMap::new()));
-    spawn_stream_dispatcher(connection.clone(), stream_routes.clone());
+    let pending_fetches: PendingFetches = Arc::new(RwLock::new(BTreeMap::new()));
+    let fetch_routes: StreamRoutes = Arc::new(TokioMutex::new(HashMap::new()));
+    spawn_stream_dispatcher(
+        connection.clone(),
+        stream_routes.clone(),
+        pending_fetches.clone(),
+        fetch_routes.clone(),
+    );
 
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -598,6 +604,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let decoder_registry_clone = decoder_registry.clone();
                 let download_status_clone = download_status.clone();
                 let stream_routes_clone = stream_routes.clone();
+                let pending_fetches_clone = pending_fetches.clone();
+                let fetch_routes_clone = fetch_routes.clone();
                 let relay_url = "unknown".to_string();
                 let (tile_id, layer_id, dependency, codec) = track_meta.get(&track_name).cloned()
                     .unwrap_or(("unknown".into(), 0, vec![], "raw".into()));
@@ -617,12 +625,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                         .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
                     
                     let fetch_result: Result<(Vec<u8>, Instant, Instant)> = if use_fetch {
-                        // ===== FETCH 路徑 =====
-                        // 注意：fetch_track 內部仍自己呼叫 accept_uni()，如果多個 track
-                        // 同時走 FETCH 路徑，會有跟 SUBSCRIBE 路徑修好之前一樣的 race
-                        // condition。目前只先修 SUBSCRIBE 路徑；FETCH 路徑之後要並行使用時
-                        // 需要比照這裡的做法，同樣走 dispatcher。
-                        match fetch_track(&conn_clone, &ns, &track_clone, req_id).await {
+                        // ===== FETCH 路徑：跟下面 SUBSCRIBE 一樣透過 dispatcher 分派，
+                        // 不自己 accept_uni()，避免多個 track 同時走 FETCH 時互搶 stream =====
+                        match fetch_track(&conn_clone, &ns, &track_clone, req_id, &pending_fetches_clone, &fetch_routes_clone).await {
                             Ok((payload, t_first_byte)) => Ok((payload, t0, t_first_byte)),
                             Err(e) => Err(e),
                         }
