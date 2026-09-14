@@ -1,0 +1,7 @@
+[package]
+name = "spatial-math"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# 完全不需要 safetensors、serde_json 這些

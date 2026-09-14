@@ -37,6 +37,7 @@ flate2 = "1"
 # Draco
 uuid = { version = "1", features = ["v4"] }
 
+spatial-math = { path = "../../libs/spatial-math" }
 lmg-format = { path = "../../libs/lmg-format" }
 
 [build-dependencies]

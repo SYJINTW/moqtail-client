@@ -382,6 +382,7 @@ dependencies = [
  "rand 0.9.3",
  "serde",
  "serde_json",
+ "spatial-math",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2550,6 +2551,10 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spatial-math"
+version = "0.1.0"
 
 [[package]]
 name = "spirv"

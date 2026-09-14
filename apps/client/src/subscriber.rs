@@ -52,6 +52,9 @@ use serde_json;
 
 // Scheduler
 use crate::scheduler::my_custom_scheduler;
+use crate::camera_math::view_matrix_to_quat;
+use crate::viewport_predictor::ViewportSample;
+use crate::network_predictor::NetworkSample;
 
 use minifb::{Key, Window, WindowOptions}; // For player
 
@@ -305,6 +308,86 @@ pub enum LayerStatus {
 }
 /// (tile_id, layer_id) -> 目前狀態。Scheduler 跟 Network Engine 共用同一份。
 pub type DownloadStatusMap = Arc<TokioMutex<HashMap<(String, u32), LayerStatus>>>;
+
+// =========================================================
+// Stream Dispatcher：整條 connection 只能有一個地方呼叫 accept_uni()，
+// 因為這個 API 的語意是「連線上下一個被打開的 uni-stream，不管是誰的」，
+// 多個 worker 各自呼叫會互搶彼此的 stream。這裡集中 accept，
+// 讀出每個 stream 完整的 payload 之後，依 track_alias 查表轉交給對應的 worker。
+// =========================================================
+type StreamRoutes = Arc<TokioMutex<HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>>>;
+
+/// 註冊一個 track_alias 的接收路由，回傳的 receiver 會在對應的 uni-stream
+/// 收完整份 payload 後收到一筆訊息。呼叫端負責在用完之後呼叫時自行從
+/// StreamRoutes 移除，避免路由表無限增長。
+async fn register_route(
+    routes: &StreamRoutes,
+    alias: u64,
+) -> tokio_mpsc::UnboundedReceiver<Vec<u8>> {
+    let (tx, rx) = tokio_mpsc::unbounded_channel();
+    let mut map = routes.lock().await;
+    map.insert(alias, tx);
+    rx
+}
+
+/// 啟動唯一的 dispatcher task：持續 accept_uni()，讀完每個 stream 的
+/// 完整 payload 後，依 object 帶的 track_alias 查路由表轉交出去。
+/// 沒有註冊路由的 track_alias（例如已經被移除、或從未註冊）就丟棄並警告。
+fn spawn_stream_dispatcher(connection: Arc<TransportConnection>, routes: StreamRoutes) {
+    tokio::spawn(async move {
+        let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
+        loop {
+            let stream = match connection.accept_uni().await {
+                Ok(s) => s,
+                Err(e) => {
+                    info!("[Dispatcher] accept_uni 結束: {:?}", e);
+                    break;
+                }
+            };
+            let routes_clone = routes.clone();
+            let pending_fetches_clone = pending_fetches.clone();
+            tokio::spawn(async move {
+                let stream_handler = RecvDataStream::new(stream, pending_fetches_clone);
+                let mut handler = &stream_handler;
+                let mut full_payload = Vec::new();
+                let mut alias: Option<u64> = None;
+
+                loop {
+                    let (next_handler, object) = handler.next_object().await;
+                    match object {
+                        Some(obj) => {
+                            alias = Some(obj.track_alias);
+                            let chunk = obj.payload.unwrap_or_default().to_vec();
+                            full_payload.extend_from_slice(&chunk);
+                            handler = next_handler;
+                        }
+                        None => break,
+                    }
+                }
+
+                let Some(alias) = alias else {
+                    // 空 stream，沒有任何 object，沒有 track_alias 可查，直接丟棄。
+                    return;
+                };
+                let sender = {
+                    let map = routes_clone.lock().await;
+                    map.get(&alias).cloned()
+                };
+                match sender {
+                    Some(tx) => {
+                        let _ = tx.send(full_payload);
+                    }
+                    None => {
+                        warn!(
+                            "[Dispatcher] track_alias={} 沒有註冊路由，丟棄 {} bytes",
+                            alias, full_payload.len()
+                        );
+                    }
+                }
+            });
+        }
+    });
+}
 
 // =========================================================
 // 統一的渲染器介面 (Trait)
@@ -1441,8 +1524,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let render_done = Arc::new(AtomicBool::new(false));
     let render_done_window = render_done.clone();
     let render_done_save = render_done.clone();
-    // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace)
-    let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<[f32; 3]>();
+    // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace，含旋轉)
+    let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<ViewportSample>();
+    // [通道 D2] Network Worker -> Scheduler (傳送即時網路狀況樣本)
+    let (tx_netstat, rx_netstat) = tokio_mpsc::unbounded_channel::<NetworkSample>();
     // [通道 E] Network Worker -> Log Thread
     let (tx_log, rx_log) = std_mpsc::channel::<DownloadLogEntry>();
     // [通道 F] Render Thread -> Render Log Thread
@@ -1526,6 +1611,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let tile_registry: Arc<TokioMutex<TileRegistry>> = Arc::new(TokioMutex::new(TileRegistry::default()));
     let decoder_registry: Arc<DecoderRegistry> = Arc::new(DecoderRegistry::new());
     let download_status: DownloadStatusMap = Arc::new(TokioMutex::new(HashMap::new()));
+    let stream_routes: StreamRoutes = Arc::new(TokioMutex::new(HashMap::new()));
+    spawn_stream_dispatcher(connection.clone(), stream_routes.clone());
 
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -1624,12 +1711,33 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let rasterizer_type = scene_metadata.rasterizer.backend.clone();
     let rasterizer_params = serde_json::Value::Null;
     
+    // Scheduler 的視錐測試需要 FOV，這是相機的固定內部參數 (跟預測的 position/rotation 無關)，
+    // 從 trace_list 隨便拿一筆即可 (目前假設整段 trace 用同一組 FOV，跟 render loop 的假設一致)。
+    let (tan_fovx, tan_fovy) = trace_list
+        .first()
+        .map(|t| (t.tan_fovx, t.tan_fovy))
+        .unwrap_or((1.0, 1.0));
+
     // =========================================================
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     let download_status_for_scheduler = download_status.clone();
     tokio::spawn(async move {
-        my_custom_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
+        crate::scheduler::viewport_aware_scheduler(
+            scene_metadata,
+            rx_trace,
+            rx_netstat,
+            tx_req,
+            download_status_for_scheduler,
+            Box::new(crate::viewport_predictor::LinearExtrapolationPredictor::default()),
+            Box::new(crate::network_predictor::MovingAverageNetworkPredictor::default()),
+            tan_fovx,
+            tan_fovy,
+            1.0, // budget_factor: 1.0 = 100% 預測頻寬，之後可調 0.9/1.1 做實驗
+        ).await;
+        
+        // Old baseline schedulers (for testing):
+        // my_custom_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
         // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
         // crate::scheduler::base_first_in_order_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
     });
@@ -1724,7 +1832,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             let wall_clock_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
 
-            let _ = tx_trace.send(trace.cam_pos);
+            let _ = tx_trace.send(ViewportSample {
+                position: trace.cam_pos,
+                rotation: view_matrix_to_quat(&trace.view_matrix),
+                timestamp_ms: wall_clock_ms as f64,
+            });
 
             let upload_start = Instant::now();
             let mut upload_count = 0;
@@ -1795,11 +1907,12 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let ns = config.namespace.clone();
                 let tx_data_clone = tx_data.clone();
                 let tx_log_clone = tx_log.clone();
+                let tx_netstat_clone = tx_netstat.clone();
                 let track_clone = track_name.clone();
                 let tile_registry_clone = tile_registry.clone();
                 let decoder_registry_clone = decoder_registry.clone();
                 let download_status_clone = download_status.clone();
-                // let relay_url = config.relay_url.clone();
+                let stream_routes_clone = stream_routes.clone();
                 let relay_url = "unknown".to_string();
                 let (tile_id, layer_id, dependency, codec) = track_meta.get(&track_name).cloned()
                     .unwrap_or(("unknown".into(), 0, vec![], "raw".into()));
@@ -1820,19 +1933,34 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                     
                     let fetch_result: Result<(Vec<u8>, Instant, Instant)> = if use_fetch {
                         // ===== FETCH 路徑 =====
+                        // 注意：fetch_track 內部仍自己呼叫 accept_uni()，如果多個 track
+                        // 同時走 FETCH 路徑，會有跟 SUBSCRIBE 路徑修好之前一樣的 race
+                        // condition。目前只先修 SUBSCRIBE 路徑；FETCH 路徑之後要並行使用時
+                        // 需要比照這裡的做法，同樣走 dispatcher。
                         match fetch_track(&conn_clone, &ns, &track_clone, req_id).await {
                             Ok((payload, t_first_byte)) => Ok((payload, t0, t_first_byte)),
                             Err(e) => Err(e),
                         }
                     } else {
-                        // ===== 原本 SUBSCRIBE 路徑 =====
+                        // ===== SUBSCRIBE 路徑：透過 dispatcher 分派，不自己 accept_uni() =====
                         match subscribe_track(&conn_clone, &ns, &track_clone, req_id, priority, order, forward).await {
                             Ok((layer_alias, stream)) => {
                                 let t1 = Instant::now();
-                                let result = receive_single_file(&conn_clone, layer_alias).await;
+                                let mut rx_payload = register_route(&stream_routes_clone, layer_alias).await;
+                                let payload = rx_payload.recv().await;
                                 info!("[UNSUB-TIMING] track={} dropping SUBSCRIBE stream at {:?}", track_clone, Instant::now());
                                 drop(stream);
-                                result.map(|(payload, t_first_byte)| (payload, t1, t_first_byte))
+                                {
+                                    let mut map = stream_routes_clone.lock().await;
+                                    map.remove(&layer_alias);
+                                }
+                                match payload {
+                                    Some(p) => Ok((p, t1, Instant::now())),
+                                    None => Err(anyhow::anyhow!(
+                                        "[Dispatcher] track={} 沒有收到任何資料 (channel 關閉)",
+                                        track_clone
+                                    )),
+                                }
                             }
                             Err(e) => Err(e),
                         }
@@ -1895,6 +2023,12 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                 compressed_bytes: compressed_size,
                                 decompressed_bytes: decompressed_size,
                                 throughput_mbps, cache_hit_guess,
+                            });
+
+                            let _ = tx_netstat_clone.send(NetworkSample {
+                                timestamp_ms: wall_clock_ms as f64,
+                                throughput_mbps,
+                                rtt_ms: subscribe_rtt_ms,
                             });
 
                             match format {

@@ -204,7 +204,7 @@ fn sqrt_positive(x: f32) -> f32 {
 }
 
 /// pytorch3d's `matrix_to_quaternion`, real part first, standardized.
-fn rot_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
+pub fn rot_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
     let (m00, m01, m02) = (m[0][0], m[0][1], m[0][2]);
     let (m10, m11, m12) = (m[1][0], m[1][1], m[1][2]);
     let (m20, m21, m22) = (m[2][0], m[2][1], m[2][2]);
