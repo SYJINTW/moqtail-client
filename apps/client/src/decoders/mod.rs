@@ -1,10 +1,12 @@
 mod raw;
 mod gzip;
 mod draco;
+pub mod ply;
 
 pub use raw::RawDecoder;
 pub use gzip::GzipDecoder;
 pub use draco::DracoDecoder;
+pub use ply::{derive_lmg_gaussians, parse_layer_payload};
 
 use anyhow::Result;
 use std::collections::HashMap;

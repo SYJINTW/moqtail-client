@@ -6,7 +6,7 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tracing::info;
 
 // 引入你原本寫在 subscriber 裡面的定義
-use crate::subscriber::{NetworkCommand, SceneMetadata, LayerFormat, LayerStatus, DownloadStatusMap, TileInfo, LayerInfo};
+use crate::scene_model::{NetworkCommand, SceneMetadata, LayerFormat, LayerStatus, DownloadStatusMap, TileInfo, LayerInfo};
 use crate::viewport_predictor::{ViewportPredictor, ViewportSample};
 use crate::network_predictor::{NetworkPredictor, NetworkSample};
 use crate::visibility::visible_in_window;
