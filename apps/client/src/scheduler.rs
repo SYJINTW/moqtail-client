@@ -6,13 +6,14 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tracing::info;
 
 // 引入你原本寫在 subscriber 裡面的定義
-use crate::subscriber::{NetworkCommand, SceneMetadata, LayerFormat};
+use crate::subscriber::{NetworkCommand, SceneMetadata, LayerFormat, LayerStatus, DownloadStatusMap};
 
 /// 獨立的 Scheduler 演算法 1：Base-Layer First 策略
 pub async fn my_custom_scheduler(
     scene_metadata: SceneMetadata,
     mut rx_trace: UnboundedReceiver<[f32; 3]>,
     tx_req: Sender<NetworkCommand>,
+    status: DownloadStatusMap,
 ) {
     let mut trace_window = VecDeque::new();
     let window_size = 30;
@@ -117,6 +118,7 @@ pub async fn dependency_gating_test_scheduler(
     scene_metadata: SceneMetadata,
     _rx_trace: UnboundedReceiver<[f32; 3]>,
     tx_req: Sender<NetworkCommand>,
+    _status: DownloadStatusMap,
 ) {
     info!("[GatingTest] ===== 開始 Dependency Gating 驗證測試 =====");
 
@@ -191,6 +193,7 @@ pub async fn base_first_in_order_scheduler(
     scene_metadata: SceneMetadata,
     _rx_trace: UnboundedReceiver<[f32; 3]>,
     tx_req: Sender<NetworkCommand>,
+    _status: DownloadStatusMap,
 ) {
     info!("[InOrderTest] ===== 開始「Base-First 依序送出」測試 =====");
 

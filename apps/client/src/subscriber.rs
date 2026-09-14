@@ -292,6 +292,21 @@ impl TileRegistry {
 }
 
 // =========================================================
+// 下載狀態表：給 Scheduler 查詢用，之後也是 dropping 決策的依據。
+// 跟 TileRegistry 分開放——TileRegistry 只管 LMG dependency gating，
+// 這張表管的是每個 (tile_id, layer_id) 目前的下載生命週期狀態。
+// =========================================================
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerStatus {
+    Requested,   // 已送出 SUBSCRIBE/FETCH，還沒開始收 bytes
+    Downloading, // 已經開始收 bytes，還沒解析/derive 完成
+    Ready,       // 已成功送進 render pipeline
+    Failed,      // 下載、解碼、或解析失敗
+}
+/// (tile_id, layer_id) -> 目前狀態。Scheduler 跟 Network Engine 共用同一份。
+pub type DownloadStatusMap = Arc<TokioMutex<HashMap<(String, u32), LayerStatus>>>;
+
+// =========================================================
 // 統一的渲染器介面 (Trait)
 // =========================================================
 pub trait RendererBackend: Send + Sync {
@@ -1393,8 +1408,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
+    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
+    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     
     let trace_list = load_traces_from_nerf_json(trace_path)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
@@ -1510,6 +1525,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     let tile_registry: Arc<TokioMutex<TileRegistry>> = Arc::new(TokioMutex::new(TileRegistry::default()));
     let decoder_registry: Arc<DecoderRegistry> = Arc::new(DecoderRegistry::new());
+    let download_status: DownloadStatusMap = Arc::new(TokioMutex::new(HashMap::new()));
 
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -1611,10 +1627,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // =========================================================
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
+    let download_status_for_scheduler = download_status.clone();
     tokio::spawn(async move {
-        // my_custom_scheduler(scene_metadata, rx_trace, tx_req).await;
-        // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req).await;
-        crate::scheduler::base_first_in_order_scheduler(scene_metadata, rx_trace, tx_req).await;
+        my_custom_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
+        // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
+        // crate::scheduler::base_first_in_order_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
     });
 
     // =========================================================
@@ -1781,6 +1798,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let track_clone = track_name.clone();
                 let tile_registry_clone = tile_registry.clone();
                 let decoder_registry_clone = decoder_registry.clone();
+                let download_status_clone = download_status.clone();
                 // let relay_url = config.relay_url.clone();
                 let relay_url = "unknown".to_string();
                 let (tile_id, layer_id, dependency, codec) = track_meta.get(&track_name).cloned()
@@ -1789,6 +1807,11 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let forward = config.forward;
                 let use_fetch = config.use_fetch;
                 
+                {
+                    let mut st = download_status.lock().await;
+                    st.insert((tile_id.clone(), layer_id), LayerStatus::Requested);
+                }
+
                 // 派一個 Worker 去處理網路下載
                 let handle = tokio::spawn(async move {
                     let t0 = Instant::now();
@@ -1819,17 +1842,25 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                     match fetch_result {
                         Ok((payload, t1, t_first_byte)) => {
                             info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
+                            {
+                                let mut st = download_status_clone.lock().await;
+                                st.insert((tile_id.clone(), layer_id), LayerStatus::Downloading);
+                            }
                             let t_download_done = Instant::now();
                             let decoded_payload = match decoder_registry_clone.get(&codec) {
                                 Some(decoder) => match decoder.decode(&payload) {
                                     Ok(bytes) => bytes,
                                     Err(e) => {
                                         error!("[Network Worker] {} 解碼失敗 (codec={}): {:?}", track_clone, codec, e);
+                                        let mut st = download_status_clone.lock().await;
+                                        st.insert((tile_id.clone(), layer_id), LayerStatus::Failed);
                                         return;
                                     }
                                 },
                                 None => {
                                     error!("[Network Worker] 找不到 codec={} 對應的 decoder，請確認 DecoderRegistry 有註冊", codec);
+                                    let mut st = download_status_clone.lock().await;
+                                    st.insert((tile_id.clone(), layer_id), LayerStatus::Failed);
                                     return;
                                 }
                             };
@@ -1875,8 +1906,14 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                     match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
                                         Some(chunk) => {
                                             send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), PendingPayload::Ready(chunk)).await;
+                                            let mut st = download_status_clone.lock().await;
+                                            st.insert((tile_id.clone(), layer_id), LayerStatus::Ready);
                                         }
-                                        None => error!("[Network Worker] {} mesh 解析失敗", track_clone),
+                                        None => {
+                                            let mut st = download_status_clone.lock().await;
+                                            st.insert((tile_id.clone(), layer_id), LayerStatus::Failed);
+                                            error!("[Network Worker] {} mesh 解析失敗", track_clone);
+                                        }
                                     }
                                 }
                                 LayerFormat::LMGGaussian => {
@@ -1886,18 +1923,34 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                         resolution,
                                     };
                                     send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), payload).await;
+                                    // 這裡不直接標記 Ready：真正的 3DGS 是否 derive 成功，
+                                    // 要等 send_or_defer/check_pending 內部呼叫 derive_lmg_gaussians 才知道，
+                                    // 目前架構下那條路徑沒有回傳值可以回報到這裡，先標記 Downloading，
+                                    // 代表「metadata 已收到，等 base mesh 到位」。
+                                    let mut st = download_status_clone.lock().await;
+                                    st.insert((tile_id.clone(), layer_id), LayerStatus::Downloading);
                                 }
                                 _ => {
                                     match parse_layer_payload(&decoded_payload, &format, resolution, tile_id.clone(), layer_id) {
                                         Some(chunk) => {
                                             send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), PendingPayload::Ready(chunk)).await;
+                                            let mut st = download_status_clone.lock().await;
+                                            st.insert((tile_id.clone(), layer_id), LayerStatus::Ready);
                                         }
-                                        None => error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format),
+                                        None => {
+                                            let mut st = download_status_clone.lock().await;
+                                            st.insert((tile_id.clone(), layer_id), LayerStatus::Failed);
+                                            error!("[Network Worker] {} 的 PLY 解析失敗 (format={:?})，請檢查檔案格式。", track_clone, format);
+                                        }
                                     }
                                 }
                             }
                         }
-                        Err(e) => error!("下載 {} 失敗: {:?}", track_clone, e),
+                        Err(e) => {
+                            let mut st = download_status_clone.lock().await;
+                            st.insert((tile_id.clone(), layer_id), LayerStatus::Failed);
+                            error!("下載 {} 失敗: {:?}", track_clone, e);
+                        }
                     }
                 });
 
@@ -1909,6 +1962,10 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 if let Some(handle) = active_tasks.remove(&track_name) {
                     info!("[Network Engine] 中止任務: {}", track_name);
                     handle.abort(); 
+                    if let Some((tile_id, layer_id, _, _)) = track_meta.get(&track_name) {
+                        let mut st = download_status.lock().await;
+                        st.remove(&(tile_id.clone(), *layer_id));
+                    }
                 }
             }
             NetworkCommand::UpdatePriority { track_name, priority } => {
