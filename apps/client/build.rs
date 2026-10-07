@@ -125,6 +125,6 @@ fn main() {
     build_draco.compile("draco_wrapper");
 
     // 連結 Draco 官方 CMake 編出來的靜態庫
-    println!("cargo:rustc-link-search=native=./submodules/Draco-for-3DGS/build_dir");
+    println!("cargo:rustc-link-search=native={}/submodules/Draco-for-3DGS/build_dir", env!("CARGO_MANIFEST_DIR"));
     println!("cargo:rustc-link-lib=static=draco");
 }

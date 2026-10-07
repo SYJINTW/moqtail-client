@@ -201,7 +201,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // User Traces
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
-    let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train.json";
+    let trace_path = &std::env::var("MOQ_TRACE_PATH").unwrap_or("/home/syjintw/Desktop/dataset/traces/transform_train.json".into());
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     
     let trace_list = load_traces_from_nerf_json(trace_path)
