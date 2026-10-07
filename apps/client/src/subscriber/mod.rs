@@ -98,7 +98,10 @@ pub struct SubscribeConfig {
   pub window: bool, // [YC] add: view directly or save as images
   pub output_dir: String, // [YC] add: output directory for saving images
   pub is_guard: bool, // [YC] add: if the subscriber is a guard
-  pub use_fetch: bool // [YC] add: if the subscriber uses FETCH
+  pub use_fetch: bool, // [YC] add: if the subscriber uses FETCH
+  pub fps: u32,
+  pub width: u32,
+  pub height: u32,
 }
 
 /// SUBSCRIBE_TRACKS for a namespace prefix: send the request on a bidi stream
@@ -192,9 +195,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let window_size = 30;
     
     // Rendering
-    let target_fps = 15; // [10, 15, 30, 60, 120] fps
-    let width = 800;
-    let height = 800;
+    let target_fps = config.fps;
+    let width = config.width;
+    let height = config.height;
     let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
     let floats_per_point = 59;
 
@@ -204,7 +207,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let trace_path = &std::env::var("MOQ_TRACE_PATH").unwrap_or("/home/syjintw/Desktop/dataset/traces/transform_train.json".into());
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     
-    let trace_list = load_traces_from_nerf_json(trace_path)
+    let trace_list = load_traces_from_nerf_json(trace_path, height as f32 / width as f32)
         .expect("無法解析 NeRF JSON 相機軌跡檔案！");
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
 

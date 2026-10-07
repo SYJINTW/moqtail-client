@@ -29,6 +29,7 @@ pub struct NeRfDatasetJson {
 
 #[derive(Deserialize, Debug)]
 pub struct NeRfFrameJson {
+    #[serde(default)] // VCUTS trajectory_gen frames have no file_path
     pub file_path: String,
     pub transform_matrix: [[f32; 4]; 4],
 }
@@ -72,14 +73,14 @@ fn get_projection_matrix(znear: f32, zfar: f32, tan_fovx: f32, tan_fovy: f32) ->
 }
 
 // 從 JSON 檔案載入並轉換所有 Frames
-pub fn load_traces_from_nerf_json(json_path: &str) -> Result<Vec<FrameTrace>, Box<dyn std::error::Error>> {
+pub fn load_traces_from_nerf_json(json_path: &str, height_over_width: f32) -> Result<Vec<FrameTrace>, Box<dyn std::error::Error>> {
     let file = File::open(json_path)?;
     let reader = BufReader::new(file);
     let dataset: NeRfDatasetJson = serde_json::from_reader(reader)?;
 
     let fovx = dataset.camera_angle_x;
     let tan_fovx = (fovx * 0.5).tan();
-    let tan_fovy = tan_fovx; // NeRF Synthetic 預設為正方形 (800x800)
+    let tan_fovy = tan_fovx * height_over_width; // camera_angle_x is horizontal FOV
 
     let znear = 0.2f32;
     let zfar = 100.0f32;

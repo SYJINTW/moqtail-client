@@ -242,3 +242,7 @@ relay.log.*
 ### [YC] Additional ###
 # Ignore all exp files
 output/
+
+# Claude Code
+CLAUDE.md
+.claude/

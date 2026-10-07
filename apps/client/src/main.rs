@@ -107,7 +107,10 @@ async fn main() -> Result<(), anyhow::Error> {
         window: cli.window, // [YC] add
         output_dir: cli.save_frame_dir, // [YC] add
         is_guard: cli.is_guard, // [YC] add
-        use_fetch: cli.use_fetch // [YC] add
+        use_fetch: cli.use_fetch, // [YC] add
+        fps: cli.fps,
+        width: cli.width,
+        height: cli.height,
       };
       subscriber::run(moq_conn, config).await
     }

@@ -227,4 +227,16 @@ pub struct Cli {
     /// [YC] add: 設定是否使用 FETCH
     #[arg(long, default_value = "false")]
     pub use_fetch: bool,
+
+    /// Render/playback rate of the camera trace (subscribe only)
+    #[arg(long, default_value_t = 15)]
+    pub fps: u32,
+
+    /// Render width in pixels (subscribe only)
+    #[arg(long, default_value_t = 800)]
+    pub width: u32,
+
+    /// Render height in pixels (subscribe only)
+    #[arg(long, default_value_t = 800)]
+    pub height: u32,
 }
