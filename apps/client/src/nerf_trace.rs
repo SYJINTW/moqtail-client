@@ -32,6 +32,8 @@ pub struct NeRfFrameJson {
     #[serde(default)] // VCUTS trajectory_gen frames have no file_path
     pub file_path: String,
     pub transform_matrix: [[f32; 4]; 4],
+    #[serde(default)] // seconds; written by data/make_path.py and VCUTS trajectory_gen, absent in NeRF datasets
+    pub t: Option<f64>,
 }
 
 // 每一幀的攝影機視角參數
@@ -73,10 +75,22 @@ fn get_projection_matrix(znear: f32, zfar: f32, tan_fovx: f32, tan_fovy: f32) ->
 }
 
 // 從 JSON 檔案載入並轉換所有 Frames
-pub fn load_traces_from_nerf_json(json_path: &str, height_over_width: f32) -> Result<Vec<FrameTrace>, Box<dyn std::error::Error>> {
+pub fn load_traces_from_nerf_json(json_path: &str, height_over_width: f32, fps: u32) -> Result<Vec<FrameTrace>, Box<dyn std::error::Error>> {
     let file = File::open(json_path)?;
     let reader = BufReader::new(file);
     let dataset: NeRfDatasetJson = serde_json::from_reader(reader)?;
+
+    // The render loop plays one pose per frame at `fps` and ignores timestamps, so a trace made at
+    // another rate would play too fast or too slow. Refuse it instead.
+    // ponytail: checks the first step only; resample by `t` if traces with uneven steps ever appear.
+    if let [a, b, ..] = dataset.frames.as_slice() {
+        if let (Some(t0), Some(t1)) = (a.t, b.t) {
+            let trace_fps = 1.0 / (t1 - t0);
+            if (trace_fps - fps as f64).abs() > 0.01 * fps as f64 {
+                return Err(format!("{}: trace is {:.2} fps, client renders at {} fps; pass --fps {:.0}", json_path, trace_fps, fps, trace_fps).into());
+            }
+        }
+    }
 
     let fovx = dataset.camera_angle_x;
     let tan_fovx = (fovx * 0.5).tan();

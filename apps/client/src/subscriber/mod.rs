@@ -207,8 +207,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let trace_path = &std::env::var("MOQ_TRACE_PATH").unwrap_or("/home/syjintw/Desktop/dataset/traces/transform_train.json".into());
     // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     
-    let trace_list = load_traces_from_nerf_json(trace_path, height as f32 / width as f32)
-        .expect("無法解析 NeRF JSON 相機軌跡檔案！");
+    let trace_list = load_traces_from_nerf_json(trace_path, height as f32 / width as f32, target_fps)
+        .unwrap_or_else(|e| panic!("無法解析 NeRF JSON 相機軌跡檔案！{}", e));
     println!("[Rust] 成功解析 JSON Trace，總共包含 {} 個 Frames。", trace_list.len());
 
 
@@ -618,6 +618,17 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 
                 {
                     let mut st = download_status.lock().await;
+                    // The scheduler can queue the same track twice: missed interval ticks fire back to back,
+                    // before this loop has marked the first request. Both SUBSCRIBEs get the same track_alias
+                    // from the relay, the second route replaces the first, and both workers fail with
+                    // "channel 關閉". Skip a track that is already in flight or done; Failed may retry.
+                    if matches!(
+                        st.get(&(tile_id.clone(), layer_id)),
+                        Some(LayerStatus::Requested | LayerStatus::Downloading | LayerStatus::Ready)
+                    ) {
+                        info!("[Network Engine] 略過重複請求: {}", track_name);
+                        continue;
+                    }
                     st.insert((tile_id.clone(), layer_id), LayerStatus::Requested);
                 }
 
