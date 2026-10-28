@@ -19,6 +19,12 @@ use crate::utils::should_log;
 use anyhow::Result;
 use bytes::Bytes;
 use moqtail::model::common::reason_phrase::ReasonPhrase;
+use moqtail::model::common::location::Location;
+use moqtail::model::control::fetch::Fetch;
+use moqtail::model::control::fetch_ok::FetchOk;
+use moqtail::model::control::request_error::RequestError;
+use moqtail::model::data::fetch_header::FetchHeader;
+use moqtail::model::error::RequestErrorCode;
 use moqtail::model::common::tuple::{Tuple, TupleField};
 use moqtail::model::control::constant::PublishDoneStatusCode;
 use moqtail::model::control::control_message::ControlMessage;
@@ -315,6 +321,12 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
             }
             drop(request_stream);
             }
+            Ok(ControlMessage::Fetch(m)) => {
+            // relay cache miss (expired or evicted): the relay asks us for the range instead of its cache
+            if let Err(e) = serve_fetch(&conn, &mut request_stream, &m, dataset_dir).await {
+                error!("FETCH request_id={} failed: {:?}", m.request_id, e);
+            }
+            }
             Ok(ControlMessage::TrackStatus(m)) => {
             let ok = RequestOk::new(vec![]);
             let _ = request_stream.send_impl(&ok).await;
@@ -438,6 +450,62 @@ async fn send_publish_done(
   } else {
     info!("Sent PUBLISH_DONE for request_id={}", request_id);
   }
+}
+
+/// Answer a standalone FETCH from the dataset files. A track's file is group 0, cut into the same 1 MB objects a
+/// SUBSCRIBE delivers (`metadata` is one object), so a relay refilling an expired cache gets identical objects.
+/// Range per FETCH: start inclusive; end = last object + 1, or object 0 = the whole group.
+async fn serve_fetch(
+  conn: &Arc<TransportConnection>,
+  request_stream: &mut ControlStreamHandler,
+  m: &Fetch,
+  dataset_dir: &str,
+) -> Result<()> {
+  let reject = |code: RequestErrorCode, why: &str| {
+    ControlMessage::RequestError(Box::new(RequestError::new(code, 0, ReasonPhrase::try_new(why.to_string()).unwrap())))
+  };
+  let Some(props) = &m.standalone_fetch_props else {
+    return request_stream.send(&reject(RequestErrorCode::NotSupported, "only standalone FETCH")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
+  };
+  let name = props.track_name.to_string();
+  let (path, chunk) = if name == "metadata" {
+    (Some(std::path::PathBuf::from(format!("{}/scene_manifest.json", dataset_dir))), usize::MAX)
+  } else {
+    let folder = name.rsplit_once('_').map(|(f, _)| f).unwrap_or(&name);
+    let pattern = format!("{}/{}/{}.*", dataset_dir, folder, name);
+    (glob::glob(&pattern).ok().and_then(|mut g| g.find_map(Result::ok)), 1024 * 1024)
+  };
+  let Some(payload) = path.and_then(|p| fs::read(p).ok()) else {
+    return request_stream.send(&reject(RequestErrorCode::DoesNotExist, "no such track")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
+  };
+  let chunks: Vec<&[u8]> = payload.chunks(chunk).collect();
+  let n = chunks.len() as u64;
+  let (s, e) = (&props.start_location, &props.end_location);
+  let first = if s.group == 0 { s.object } else { n }; // only group 0 exists
+  let last = if e.group > 0 || e.object == 0 { n } else { e.object.min(n) };
+  if first >= last {
+    return request_stream.send(&reject(RequestErrorCode::InvalidRange, "range outside the track")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
+  }
+  let ok = FetchOk::new(last == n, Location::new(0, last), vec![], vec![]);
+  request_stream.send(&ControlMessage::FetchOk(Box::new(ok))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
+
+  let stream = conn.open_uni().await?;
+  let header_info = HeaderInfo::Fetch { header: FetchHeader::new(m.request_id), fetch_request: m.clone() };
+  let mut handler = SendDataStream::new(Arc::new(tokio::sync::Mutex::new(stream)), header_info).await?;
+  for id in first..last {
+    let obj = SubgroupObject {
+      object_id: id,
+      properties: Some(vec![]),
+      object_status: None,
+      payload: Some(Bytes::copy_from_slice(chunks[id as usize])),
+    };
+    // subgroup 1 and publisher priority 1, as the SUBSCRIBE path's subgroup header
+    handler.send_object(&Object::try_from_subgroup(obj, 0, 0, Some(1), Some(1))?, None).await?;
+  }
+  handler.flush().await?;
+  handler.finish().await?;
+  info!("[Publisher] FETCH {} objects {}..{} sent (request_id={})", name, first, last, m.request_id);
+  Ok(())
 }
 
 async fn publish_track(

@@ -829,6 +829,9 @@ impl Session {
     > = None;
 
     let mut object_count = 0;
+    // A FETCH response goes only to whoever asked (via upstream_sender), not to
+    // the track's live subscribers.
+    let mut is_fetch = false;
 
     loop {
       let next = stream_handler.next_object().await;
@@ -859,6 +862,7 @@ impl Session {
                 fetch_request: _,
               } => {
                 debug!("received Fetch header: {:?}", header);
+                is_fetch = true;
                 let fetch_request_id = header.request_id;
                 track_alias = client
                   .outgoing_fetch_requests
@@ -936,7 +940,11 @@ impl Session {
 
           let track = current_track.as_ref().unwrap().read().await;
 
-          if let Err(e) = track
+          if is_fetch {
+            if let Ok(fetch_object) = object.clone().try_into_fetch() {
+              track.cache.add_object(fetch_object).await;
+            }
+          } else if let Err(e) = track
             .new_subgroup_object(
               &stream_id.clone().unwrap().clone(),
               &object,
@@ -973,8 +981,14 @@ impl Session {
             stream_id.clone(),
             object_count
           );
+          // Tell a relay-initiated upstream fetch that its data is complete.
+          if let Some(ref sender) = upstream_sender {
+            let _ = sender
+              .send(super::session_context::UpstreamFetchEvent::StreamClosed)
+              .await;
+          }
           // Close the stream for all subscribers
-          if let Some(track_lock) = &current_track {
+          if !is_fetch && let Some(track_lock) = &current_track {
             return track_lock
               .read()
               .await

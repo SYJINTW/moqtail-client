@@ -806,6 +806,7 @@ async fn send_upstream_fetch_for_range(
   );
 
   let (upstream_tx, upstream_rx) = mpsc::channel(UPSTREAM_FETCH_CHANNEL_CAPACITY);
+  let error_tx = upstream_tx.clone();
 
   {
     // Use the publisher's track alias so handle_uni_stream can resolve the track on the response.
@@ -848,9 +849,51 @@ async fn send_upstream_fetch_for_range(
       .insert(relay_request_id, upstream_tx);
   }
 
-  publisher
-    .queue_message(ControlMessage::Fetch(Box::new(upstream_fetch)))
-    .await;
+  // A request goes on its own bidirectional stream; the publisher reads only
+  // those, so a FETCH queued on the control stream is never seen.
+  let (send, recv) = match publisher.connection.open_bi().await {
+    Ok(streams) => streams,
+    Err(e) => {
+      error!("send_upstream_fetch_for_range | Failed to open upstream fetch stream: {:?}", e);
+      return None;
+    }
+  };
+  let mut upstream = ControlStreamHandler::new(send, recv).with_peer_id(publisher.connection_id);
+  if let Err(e) = upstream
+    .send(&ControlMessage::Fetch(Box::new(upstream_fetch)))
+    .await
+  {
+    error!("send_upstream_fetch_for_range | Failed to send upstream FETCH: {:?}", e);
+    return None;
+  }
+  // Objects arrive on a uni stream (routed via upstream_fetch_senders); this
+  // task only reads the response and keeps the request stream open until the
+  // publisher closes it.
+  tokio::spawn(async move {
+    match upstream.next_message().await {
+      Ok(ControlMessage::FetchOk(_)) => {
+        info!("send_upstream_fetch_for_range | Upstream FETCH_OK for request {}", relay_request_id);
+        while upstream.next_message().await.is_ok() {}
+      }
+      Ok(ControlMessage::RequestError(m)) => {
+        let _ = error_tx
+          .send(UpstreamFetchEvent::Error(format!(
+            "{:?}: {}",
+            m.error_code,
+            m.reason_phrase.as_str()
+          )))
+          .await;
+      }
+      Ok(other) => {
+        warn!("send_upstream_fetch_for_range | Unexpected upstream response {:?}", other.get_type());
+      }
+      Err(e) => {
+        let _ = error_tx
+          .send(UpstreamFetchEvent::Error(format!("{:?}", e)))
+          .await;
+      }
+    }
+  });
 
   Some((relay_request_id, publisher, upstream_rx))
 }
