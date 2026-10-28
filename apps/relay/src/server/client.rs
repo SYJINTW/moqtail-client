@@ -76,34 +76,47 @@ impl TokenBucket {
 /// Wait until `bytes` may be sent on a stream of `priority` (higher = more urgent, as QUIC stream priority).
 /// `priority` is read again on every poll, so a REQUEST_UPDATE re-orders objects already waiting.
 async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32, bytes: usize) {
-  let mut key = {
+  /// Removes the waiter's key if the caller's future is dropped mid-wait; a stale key at the head would block every
+  /// later waiter on this connection.
+  struct Waiter<'a> {
+    rl: &'a std::sync::Mutex<TokenBucket>,
+    key: (std::cmp::Reverse<i32>, u64),
+  }
+  impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+      if let Ok(mut b) = self.rl.lock() {
+        b.waiting.remove(&self.key);
+      }
+    }
+  }
+  let mut w = {
     let mut b = rl.lock().unwrap();
     b.seq += 1;
     let key = (std::cmp::Reverse(priority()), b.seq);
     b.waiting.insert(key, ());
-    key
+    Waiter { rl, key }
   };
   loop {
     let wait = {
       let mut b = rl.lock().unwrap();
+      let key = &mut w.key;
       let p = priority();
       if key.0 .0 != p {
-        b.waiting.remove(&key);
+        b.waiting.remove(key);
         key.0 = std::cmp::Reverse(p);
-        b.waiting.insert(key, ());
+        b.waiting.insert(*key, ());
       }
       let now = Instant::now();
       let elapsed = now.duration_since(b.last_refill).as_secs_f64();
       b.tokens = (b.tokens + elapsed * b.rate_bytes_per_sec).min(b.rate_bytes_per_sec); // cap at 1 second of burst
       b.last_refill = now;
       let needed = (bytes as f64).min(b.rate_bytes_per_sec); // an object larger than the burst goes into debt
-      if b.waiting.keys().next() == Some(&key) && b.tokens >= needed {
+      if b.waiting.keys().next() == Some(key) && b.tokens >= needed {
         b.tokens -= bytes as f64;
-        b.waiting.remove(&key);
-        return;
+        return; // the guard removes the key
       }
       // head waits for its deficit; others poll, so a new higher-priority arrival overtakes them
-      if b.waiting.keys().next() == Some(&key) {
+      if b.waiting.keys().next() == Some(key) {
         Duration::from_secs_f64((needed - b.tokens) / b.rate_bytes_per_sec)
       } else {
         Duration::from_millis(1)
@@ -940,5 +953,18 @@ mod priority_pacing_tests {
     first.await.unwrap();
     raised.await.unwrap();
     assert_eq!(*order.lock().unwrap(), vec!["raised", "first"]);
+  }
+
+  // A waiter whose future is dropped (e.g. a timeout around the write) must leave the queue, or it blocks the
+  // lower-priority waiters behind it forever.
+  #[tokio::test]
+  async fn cancelled_waiter_leaves_queue() {
+    let rl = Arc::new(Mutex::new(TokenBucket::new(8_000)));
+    consume(&rl, || 0, 1_000_000).await;
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(5), consume(&rl, || 9, 100_000)).await;
+    assert!(cancelled.is_err());
+    assert!(rl.lock().unwrap().waiting.is_empty());
+    let next = tokio::time::timeout(std::time::Duration::from_secs(1), consume(&rl, || 1, 100)).await;
+    assert!(next.is_ok());
   }
 }

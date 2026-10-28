@@ -421,7 +421,7 @@ impl Subscription {
               );
               if last_received_object_location >= start_location {
                 let mut object_receiver = cache
-                  .read_objects(start_location, last_received_object_location, false)
+                  .read_objects(start_location, last_received_object_location.clone(), false)
                   .await;
 
                 let mut last_group: u64 = u64::MAX;
@@ -441,6 +441,11 @@ impl Subscription {
                         break;
                       }
                       CacheConsumeEvent::Object(object) => {
+                        // read_objects treats end.object == 0 as "whole group" (FETCH semantics); objects past the
+                        // join snapshot are forwarded live, so replaying them too would send them twice
+                        if Location::new(object.group_id, object.object_id) > last_received_object_location {
+                          break;
+                        }
                         cache_served_count += 1;  // <-- 每補一個就加一
                         let (header_info, stream_id) = if last_group == u64::MAX
                           || object.group_id > last_group
@@ -508,11 +513,11 @@ impl Subscription {
                       break;
                     }
                   }
-                  info!(
-                      "[DATA-SOURCE] connection_id={} relay_track_id={} FINISHED cache catch-up: served {} objects FROM CACHE",
-                      instance.client_connection_id, relay_track_id, cache_served_count
-                  );
                 }
+                info!(
+                    "[DATA-SOURCE] connection_id={} relay_track_id={} FINISHED cache catch-up: served {} objects FROM CACHE",
+                    instance.client_connection_id, relay_track_id, cache_served_count
+                );
               }
             }
             let mut state = instance.subscription_state.write().await;
@@ -524,17 +529,9 @@ impl Subscription {
           }
         }
 
-        tokio::select! {
-          biased;
-          _ = instance.receive() => {
-            continue;
-          }
-          // TODO: implement max timeout here
-          // 5 second timeout to check if the subscription is still valid
-          _ = tokio::time::sleep(tokio::time::Duration::from_millis(5000)) => {
-            continue;
-          }
-        }
+        // receive() wakes up every 5 s to re-check the subscription; the timeout covers only the wait for the
+        // next event, so an object waiting for bandwidth (relay write cap) is never dropped mid-write
+        instance.receive().await;
       }
     });
 
@@ -892,7 +889,10 @@ impl Subscription {
       let Some(ref mut rx) = *event_rx_guard else {
         return;
       };
-      let event = rx.recv().await;
+      // 5 second timeout to check if the subscription is still valid
+      let Ok(event) = tokio::time::timeout(tokio::time::Duration::from_millis(5000), rx.recv()).await else {
+        return;
+      };
       let backlog = rx.len();
       (event, backlog)
     };

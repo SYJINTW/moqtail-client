@@ -100,7 +100,8 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub write_kbps_limit: u64,
 
-  /// The first N client connections are not capped by --write-kbps-limit (e.g. a guard that fills the cache).
+  /// The first N connections to this relay, in connection order (publisher, guard, edge, ...), are not capped by
+  /// --write-kbps-limit, e.g. the publisher and a guard that fills the cache.
   #[arg(long, default_value_t = 0)]
   pub write_kbps_exempt_first: u64,
 
