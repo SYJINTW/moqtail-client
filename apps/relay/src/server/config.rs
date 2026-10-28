@@ -62,7 +62,8 @@ pub struct Cli {
   #[arg(long, value_enum, default_value = "ttl")]
   pub cache_expiration_type: CacheExpirationType,
   /// Cache expiration duration in minutes
-  #[arg(long, default_value_t = 30)]
+  // #[arg(long, default_value_t = 30)]
+  #[arg(long, default_value_t = 1)]
   pub cache_expiration_minutes: u64,
   /// Enable object logging
   #[arg(long, default_value_t = false)]
@@ -99,6 +100,10 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub write_kbps_limit: u64,
 
+  /// The first N client connections are not capped by --write-kbps-limit (e.g. a guard that fills the cache).
+  #[arg(long, default_value_t = 0)]
+  pub write_kbps_exempt_first: u64,
+
   /// URI advertised to clients in GOAWAY so they can migrate to another relay.
   /// Empty reuses the current URI. Future admin API overrides this at runtime.
   #[arg(long)]
@@ -132,6 +137,7 @@ pub struct AppConfig {
   pub max_publish_streams: u64,
   /// 0 = unlimited. Non-zero caps relay writes to this many kbps per subscriber connection.
   pub write_kbps_limit: u64,
+  pub write_kbps_exempt_first: u64,
   /// Default GOAWAY redirect URI; the runtime value lives on `Server`.
   pub redirect_uri: Option<String>,
   pub max_upstream_fetch_gaps: u64,
@@ -162,6 +168,7 @@ impl AppConfig {
         max_subscriber_lag: cli.max_subscriber_lag,
         max_publish_streams: cli.max_publish_streams,
         write_kbps_limit: cli.write_kbps_limit,
+        write_kbps_exempt_first: cli.write_kbps_exempt_first,
         redirect_uri: cli.redirect_uri,
         max_upstream_fetch_gaps: cli.max_upstream_fetch_gaps,
         upstream_fetch_timeout: Duration::from_secs(cli.upstream_fetch_timeout_secs),
@@ -230,6 +237,7 @@ impl AppConfig {
   /// Get cache expiration duration
   pub fn get_cache_expiration_duration(&self) -> Duration {
     Duration::from_secs(self.cache_expiration_minutes * 60)
+    // Duration::from_secs(3)
   }
 
   /// Check if cache uses time-to-live expiration
@@ -273,7 +281,8 @@ mod tests {
       cache_size: 1000,
       log_folder: "/tmp".to_string(),
       cache_expiration_type: CacheExpirationType::Ttl,
-      cache_expiration_minutes: 30,
+      // cache_expiration_minutes: 30,
+      cache_expiration_minutes: 1, // was 0.05: a float on a u64 field, did not compile
       enable_object_logging: false,
       enable_token_logging: false,
       token_log_path: "/tmp/moqtail_relay_tokens.csv".to_string(),
@@ -282,6 +291,7 @@ mod tests {
       max_subscriber_lag: 0,
       max_publish_streams: 0,
       write_kbps_limit: 0,
+      write_kbps_exempt_first: 0,
       redirect_uri: None,
       max_upstream_fetch_gaps: 10,
       upstream_fetch_timeout: Duration::from_secs(10),

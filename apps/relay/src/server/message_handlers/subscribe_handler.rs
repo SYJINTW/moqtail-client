@@ -172,6 +172,15 @@ async fn handle_subscribe_message(
   is_switch: bool,
 ) -> Result<(), TerminationCode> {
   info!("received Subscribe message: {:?}", sub);
+  
+  // 新增這段：把 SubscriptionState::from(sub.clone()) 轉出來看初始狀態
+  let debug_origin: crate::server::subscription::SubscriptionOrigin = sub.clone().into();
+  let debug_state: crate::server::subscription::SubscriptionState = debug_origin.into();
+  info!(
+    "[DATA-SOURCE] connection_id={} incoming SUBSCRIBE parsed state: filter_type={:?} start_location={:?} is_joining={} forward={}",
+    context.connection_id, debug_state.filter_type, debug_state.start_location, debug_state.is_joining, debug_state.forward
+  );
+
   let track_namespace = sub.track_namespace.clone();
   let full_track_name = sub.get_full_track_name();
 
@@ -325,7 +334,12 @@ async fn handle_subscribe_message(
     // Subsequent subscriber: track already exists
     let track = track_arc.read().await;
     let status = track.get_status().await;
-
+    
+    info!(
+      "[DATA-SOURCE] connection_id={} is a SUBSEQUENT subscriber for track {:?} (relay_track_id={}) — track already exists, no upstream SUBSCRIBE will be sent",
+      context.connection_id, full_track_name, track.relay_track_id
+    );
+    
     match status {
       TrackStatus::Confirmed {
         subscribe_parameters,
@@ -575,6 +589,10 @@ pub(crate) async fn cancel_subscription(
   request_id: u64,
   context: &Arc<SessionContext>,
 ) {
+  info!(
+    "[UNSUB-TIMING] cancel_subscription called for connection_id={} request_id={} at {:?}",
+    context.connection_id, request_id, std::time::Instant::now()
+  );
   // find the track alias by using the request id
   let full_track_name = {
     let requests = client.subscribe_requests.read().await;
@@ -699,8 +717,8 @@ pub async fn handle_request_update(
   // Apply the update, releasing the track/sub read locks before responding or
   // terminating so termination can take the track write lock.
   let update_result = {
-    let track_guard = track_arc.read().await;
-    match track_guard.get_subscription(client.connection_id).await {
+    let subscription = track_arc.read().await.get_subscription(client.connection_id).await;
+    match subscription {
       Some(subscription) => Some(
         subscription
           .read()

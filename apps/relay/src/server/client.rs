@@ -48,14 +48,16 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-/// Token-bucket rate limiter. All streams of one subscriber share a single
-/// bucket so they compete for bandwidth — the QUIC scheduler then drains
-/// higher-priority streams first when writes are pending.
+/// Token-bucket rate limiter shared by all streams of one subscriber. Objects waiting for tokens are served
+/// highest stream priority first, FIFO within a priority (MoQT: subscriber priority, then publisher priority, then
+/// group order). Without this the bucket served waiters in arrival order and priorities had no effect below the cap.
 #[derive(Debug)]
 struct TokenBucket {
   rate_bytes_per_sec: f64,
   tokens: f64,
   last_refill: Instant,
+  waiting: BTreeMap<(std::cmp::Reverse<i32>, u64), ()>,
+  seq: u64,
 }
 
 impl TokenBucket {
@@ -65,24 +67,49 @@ impl TokenBucket {
       rate_bytes_per_sec: rate,
       tokens: rate, // start with one second worth of tokens
       last_refill: Instant::now(),
+      waiting: BTreeMap::new(),
+      seq: 0,
     }
   }
+}
 
-  async fn consume(&mut self, bytes: usize) {
-    let now = Instant::now();
-    let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-    self.tokens = (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.rate_bytes_per_sec); // cap at 1 second of burst
-    self.last_refill = now;
-
-    let needed = bytes as f64;
-    if self.tokens < needed {
-      let deficit = needed - self.tokens;
-      let wait = Duration::from_secs_f64(deficit / self.rate_bytes_per_sec);
-      tokio::time::sleep(wait).await;
-      self.tokens = 0.0;
-    } else {
-      self.tokens -= needed;
-    }
+/// Wait until `bytes` may be sent on a stream of `priority` (higher = more urgent, as QUIC stream priority).
+/// `priority` is read again on every poll, so a REQUEST_UPDATE re-orders objects already waiting.
+async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32, bytes: usize) {
+  let mut key = {
+    let mut b = rl.lock().unwrap();
+    b.seq += 1;
+    let key = (std::cmp::Reverse(priority()), b.seq);
+    b.waiting.insert(key, ());
+    key
+  };
+  loop {
+    let wait = {
+      let mut b = rl.lock().unwrap();
+      let p = priority();
+      if key.0 .0 != p {
+        b.waiting.remove(&key);
+        key.0 = std::cmp::Reverse(p);
+        b.waiting.insert(key, ());
+      }
+      let now = Instant::now();
+      let elapsed = now.duration_since(b.last_refill).as_secs_f64();
+      b.tokens = (b.tokens + elapsed * b.rate_bytes_per_sec).min(b.rate_bytes_per_sec); // cap at 1 second of burst
+      b.last_refill = now;
+      let needed = (bytes as f64).min(b.rate_bytes_per_sec); // an object larger than the burst goes into debt
+      if b.waiting.keys().next() == Some(&key) && b.tokens >= needed {
+        b.tokens -= bytes as f64;
+        b.waiting.remove(&key);
+        return;
+      }
+      // head waits for its deficit; others poll, so a new higher-priority arrival overtakes them
+      if b.waiting.keys().next() == Some(&key) {
+        Duration::from_secs_f64((needed - b.tokens) / b.rate_bytes_per_sec)
+      } else {
+        Duration::from_millis(1)
+      }
+    };
+    tokio::time::sleep(wait.min(Duration::from_millis(5))).await;
   }
 }
 
@@ -144,7 +171,10 @@ pub(crate) struct MOQTClient {
 
   // Optional per-connection write rate limiter. All streams of this client share
   // the same bucket so they compete for bandwidth, exercising QUIC stream priority.
-  rate_limiter: Option<Arc<Mutex<TokenBucket>>>,
+  rate_limiter: Option<Arc<std::sync::Mutex<TokenBucket>>>,
+
+  // QUIC priority of each open send stream, read by the rate limiter
+  stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>>,
 }
 
 impl MOQTClient {
@@ -158,9 +188,12 @@ impl MOQTClient {
       send_streams.push(Arc::new(RwLock::new(HashMap::new())));
     }
 
-    let kbps = crate::server::config::AppConfig::load().write_kbps_limit;
-    let rate_limiter = if kbps > 0 {
-      Some(Arc::new(Mutex::new(TokenBucket::new(kbps))))
+    static CLIENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cfg = crate::server::config::AppConfig::load();
+    let kbps = cfg.write_kbps_limit;
+    let nth = CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rate_limiter = if kbps > 0 && nth >= cfg.write_kbps_exempt_first {
+      Some(Arc::new(std::sync::Mutex::new(TokenBucket::new(kbps))))
     } else {
       None
     };
@@ -190,6 +223,7 @@ impl MOQTClient {
       subscriptions: TrackSubscriptionMap::new(),
       switch_context: SwitchContext::new(),
       rate_limiter,
+      stream_priorities: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
   }
 
@@ -334,6 +368,7 @@ impl MOQTClient {
             .map_err(|e| anyhow::anyhow!("Failed to open send stream: {:?}", e))?;
 
           send_stream.set_priority(priority);
+          self.stream_priorities.lock().unwrap().insert(stream_id.get_stream_id().to_string(), priority);
           let s = Arc::new(Mutex::new(send_stream));
           entry.insert(s.clone());
           info!(
@@ -443,6 +478,20 @@ impl MOQTClient {
     }
   }
 
+  /// Re-prioritise an open send stream (REQUEST_UPDATE with a new subscriber priority).
+  /// Never waits on the stream: a writer can hold it for long under the cap, so a busy
+  /// stream picks the new priority up at its next write.
+  pub async fn set_stream_priority(&self, stream_id: &StreamId, priority: i32) {
+    let key = stream_id.get_stream_id().to_string();
+    let stream = self.get_stream_map(stream_id).read().await.get(key.as_str()).cloned();
+    if let Some(s) = stream {
+      self.stream_priorities.lock().unwrap().insert(key, priority);
+      if let Ok(st) = s.try_lock() {
+        st.set_priority(priority);
+      }
+    }
+  }
+
   pub async fn write_stream_object(
     &self,
     stream_id: &StreamId,
@@ -471,11 +520,15 @@ impl MOQTClient {
     // the shared bandwidth budget, causing QUIC buffers to fill and the QUIC
     // stream priority scheduler to choose between them.
     if let Some(rl) = &self.rate_limiter {
-      rl.lock().await.consume(object.len()).await;
+      let key = stream_id.get_stream_id();
+      consume(rl, || self.stream_priorities.lock().unwrap().get(key.as_str()).copied().unwrap_or(0), object.len()).await;
     }
 
     if let Some(s) = send_stream {
       let mut stream = s.lock().await;
+      if let Some(p) = self.stream_priorities.lock().unwrap().get(stream_id.get_stream_id().as_str()) {
+        stream.set_priority(*p);
+      }
       match stream.write_all(&object).await {
         Ok(..) => {}
         Err(e) => {
@@ -833,5 +886,59 @@ mod tests {
         "Multiple calls should produce same partition for same stream_id"
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod priority_pacing_tests {
+  use super::{TokenBucket, consume};
+  use std::sync::{Arc, Mutex};
+
+  // Bucket drained; a low-priority object waits first, a high-priority one arrives 5 ms later and must go first.
+  #[tokio::test]
+  async fn higher_priority_overtakes_waiting_lower() {
+    let rl = Arc::new(Mutex::new(TokenBucket::new(8_000))); // 1 MB/s
+    consume(&rl, || 0, 1_000_000).await; // spend the initial burst
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (r1, o1) = (rl.clone(), order.clone());
+    let low = tokio::spawn(async move {
+      consume(&r1, || 1, 100_000).await;
+      o1.lock().unwrap().push("low");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (r2, o2) = (rl.clone(), order.clone());
+    let high = tokio::spawn(async move {
+      consume(&r2, || 9, 100_000).await;
+      o2.lock().unwrap().push("high");
+    });
+    low.await.unwrap();
+    high.await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["high", "low"]);
+  }
+
+  // Two objects wait; the later, lower one is raised above the other while waiting (REQUEST_UPDATE) and must go first.
+  #[tokio::test]
+  async fn raised_priority_overtakes_while_waiting() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    let rl = Arc::new(Mutex::new(TokenBucket::new(8_000)));
+    consume(&rl, || 0, 1_000_000).await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (r1, o1) = (rl.clone(), order.clone());
+    let first = tokio::spawn(async move {
+      consume(&r1, || 5, 100_000).await;
+      o1.lock().unwrap().push("first");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let prio = Arc::new(AtomicI32::new(1));
+    let (r2, o2, p2) = (rl.clone(), order.clone(), prio.clone());
+    let raised = tokio::spawn(async move {
+      consume(&r2, || p2.load(Ordering::Relaxed), 100_000).await;
+      o2.lock().unwrap().push("raised");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    prio.store(9, Ordering::Relaxed);
+    first.await.unwrap();
+    raised.await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["raised", "first"]);
   }
 }

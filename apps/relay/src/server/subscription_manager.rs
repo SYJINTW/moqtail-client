@@ -99,6 +99,7 @@ impl SubscriptionManager {
     origin_message: SubscriptionOrigin,
     cache: super::track_cache::TrackCache,
     active_subgroup_headers: ActiveSubgroupHeaderMap,
+    largest: Option<moqtail::model::common::location::Location>,
   ) -> Result<Arc<RwLock<Subscription>>, anyhow::Error> {
     let connection_id = { subscriber.connection_id };
 
@@ -121,6 +122,7 @@ impl SubscriptionManager {
       self.log_folder.clone(),
       self.config,
       active_subgroup_headers,
+      largest,
     );
 
     let mut subscriptions = self.subscriptions.write().await;

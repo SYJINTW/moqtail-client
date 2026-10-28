@@ -1,0 +1,446 @@
+//! VCUTS edge (`-c edge`): fetches tile tracks from the origin through an uncapped relay, keeps them, and sends each
+//! subscriber the Gaussians the Python scheduler (`GS-MOQT/edge/scheduler.py`) picks for its latest pose.
+//!
+//! Connections: `--upstream` relay (origin tiles, namespace `mymoqtail`, tracks `tile_k_0_0_0`) and `--server` relay
+//! (subscribers). On the subscriber relay the edge publishes namespace `edge`; a SUBSCRIBE for track `<sid>` starts that
+//! subscriber's session: subscribe `pose/<sid>`/`pose`, then every tick ask the scheduler and send what it returns.
+//! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
+//! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, count x row bytes.
+//! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
+
+use crate::connection::MoqConnection;
+use anyhow::Result;
+use bytes::Bytes;
+use moqtail::model::common::location::Location;
+use moqtail::model::common::tuple::{Tuple, TupleField};
+use moqtail::model::control::constant::GroupOrder;
+use moqtail::model::control::control_message::ControlMessage;
+use moqtail::model::control::publish_namespace::PublishNamespace;
+use moqtail::model::control::subscribe::Subscribe;
+use moqtail::model::control::subscribe_ok::SubscribeOk;
+use moqtail::model::data::object::Object;
+use moqtail::model::data::subgroup_header::SubgroupHeader;
+use moqtail::model::data::subgroup_object::SubgroupObject;
+use moqtail::model::parameter::message_parameter::MessageParameter;
+use moqtail::transport::connection::TransportConnection;
+use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, OnceCell, RwLock, mpsc, watch};
+use tracing::{error, info, warn};
+
+pub struct EdgeConfig {
+  pub upstream: String,
+  pub no_cert_validation: bool,
+  pub transport: crate::cli::Transport,
+  pub scheduler_socket: String,
+  pub tick_ms: u64,
+  pub streams: usize,
+  pub batch: usize,
+  pub row_bytes: usize,
+  pub log_dir: String,
+  pub prefetch_all: bool,
+}
+
+const PUB_PRIO: u8 = 128;
+
+/// Routes every object of a uni-stream to the receiver registered for its track alias. Long-lived streams (pose)
+/// need objects as they arrive, so this hands over objects, not whole streams.
+type Routes = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Bytes>>>>;
+
+fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) {
+  tokio::spawn(async move {
+    let pending = Arc::new(RwLock::new(BTreeMap::new()));
+    while let Ok(stream) = conn.accept_uni().await {
+      let routes = routes.clone();
+      let pending = pending.clone();
+      tokio::spawn(async move {
+        let h = RecvDataStream::new(stream, pending);
+        let mut handler = &h;
+        let mut tx: Option<mpsc::UnboundedSender<Bytes>> = None;
+        loop {
+          let (next, obj) = handler.next_object().await;
+          let Some(obj) = obj else { break };
+          handler = next;
+          if tx.is_none() {
+            // the stream can arrive before SUBSCRIBE_OK is processed: wait up to 2 s for the route
+            for _ in 0..200 {
+              tx = routes.lock().await.get(&obj.track_alias).cloned();
+              if tx.is_some() {
+                break;
+              }
+              tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if tx.is_none() {
+              warn!("[edge] no route for track_alias={}, dropping stream", obj.track_alias);
+              return;
+            }
+          }
+          if let Some(p) = obj.payload {
+            let _ = tx.as_ref().unwrap().send(p);
+          }
+        }
+      });
+    }
+  });
+}
+
+async fn subscribe(
+  conn: &Arc<TransportConnection>,
+  routes: &Routes,
+  ns: &str,
+  track: &str,
+  request_id: u64,
+) -> Result<(ControlStreamHandler, mpsc::UnboundedReceiver<Bytes>)> {
+  // from the first object: another edge may have the track mid-transfer at the relay, which then replays its cache
+  let sub = Subscribe::new_absolute_start(
+    request_id,
+    Tuple::from_utf8_path(ns),
+    TupleField::from_utf8(track),
+    Location::new(0, 0),
+    vec![
+      MessageParameter::new_subscriber_priority(128),
+      MessageParameter::new_group_order(GroupOrder::Ascending),
+      MessageParameter::new_forward(true),
+    ],
+  );
+  let (send, recv) = conn.open_bi().await?;
+  let mut rs = ControlStreamHandler::new(send, recv);
+  rs.send(&ControlMessage::Subscribe(Box::new(sub)))
+    .await
+    .map_err(|e| anyhow::anyhow!("SUBSCRIBE {}/{}: {:?}", ns, track, e))?;
+  match rs.next_message().await {
+    Ok(ControlMessage::SubscribeOk(m)) => {
+      let (tx, rx) = mpsc::unbounded_channel();
+      routes.lock().await.insert(m.track_alias, tx);
+      Ok((rs, rx))
+    }
+    other => anyhow::bail!("expected SubscribeOk for {}/{}, got {:?}", ns, track, other),
+  }
+}
+
+/// Tiles fetched from the origin once, kept for the session, shared by every subscriber.
+struct TileCache {
+  conn: Arc<TransportConnection>,
+  routes: Routes,
+  tiles: Vec<OnceCell<Bytes>>, // PLY body (rows) of tile k
+  row_bytes: usize,
+  next_request_id: AtomicU64,
+  log: std::sync::Mutex<std::fs::File>,
+  t0: Instant,
+}
+
+impl TileCache {
+  async fn get(&self, k: usize) -> Result<&Bytes> {
+    self.tiles[k]
+      .get_or_try_init(|| async {
+        let t = Instant::now();
+        let track = format!("tile_{}_0_0_0", k);
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (rs, mut rx) = subscribe(&self.conn, &self.routes, "mymoqtail", &track, id).await?;
+        // the publisher sends the file as 1 MB objects on one stream, then closes the stream: collect until
+        // the byte count in the PLY header is reached
+        let mut buf: Vec<u8> = Vec::new();
+        let body = loop {
+          let Some(p) = rx.recv().await else { anyhow::bail!("{}: channel closed", track) };
+          buf.extend_from_slice(&p);
+          if let Some(end) = find(&buf, b"end_header\n") {
+            let n = ply_vertex_count(&buf[..end]).ok_or_else(|| anyhow::anyhow!("{}: bad header", track))?;
+            let body_start = end + b"end_header\n".len();
+            if buf.len() >= body_start + n * self.row_bytes {
+              break Bytes::copy_from_slice(&buf[body_start..]);
+            }
+          }
+        };
+        drop(rs);
+        writeln!(
+          self.log.lock().unwrap(),
+          "{:.4},{},{},{:.1}",
+          self.t0.elapsed().as_secs_f64(),
+          k,
+          buf.len(),
+          t.elapsed().as_secs_f64() * 1e3
+        )?;
+        Ok(body)
+      })
+      .await
+  }
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+  h.windows(n.len()).position(|w| w == n)
+}
+
+fn ply_vertex_count(header: &[u8]) -> Option<usize> {
+  let s = std::str::from_utf8(header).ok()?;
+  s.lines().find_map(|l| l.strip_prefix("element vertex ")?.trim().parse().ok())
+}
+
+/// Latest pose of one subscriber: t_client f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64 (88 B).
+#[derive(Clone, Copy)]
+struct Pose {
+  t: f64,
+  c2w: [f32; 16],
+  fov_x: f32,
+  bytes_rx: u64,
+}
+
+fn parse_pose(p: &[u8]) -> Option<Pose> {
+  if p.len() < 88 {
+    return None;
+  }
+  let f = |i: usize| f32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+  let mut c2w = [0f32; 16];
+  for (j, v) in c2w.iter_mut().enumerate() {
+    *v = f(12 + 4 * j);
+  }
+  Some(Pose {
+    t: f64::from_le_bytes(p[0..8].try_into().unwrap()),
+    c2w,
+    fov_x: f(76),
+    bytes_rx: u64::from_le_bytes(p[80..88].try_into().unwrap()),
+  })
+}
+
+pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
+  std::fs::create_dir_all(&cfg.log_dir)?;
+  let up = MoqConnection::establish(&cfg.upstream, cfg.no_cert_validation, cfg.transport).await?;
+  let up_conn = up.connection.clone();
+  let up_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+  spawn_object_dispatcher(up_conn.clone(), up_routes.clone());
+
+  // scheduler handshake: tile offsets
+  let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
+  let n_tiles = probe.read_u32_le().await? as usize;
+  let mut offsets = vec![0u64; n_tiles + 1];
+  for o in offsets.iter_mut() {
+    *o = probe.read_u64_le().await?;
+  }
+  drop(probe);
+  info!("[edge] scheduler: {} tiles, {} Gaussians", n_tiles, offsets[n_tiles]);
+
+  let t0 = Instant::now();
+  let cache = Arc::new(TileCache {
+    conn: up_conn,
+    routes: up_routes,
+    tiles: (0..n_tiles).map(|_| OnceCell::new()).collect(),
+    row_bytes: cfg.row_bytes,
+    next_request_id: AtomicU64::new(1),
+    log: std::sync::Mutex::new({
+      let mut f = std::fs::File::create(format!("{}/origin_fetch.csv", cfg.log_dir))?;
+      writeln!(f, "t_s,tile,bytes,fetch_ms")?;
+      f
+    }),
+    t0,
+  });
+  let offsets = Arc::new(offsets);
+  if cfg.prefetch_all {
+    // warm cache before any subscriber: policies are then compared without origin fetch time (decisions item 14)
+    let mut set = tokio::task::JoinSet::new();
+    for k in 0..n_tiles {
+      let cache = cache.clone();
+      set.spawn(async move { cache.get(k).await.map(|b| b.len()) });
+    }
+    let mut total = 0usize;
+    while let Some(r) = set.join_next().await {
+      total += r??;
+    }
+    info!("[edge] prefetched {} tiles, {:.1} MB in {:.1} s", n_tiles, total as f64 / 1e6, t0.elapsed().as_secs_f64());
+  }
+  std::fs::write(format!("{}/READY", cfg.log_dir), b"ready\n")?;
+  let cfg = Arc::new(cfg);
+
+  let down_conn = down.connection.clone();
+  let down_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+  spawn_object_dispatcher(down_conn.clone(), down_routes.clone());
+  let ns = PublishNamespace::new(0, Tuple::from_utf8_path("edge"), &[]);
+  let (send, recv) = down_conn.open_bi().await?;
+  let mut ns_stream = ControlStreamHandler::new(send, recv);
+  ns_stream.send(&ControlMessage::PublishNamespace(Box::new(ns))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
+  match ns_stream.next_message().await {
+    Ok(ControlMessage::RequestOk(_)) => info!("[edge] namespace `edge` published"),
+    other => anyhow::bail!("PUBLISH_NAMESPACE edge: {:?}", other),
+  }
+
+  let alias_counter = Arc::new(AtomicU64::new(1));
+  let request_ids = Arc::new(AtomicU64::new(1));
+  loop {
+    let (send, recv) = match down_conn.accept_bi().await {
+      Ok(s) => s,
+      Err(e) => {
+        info!("[edge] subscriber relay closed: {:?}", e);
+        break;
+      }
+    };
+    let (conn, routes, cache, offsets, cfg) =
+      (down_conn.clone(), down_routes.clone(), cache.clone(), offsets.clone(), cfg.clone());
+    let (alias_counter, request_ids) = (alias_counter.clone(), request_ids.clone());
+    tokio::spawn(async move {
+      let mut rs = ControlStreamHandler::new(send, recv);
+      match rs.next_message().await {
+        Ok(ControlMessage::Subscribe(m)) => {
+          let sid = m.track_name.to_string();
+          let alias = alias_counter.fetch_add(1, Ordering::Relaxed);
+          if let Err(e) = rs.send_impl(&SubscribeOk::new(alias, vec![], vec![])).await {
+            error!("[edge] SubscribeOk for {}: {:?}", sid, e);
+            return;
+          }
+          info!("[edge] subscriber {} joined (track_alias={})", sid, alias);
+          let r = session(&conn, &routes, &cache, &offsets, &cfg, &sid, alias, request_ids, t0).await;
+          if let Err(e) = r {
+            error!("[edge] session {} ended: {:?}", sid, e);
+          }
+          drop(rs);
+        }
+        Ok(other) => info!("[edge] unexpected request: {:?}", other),
+        Err(e) => info!("[edge] request stream error: {:?}", e),
+      }
+    });
+  }
+  drop(up);
+  Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session(
+  conn: &Arc<TransportConnection>,
+  routes: &Routes,
+  cache: &Arc<TileCache>,
+  offsets: &Arc<Vec<u64>>,
+  cfg: &EdgeConfig,
+  sid: &str,
+  alias: u64,
+  request_ids: Arc<AtomicU64>,
+  t0: Instant,
+) -> Result<()> {
+  let sid_num: u32 = sid.parse().map_err(|_| anyhow::anyhow!("track name {} is not a numeric sid", sid))?;
+  let id = request_ids.fetch_add(1, Ordering::Relaxed);
+  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
+  let (pose_tx, pose_w) = watch::channel::<Option<Pose>>(None);
+  tokio::spawn(async move {
+    while let Some(p) = pose_rx.recv().await {
+      if let Some(p) = parse_pose(&p) {
+        let _ = pose_tx.send(Some(p));
+      }
+    }
+  });
+
+  let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
+  let n_tiles = sched.read_u32_le().await? as usize;
+  let mut skip = vec![0u8; (n_tiles + 1) * 8];
+  sched.read_exact(&mut skip).await?;
+
+  let mut log = std::fs::File::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
+  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes")?;
+  let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));
+  tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  let mut group: u64 = 0;
+  loop {
+    tick.tick().await;
+    let Some(pose) = *pose_w.borrow() else { continue };
+    let ts = Instant::now();
+    let mut req = Vec::with_capacity(88);
+    req.extend_from_slice(&sid_num.to_le_bytes());
+    req.extend_from_slice(&pose.t.to_le_bytes());
+    req.extend_from_slice(&pose.bytes_rx.to_le_bytes());
+    for v in pose.c2w {
+      req.extend_from_slice(&v.to_le_bytes());
+    }
+    req.extend_from_slice(&pose.fov_x.to_le_bytes());
+    sched.write_all(&req).await?;
+    let n = sched.read_u32_le().await? as usize;
+    let mut idx = vec![0u8; n * 4];
+    sched.read_exact(&mut idx).await?;
+    let m = sched.read_u32_le().await? as usize;
+    let mut vis = vec![0u8; m * 4];
+    sched.read_exact(&mut vis).await?;
+    let sched_ms = ts.elapsed().as_secs_f64() * 1e3;
+    // prefetch tiles visible now, so later ticks find them cached
+    for c in vis.chunks_exact(4) {
+      let k = u32::from_le_bytes(c.try_into().unwrap()) as usize;
+      if cache.tiles[k].get().is_none() {
+        let cache = cache.clone();
+        tokio::spawn(async move {
+          if let Err(e) = cache.get(k).await {
+            error!("[edge] fetch tile {}: {:?}", k, e);
+          }
+        });
+      }
+    }
+    if n == 0 {
+      continue;
+    }
+    let pos: Vec<u32> = idx.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+
+    // build batches (waits for tiles not fetched yet)
+    let tw = Instant::now();
+    let mut tiles: Vec<Option<&Bytes>> = vec![None; n_tiles];
+    for &p in &pos {
+      let k = offsets.partition_point(|&o| o <= p as u64) - 1;
+      if tiles[k].is_none() {
+        tiles[k] = Some(cache.get(k).await?);
+      }
+    }
+    let mut batches: Vec<Bytes> = Vec::with_capacity(n.div_ceil(cfg.batch));
+    for chunk in pos.chunks(cfg.batch) {
+      let mut b = Vec::with_capacity(4 + chunk.len() * (4 + cfg.row_bytes));
+      b.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+      for p in chunk {
+        b.extend_from_slice(&p.to_le_bytes());
+      }
+      for &p in chunk {
+        let k = offsets.partition_point(|&o| o <= p as u64) - 1;
+        let j = (p as u64 - offsets[k]) as usize;
+        let body = tiles[k].unwrap();
+        b.extend_from_slice(&body[j * cfg.row_bytes..(j + 1) * cfg.row_bytes]);
+      }
+      batches.push(Bytes::from(b));
+    }
+    let tile_wait_ms = tw.elapsed().as_secs_f64() * 1e3;
+
+    // one group per tick; subgroup s gets batches s, s+T, s+2T, ... (round-robin in send order)
+    let tw = Instant::now();
+    let n_streams = cfg.streams.min(batches.len());
+    let mut writers = Vec::with_capacity(n_streams);
+    for s in 0..n_streams {
+      let mine: Vec<Bytes> = batches.iter().skip(s).step_by(n_streams).cloned().collect();
+      let conn = conn.clone();
+      writers.push(tokio::spawn(async move {
+        let stream = conn.open_uni().await?;
+        let header = SubgroupHeader::new_with_explicit_id(alias, group, s as u64, Some(PUB_PRIO), true, true, true);
+        let mut h = SendDataStream::new(Arc::new(Mutex::new(stream)), HeaderInfo::Subgroup { header }).await?;
+        for (o, payload) in mine.into_iter().enumerate() {
+          let obj = SubgroupObject { object_id: o as u64, properties: Some(vec![]), object_status: None, payload: Some(payload) };
+          let object = Object::try_from_subgroup(obj, alias, group, Some(s as u64), Some(PUB_PRIO))?;
+          h.send_object(&object, None).await?;
+        }
+        h.flush().await?;
+        h.finish().await?;
+        Ok::<(), anyhow::Error>(())
+      }));
+    }
+    for w in writers {
+      w.await??;
+    }
+    let bytes: usize = batches.iter().map(|b| b.len()).sum();
+    writeln!(
+      log,
+      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{}",
+      t0.elapsed().as_secs_f64(),
+      group,
+      pose.t,
+      sched_ms,
+      tile_wait_ms,
+      tw.elapsed().as_secs_f64() * 1e3,
+      n,
+      bytes
+    )?;
+    group += 1;
+  }
+}

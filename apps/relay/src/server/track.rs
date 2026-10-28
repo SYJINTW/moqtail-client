@@ -111,6 +111,9 @@ pub struct Track {
   /// None, so a subscriber leaving never cancels the publisher; the pushed track
   /// stays alive as long as the publisher keeps publishing.
   pub upstream_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+  /// Held while a subgroup object is forwarded, cached and counted as largest, and while a subscriber is added and
+  /// the largest object read for its cache replay: each object is then either replayed or forwarded live, once.
+  ingest_lock: Arc<Mutex<()>>,
 }
 
 // TODO: this track implementation should be static? At least
@@ -143,6 +146,7 @@ impl Track {
       track_properties: Arc::new(RwLock::new(Vec::new())),
       active_subgroup_headers: Arc::new(RwLock::new(HashMap::new())),
       upstream_cancel: Arc::new(Mutex::new(None)),
+      ingest_lock: Arc::new(Mutex::new(())),
     }
   }
 
@@ -285,15 +289,19 @@ impl Track {
       ));
     }
 
-    let subscription = self
-      .subscription_manager
-      .add_subscription(
-        subscriber,
-        origin_enum,
-        self.cache.clone(),
-        Arc::clone(&self.active_subgroup_headers),
-      )
-      .await?;
+    let subscription = {
+      let _ingest = self.ingest_lock.lock().await;
+      self
+        .subscription_manager
+        .add_subscription(
+          subscriber,
+          origin_enum,
+          self.cache.clone(),
+          Arc::clone(&self.active_subgroup_headers),
+          self.largest_object().await,
+        )
+        .await?
+    };
 
     if is_switch {
       subscription.read().await.notify_switch().await;
@@ -328,6 +336,11 @@ impl Track {
     object: &Object,
     header_info: Option<&HeaderInfo>,
   ) -> Result<(), anyhow::Error> {
+    let _ingest = self.ingest_lock.lock().await;
+    info!(
+      "[DATA-SOURCE] relay_track_id={} LIVE object arriving: location={:?} — will broadcast to all current subscribers",
+      self.relay_track_id, object.location
+    );
     debug!(
       "new_subgroup_object: relay_track_id={} location: {:?} stream_id={} diff_ms={}",
       self.relay_track_id,

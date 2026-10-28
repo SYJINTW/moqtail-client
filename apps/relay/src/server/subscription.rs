@@ -293,6 +293,8 @@ pub struct Subscription {
   subscriber: Arc<MOQTClient>,
   event_rx: Arc<Mutex<Option<UnboundedReceiver<TrackEvent>>>>,
   send_stream_last_object_ids: Arc<RwLock<HashMap<StreamId, Option<u64>>>>,
+  // publisher priority of each opened stream, to recompute its QUIC priority on REQUEST_UPDATE
+  stream_pub_prio: Arc<RwLock<HashMap<StreamId, u8>>>,
   /// Monotonic count of data streams opened for this subscription, including
   /// empty subgroups. Reported as PUBLISH_DONE Stream Count.
   opened_stream_count: Arc<AtomicU64>,
@@ -335,6 +337,7 @@ impl Subscription {
       subscriber,
       event_rx,
       send_stream_last_object_ids: Arc::new(RwLock::new(HashMap::new())),
+      stream_pub_prio: Arc::new(RwLock::new(HashMap::new())),
       opened_stream_count: Arc::new(AtomicU64::new(0)),
       finished: Arc::new(AtomicBool::new(false)),
       cache,
@@ -358,6 +361,7 @@ impl Subscription {
     log_folder: String,
     config: &'static AppConfig,
     active_subgroup_headers: ActiveSubgroupHeaderMap,
+    largest: Option<Location>,
   ) -> Self {
     let event_rx = Arc::new(Mutex::new(Some(event_rx)));
     let sub = Self::create_instance(
@@ -378,6 +382,17 @@ impl Subscription {
       "Created new Subscription instance for subscriber={} relay_track_id={} subscription state: {:?}",
       client_connection_id, relay_track_id, sub.subscription_state
     );
+
+    // SUBSCRIBE with an absolute start at or before the largest cached object: replay the cache from there first
+    // (static content; moq-lite subscribers get cached groups the same way)
+    if let Some(largest) = largest
+      && let Ok(mut st) = sub.subscription_state.try_write()
+      && st.filter_type == FilterType::AbsoluteStart
+      && st.start_location.as_ref().is_some_and(|s| *s <= largest)
+    {
+      st.is_joining = true;
+      st.last_received_object_location = Some(largest);
+    }
 
     let mut instance = sub.clone();
 
@@ -404,7 +419,7 @@ impl Subscription {
                 start_location,
                 last_received_object_location
               );
-              if last_received_object_location > start_location {
+              if last_received_object_location >= start_location {
                 let mut object_receiver = cache
                   .read_objects(start_location, last_received_object_location, false)
                   .await;
@@ -412,14 +427,21 @@ impl Subscription {
                 let mut last_group: u64 = u64::MAX;
                 let mut last_stream_id: Option<StreamId> = None;
 
+                let mut cache_served_count: u64 = 0;  // <-- 新增計數器
+
                 loop {
                   match object_receiver.recv().await {
                     Some(event) => match event {
                       CacheConsumeEvent::NoObject => {
                         // there is no object found
+                        info!(
+                          "[DATA-SOURCE] connection_id={} relay_track_id={} cache catch-up found NO objects",
+                          instance.client_connection_id, relay_track_id
+                        );
                         break;
                       }
                       CacheConsumeEvent::Object(object) => {
+                        cache_served_count += 1;  // <-- 每補一個就加一
                         let (header_info, stream_id) = if last_group == u64::MAX
                           || object.group_id > last_group
                         {
@@ -486,6 +508,10 @@ impl Subscription {
                       break;
                     }
                   }
+                  info!(
+                      "[DATA-SOURCE] connection_id={} relay_track_id={} FINISHED cache catch-up: served {} objects FROM CACHE",
+                      instance.client_connection_id, relay_track_id, cache_served_count
+                  );
                 }
               }
             }
@@ -606,6 +632,20 @@ impl Subscription {
       transition
       // write lock on subscription_state is dropped here
     };
+
+    // New subscriber priority: re-prioritise this subscription's open streams (MoQSplat's SUBSCRIBE_UPDATE)
+    {
+      let (sub_prio, group_order) = {
+        let state = self.subscription_state.read().await;
+        (state.subscriber_priority, state.group_order)
+      };
+      let streams: Vec<(StreamId, u8)> =
+        self.stream_pub_prio.read().await.iter().map(|(s, p)| (s.clone(), *p)).collect();
+      for (sid, pub_prio) in streams {
+        let p = compute_stream_priority(sub_prio, pub_prio, group_order, sid.group_id.unwrap_or(0));
+        self.subscriber.set_stream_priority(&sid, p).await;
+      }
+    }
 
     // If forward just became true, open the stream for the current mid-group header
     // that was cached while forward=false.
@@ -1206,6 +1246,7 @@ impl Subscription {
         (state.subscriber_priority, state.group_order)
       };
       let priority = compute_stream_priority(sub_prio, pub_prio, group_order, group_id);
+      self.stream_pub_prio.write().await.insert(stream_id.clone(), pub_prio);
 
       let send_stream = match self
         .subscriber

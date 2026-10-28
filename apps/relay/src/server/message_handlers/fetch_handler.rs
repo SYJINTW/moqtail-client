@@ -391,6 +391,10 @@ pub async fn handle(
           }
 
           if let Some(group_objects) = track_read.cache.get_group(group_id).await {
+            info!(
+              "[FETCH-SOURCE] request_id={} track={:?} group_id={} => CACHE HIT",
+              request_id, track_read.full_track_name, group_id
+            );
             // === CACHE HIT ===
             let objects = group_objects.read().await;
             for object in objects.iter() {
@@ -476,6 +480,11 @@ pub async fn handle(
             {
               gap_end += 1;
             }
+
+            info!(
+                "[FETCH-SOURCE] request_id={} track={:?} groups [{}..{}] => CACHE MISS, requesting from upstream",
+                request_id, track_read.full_track_name, gap_start, gap_end
+            );
 
             let max_upstream_fetch_gaps = context.server_config.max_upstream_fetch_gaps;
             if upstream_gap_count >= max_upstream_fetch_gaps {
