@@ -134,10 +134,20 @@ pub(super) async fn register_route(
 /// SUBSCRIBE（`routes`，key 是 track_alias）跟 FETCH（`fetch_routes`，key 是
 /// request_id）共用同一套「查表 -> 送出 / 警告丟棄」邏輯，只是查的表不同。
 async fn route_payload(routes: &StreamRoutes, key: u64, kind: &str, full_payload: Vec<u8>) {
-    let sender = {
-        let map = routes.lock().await;
-        map.get(&key).cloned()
-    };
+    // A small file can arrive before its SUBSCRIBE_OK has been processed and the route registered
+    // (seen: 25 KB, 1 object, 0.1 s early -> track lost, subscriber hung at the end). Wait for it.
+    // ponytail: fixed 2 s ceiling, polling every 10 ms; a per-alias pending buffer if it ever matters.
+    let mut sender = None;
+    for _ in 0..200 {
+        sender = {
+            let map = routes.lock().await;
+            map.get(&key).cloned()
+        };
+        if sender.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     match sender {
         Some(tx) => {
             let _ = tx.send(full_payload);

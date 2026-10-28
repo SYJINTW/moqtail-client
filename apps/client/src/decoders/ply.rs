@@ -204,6 +204,11 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
     let ply = p.read_ply(&mut cursor).ok()?;
 
     let floats_per_point = 59;
+    // f_rest is channel-major: k coefficients per channel (15 for SH degree 3, 8 / 3 / 0 for degree 2 / 1 / 0).
+    // The buffer always holds 15 per channel; missing higher bands stay 0, which renders as the lower degree.
+    let k = ply.header.elements.get("vertex")
+        .map(|e| e.properties.keys().filter(|n| n.starts_with("f_rest_")).count() / 3)
+        .unwrap_or(15);
 
     if let Some(vertices) = ply.payload.get("vertex") {
         let num_points = vertices.len();
@@ -215,8 +220,10 @@ fn parse_ply_from_memory(payload: &[u8]) -> Option<(Vec<f32>, usize, usize)> {
             flat_buffer.push(point.f_dc_0);
             flat_buffer.push(point.f_dc_1);
             flat_buffer.push(point.f_dc_2);
-            for i in 0..45 {
-                flat_buffer.push(point.f_rest[i]);
+            for c in 0..3 {
+                for j in 0..15 {
+                    flat_buffer.push(if j < k { point.f_rest[c * k + j] } else { 0.0 });
+                }
             }
             flat_buffer.push(point.opacity);
             flat_buffer.push(point.scale_0);
@@ -295,4 +302,32 @@ pub fn derive_lmg_gaussians(
         floats_per_point,
         resolution,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ply_from_memory;
+
+    // SH degree 1 without normals: 3 f_rest per channel must land at slots 0..3, 15..18, 30..33 of the 45.
+    #[test]
+    fn sh1_rest_lands_in_channel_slots() {
+        let mut props = vec!["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"].into_iter().map(String::from).collect::<Vec<_>>();
+        props.extend((0..9).map(|i| format!("f_rest_{i}")));
+        props.extend(["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"].map(String::from));
+        let mut ply = format!("ply\nformat binary_little_endian 1.0\nelement vertex 1\n{}end_header\n",
+            props.iter().map(|p| format!("property float {p}\n")).collect::<String>()).into_bytes();
+        for i in 0..props.len() {
+            ply.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        let (buf, n, fpp) = parse_ply_from_memory(&ply).unwrap();
+        assert_eq!((n, fpp), (1, 59));
+        let rest = &buf[6..51];
+        for c in 0..3 {
+            for j in 0..15 {
+                let want = if j < 3 { (6 + c * 3 + j) as f32 } else { 0.0 };
+                assert_eq!(rest[c * 15 + j], want, "channel {c} coeff {j}");
+            }
+        }
+        assert_eq!(buf[51], 15.0); // opacity follows f_rest
+    }
 }

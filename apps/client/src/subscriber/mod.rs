@@ -102,6 +102,8 @@ pub struct SubscribeConfig {
   pub fps: u32,
   pub width: u32,
   pub height: u32,
+  pub max_points: usize,
+  pub request_policy: String,
 }
 
 /// SUBSCRIBE_TRACKS for a namespace prefix: send the request on a bidi stream
@@ -198,7 +200,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let target_fps = config.fps;
     let width = config.width;
     let height = config.height;
-    let max_total_points = 50_000_000; // 假設你整個場景疊加起來最多不會超過 5000 萬點
+    let max_total_points = config.max_points; // --max-points (default 50M); preallocated on the GPU
     let floats_per_point = 59;
 
     // User Traces
@@ -442,6 +444,12 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
     // =========================================================
     let download_status_for_scheduler = download_status.clone();
+    let policy = crate::request_policy::from_name(&config.request_policy);
+    let initial_viewport = trace_list.first().map(|t| ViewportSample {
+        position: t.cam_pos,
+        rotation: view_matrix_to_quat(&t.view_matrix),
+        timestamp_ms: 0.0,
+    });
     tokio::spawn(async move {
         crate::scheduler::viewport_aware_scheduler(
             scene_metadata,
@@ -454,6 +462,8 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             tan_fovx,
             tan_fovy,
             1.0, // budget_factor: 1.0 = 100% 預測頻寬，之後可調 0.9/1.1 做實驗
+            policy,
+            initial_viewport,
         ).await;
         
         // Old baseline schedulers (for testing):

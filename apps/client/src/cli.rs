@@ -77,6 +77,10 @@ pub enum Command {
   SubscribeTracks,
   /// Fetch specific object ranges from a track
   Fetch,
+  /// VCUTS viewer: publish pose from MOQ_TRACE_PATH, log Gaussians from the edge (see viewer.rs)
+  VcutsView,
+  /// MoQSplat baseline subscriber: ΔP priorities per Group, log objects (see moqsplat_view.rs)
+  MoqsplatView,
 }
 
 #[derive(Parser, Debug)]
@@ -239,4 +243,36 @@ pub struct Cli {
     /// Render height in pixels (subscribe only)
     #[arg(long, default_value_t = 800)]
     pub height: u32,
+
+    /// GPU preallocation in Gaussians (subscribe only). ~472 B each (AoS + SoA copies): 50M ≈ 22 GiB.
+    #[arg(long, default_value_t = 50_000_000)]
+    pub max_points: usize,
+
+    /// Request policy (subscribe only): what to ask for, in which order, at which priority: `original` = the testbed's unchanged logic: at startup every base layer in manifest order, all equally urgent; then visible > base layer > near; `vd_lod` = Tile-Based baseline from the VCUTS paper (visibility/distance utility per byte, not VCUTS itself), cold start ordered from the first trace pose. See request_policy.rs.
+    #[arg(long, default_value = "original")]
+    pub request_policy: String,
+
+    /// vcuts-view only: subscriber id (delivery track edge/<sid>, pose namespace pose/<sid>)
+    #[arg(long, default_value_t = 0)]
+    pub sid: u32,
+
+    /// moqsplat-view only: catalog.json of the MoQSplat dataset (data/<scene>_moqsplat)
+    #[arg(long, default_value = "")]
+    pub catalog: String,
+
+    /// moqsplat-view only: subscribe every track once and hold (fills the relay cache); no trace needed
+    #[arg(long, default_value_t = false)]
+    pub guard: bool,
+
+    /// moqsplat-view only: priority loop period in ms (paper: 100)
+    #[arg(long, default_value_t = 100)]
+    pub loop_ms: u64,
+
+    /// moqsplat-view only: ΔP distance weight W_d, angle weight W_a, maximum viewing distance D_max (paper Eq. 1)
+    #[arg(long, default_value_t = 0.5)]
+    pub w_d: f64,
+    #[arg(long, default_value_t = 0.5)]
+    pub w_a: f64,
+    #[arg(long, default_value_t = 50.0)]
+    pub d_max: f64,
 }

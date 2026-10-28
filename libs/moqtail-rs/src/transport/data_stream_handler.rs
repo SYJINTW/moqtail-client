@@ -37,8 +37,9 @@ use tracing::{debug, error, info, trace};
 type ObjectParseResult =
   Result<(Option<u64>, Option<FetchObjectContext>, Option<Object>), ParseError>;
 
-// Timeout for header and subsequent objects
-const DATA_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
+// Timeout for header and subsequent objects. 600 s, not 15: under a bandwidth cap the relay sends by priority, so a
+// low-priority stream is announced (a later stream id opens it) long before its first byte arrives.
+const DATA_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
 const MTU_SIZE: usize = 1500; // Standard MTU size
 
 #[derive(Default)]

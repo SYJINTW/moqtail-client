@@ -6,10 +6,10 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tracing::info;
 
 // 引入你原本寫在 subscriber 裡面的定義
-use crate::scene_model::{NetworkCommand, SceneMetadata, LayerFormat, LayerStatus, DownloadStatusMap, TileInfo, LayerInfo};
+use crate::scene_model::{NetworkCommand, SceneMetadata, LayerFormat, LayerStatus, DownloadStatusMap};
 use crate::viewport_predictor::{ViewportPredictor, ViewportSample};
 use crate::network_predictor::{NetworkPredictor, NetworkSample};
-use crate::visibility::visible_in_window;
+use crate::request_policy::{RequestPolicy, RequestInput};
 
 /// 獨立的 Scheduler 演算法 1：Base-Layer First 策略
 pub async fn my_custom_scheduler(
@@ -266,60 +266,6 @@ const DECISION_WINDOW_MS: u64 = 500;
 const PREDICT_HORIZON_MS: f64 = 1000.0;
 const PREDICT_STEP_MS: f64 = 200.0;
 
-struct ScoredLayer<'a> {
-    tile: &'a TileInfo,
-    layer: &'a LayerInfo,
-    is_base: bool,
-    distance: f32,
-    visible: bool,
-}
-
-/// 依 guideline 排序：可見 > base layer > 近的優先。
-fn score_and_sort<'a>(
-    tiles: &'a [TileInfo],
-    trajectory: &[ViewportSample],
-    latest_position: [f32; 3],
-    tan_fovx: f32,
-    tan_fovy: f32,
-) -> Vec<ScoredLayer<'a>> {
-    let mut scored: Vec<ScoredLayer<'a>> = Vec::new();
-
-    for tile in tiles {
-        let min_c = tile.bounding_box.min;
-        let max_c = tile.bounding_box.max;
-        let center = [
-            (min_c[0] + max_c[0]) / 2.0,
-            (min_c[1] + max_c[1]) / 2.0,
-            (min_c[2] + max_c[2]) / 2.0,
-        ];
-        let dx = center[0] - latest_position[0];
-        let dy = center[1] - latest_position[1];
-        let dz = center[2] - latest_position[2];
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-
-        let visible = visible_in_window(min_c, max_c, trajectory, tan_fovx, tan_fovy);
-
-        for layer in &tile.layers {
-            scored.push(ScoredLayer {
-                tile,
-                layer,
-                is_base: layer.dependency.is_empty(),
-                distance,
-                visible,
-            });
-        }
-    }
-
-    scored.sort_by(|a, b| {
-        b.visible
-            .cmp(&a.visible)
-            .then(b.is_base.cmp(&a.is_base))
-            .then(a.distance.partial_cmp(&b.distance).unwrap())
-    });
-
-    scored
-}
-
 pub async fn viewport_aware_scheduler(
     scene_metadata: SceneMetadata,
     mut rx_trace: UnboundedReceiver<ViewportSample>,
@@ -331,6 +277,8 @@ pub async fn viewport_aware_scheduler(
     tan_fovx: f32,
     tan_fovy: f32,
     budget_factor: f64,
+    policy: Box<dyn RequestPolicy>,
+    initial_viewport: Option<ViewportSample>,
 ) {
     info!(
         "[ViewportScheduler] 啟動，decision_window={}ms, horizon={}ms, budget_factor={}",
@@ -345,20 +293,16 @@ pub async fn viewport_aware_scheduler(
     // 初始資料、跑起來、送出第一筆 viewport，才能解開這個死結。
     // =========================================================
     info!("[ViewportScheduler] 冷啟動：無條件訂閱所有 tile 的 base layer...");
-    for tile in &scene_metadata.tiles {
-        for layer in &tile.layers {
-            if layer.dependency.is_empty() {
-                let sent = tx_req.send(NetworkCommand::Subscribe {
-                    track_name: layer.track_name.clone(),
-                    priority: 0,
-                    resolution: layer.resolutions,
-                    format: layer.format.clone(),
-                }).await;
-                if sent.is_err() {
-                    info!("[ViewportScheduler] tx_req 已關閉，排程結束。");
-                    return;
-                }
-            }
+    for pick in policy.cold_start(&scene_metadata.tiles, initial_viewport.as_ref(), tan_fovx, tan_fovy) {
+        let sent = tx_req.send(NetworkCommand::Subscribe {
+            track_name: pick.layer.track_name.clone(),
+            priority: pick.priority,
+            resolution: pick.layer.resolutions,
+            format: pick.layer.format.clone(),
+        }).await;
+        if sent.is_err() {
+            info!("[ViewportScheduler] tx_req 已關閉，排程結束。");
+            return;
         }
     }
 
@@ -417,9 +361,13 @@ pub async fn viewport_aware_scheduler(
                 let predicted_net = network_predictor.predict(&network_history);
                 let latest_position = viewport_history.last().unwrap().position;
 
-                let sorted = score_and_sort(
-                    &scene_metadata.tiles, &trajectory, latest_position, tan_fovx, tan_fovy,
-                );
+                let sorted = policy.rank(&RequestInput {
+                    tiles: &scene_metadata.tiles,
+                    trajectory: &trajectory,
+                    position: latest_position,
+                    tan_fovx,
+                    tan_fovy,
+                });
 
                 let budget_bytes = predicted_net.throughput_mbps * 1_000_000.0 / 8.0
                     * (DECISION_WINDOW_MS as f64 / 1000.0)
@@ -440,7 +388,7 @@ pub async fn viewport_aware_scheduler(
                         continue;
                     }
 
-                    if !item.is_base {
+                    if !item.layer.dependency.is_empty() {
                         let deps_ready = {
                             let st = status.lock().await;
                             item.layer.dependency.iter().all(|dep_id| {
@@ -456,10 +404,9 @@ pub async fn viewport_aware_scheduler(
                         continue;
                     }
 
-                    let priority: u8 = if item.visible { 0 } else { 2 };
                     let sent = tx_req.send(NetworkCommand::Subscribe {
                         track_name: item.layer.track_name.clone(),
-                        priority,
+                        priority: item.priority,
                         resolution: item.layer.resolutions,
                         format: item.layer.format.clone(),
                     }).await;

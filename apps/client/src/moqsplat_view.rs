@@ -1,0 +1,210 @@
+//! MoQSplat subscriber (`-c moqsplat-view`), the paper's Section III prototype (arXiv 2609.18624), on moqtail.
+//! No rendering: logs every object that arrives; quality is rendered offline (`GS-MOQT/edge/eval_quality.py`).
+//!
+//! - catalog (`--catalog`, data/<scene>_moqsplat/catalog.json): one track `tile_g_0_0_L` per (Group g, Subgroup L)
+//! - every `--loop-ms` (paper: 100 ms) at the current trace pose, per Group:
+//!   ΔP = W_d · max(0, 1 − min(D, D_max) / D_max) + W_a · max(0, cos θ)          (paper Eq. 1)
+//!   D = distance camera → Group centroid, θ = angle between view direction and the direction to the centroid.
+//!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (MoQ: 0 = most urgent).
+//!   MISSING Subgroup → SUBSCRIBE with that priority; DOWNLOADING → REQUEST_UPDATE (SUBSCRIBE_UPDATE) when it changed;
+//!   CACHED (all bytes in) → nothing. One Track covers the scene, so the Track-in-viewport test always passes.
+//! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
+//! - writes `<out>/arrivals.csv` (t_s, track_alias, object, bytes) and `<out>/tracks.csv` (track, name, alias)
+
+use crate::connection::MoqConnection;
+use crate::nerf_trace::NeRfDatasetJson;
+use anyhow::Result;
+use moqtail::model::common::location::Location;
+use moqtail::model::common::tuple::{Tuple, TupleField};
+use moqtail::model::control::constant::GroupOrder;
+use moqtail::model::control::control_message::ControlMessage;
+use moqtail::model::control::request_update::RequestUpdate;
+use moqtail::model::control::subscribe::Subscribe;
+use moqtail::model::parameter::message_parameter::MessageParameter;
+use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use moqtail::transport::data_stream_handler::RecvDataStream;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
+use tracing::info;
+
+pub struct MoqsplatConfig {
+  pub catalog: String,
+  pub trace: Option<String>,
+  pub fps: u32,
+  pub out_dir: String,
+  pub namespace: String,
+  pub guard: bool,
+  pub loop_ms: u64,
+  pub w_d: f64,
+  pub w_a: f64,
+  pub d_max: f64,
+}
+
+#[derive(Deserialize)]
+struct Group {
+  centroid: [f64; 3],
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+  track_names: Vec<String>,
+  groups: Vec<Group>,
+  n_layers: usize,
+  row_bytes: u64,
+  header_bytes: Vec<u64>,
+  index_offsets: Vec<u64>,
+}
+
+/// Paper Eq. 1, mapped to a MoQ subscriber priority. c2w is the trace row (NeRF: camera looks along −z).
+fn priority(c2w: &[[f32; 4]; 4], centroid: &[f64; 3], w_d: f64, w_a: f64, d_max: f64) -> u8 {
+  let pos = [c2w[0][3] as f64, c2w[1][3] as f64, c2w[2][3] as f64];
+  let fwd = [-c2w[0][2] as f64, -c2w[1][2] as f64, -c2w[2][2] as f64];
+  let v = [centroid[0] - pos[0], centroid[1] - pos[1], centroid[2] - pos[2]];
+  let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+  let fn_ = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+  let cos = if d < 1e-9 { 1.0 } else { (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / (d * fn_) };
+  let dp = w_d * (1.0 - d.min(d_max) / d_max).max(0.0) + w_a * cos.max(0.0);
+  (255.0 * (1.0 - dp / (w_d + w_a))).round().clamp(0.0, 255.0) as u8
+}
+
+pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
+  std::fs::create_dir_all(&cfg.out_dir)?;
+  let cat: Catalog = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.catalog)?))?;
+  let n = cat.track_names.len();
+  let size: Vec<u64> =
+    (0..n).map(|i| cat.header_bytes[i] + (cat.index_offsets[i + 1] - cat.index_offsets[i]) * cat.row_bytes).collect();
+  let conn = moq.connection.clone();
+  let t0 = Instant::now();
+
+  // receive: every object of every track; bytes per alias decide CACHED
+  let got: Arc<RwLock<HashMap<u64, u64>>> = Arc::new(RwLock::new(HashMap::new()));
+  let total = Arc::new(AtomicU64::new(0));
+  let csv = Arc::new(Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{}/arrivals.csv", cfg.out_dir))?)));
+  writeln!(csv.lock().await, "t_s,track_alias,object,bytes")?;
+  let (c, got_c, total_c, csv_c) = (conn.clone(), got.clone(), total.clone(), csv.clone());
+  tokio::spawn(async move {
+    let pending = Arc::new(RwLock::new(BTreeMap::new()));
+    while let Ok(stream) = c.accept_uni().await {
+      let (got, total, csv, pending) = (got_c.clone(), total_c.clone(), csv_c.clone(), pending.clone());
+      tokio::spawn(async move {
+        let h = RecvDataStream::new(stream, pending);
+        let mut handler = &h;
+        loop {
+          let (next, obj) = handler.next_object().await;
+          let Some(obj) = obj else { break };
+          handler = next;
+          let Some(p) = obj.payload else { continue };
+          let t = t0.elapsed().as_secs_f64();
+          *got.write().await.entry(obj.track_alias).or_insert(0) += p.len() as u64;
+          total.fetch_add(p.len() as u64, Ordering::Relaxed);
+          let _ = writeln!(csv.lock().await, "{:.6},{},{},{}", t, obj.track_alias, obj.location.object, p.len());
+        }
+      });
+    }
+  });
+
+  // subscriptions: request stream kept open while subscribed; alias known from SUBSCRIBE_OK
+  let mut subs: Vec<Option<(u64, u64, u8, ControlStreamHandler)>> = (0..n).map(|_| None).collect(); // req id, alias, prio
+  let mut next_req = 1u64;
+  let mut tracks_csv = std::fs::File::create(format!("{}/tracks.csv", cfg.out_dir))?;
+  writeln!(tracks_csv, "track,name,track_alias,size_bytes")?;
+  let ns = Tuple::from_utf8_path(&cfg.namespace);
+
+  let trace: Option<NeRfDatasetJson> = match &cfg.trace {
+    Some(p) => Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p)?))?),
+    None => None,
+  };
+  let n_frames = trace.as_ref().map(|t| t.frames.len()).unwrap_or(1);
+  let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
+  let mut updates = 0u64;
+  loop {
+    tick.tick().await;
+    let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
+    let got_now = got.read().await.clone();
+    for i in 0..n {
+      let prio = match &trace {
+        Some(t) => priority(&t.frames[frame].transform_matrix, &cat.groups[i / cat.n_layers].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
+        None => 128,
+      };
+      match &mut subs[i] {
+        None => {
+          // MISSING → SUBSCRIBE
+          let req = next_req;
+          next_req += 1;
+          // from the first object: the relay serves a late joiner the cached track (static content)
+          let sub = Subscribe::new_absolute_start(
+            req,
+            ns.clone(),
+            TupleField::from_utf8(&cat.track_names[i]),
+            Location::new(0, 0),
+            vec![
+              MessageParameter::new_subscriber_priority(prio),
+              MessageParameter::new_group_order(GroupOrder::Ascending),
+              MessageParameter::new_forward(true),
+            ],
+          );
+          let (send, recv) = conn.open_bi().await?;
+          let mut rs = ControlStreamHandler::new(send, recv);
+          rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
+          let alias = match rs.next_message().await {
+            Ok(ControlMessage::SubscribeOk(m)) => m.track_alias,
+            other => anyhow::bail!("SUBSCRIBE {}: {:?}", cat.track_names[i], other),
+          };
+          writeln!(tracks_csv, "{},{},{},{}", i, cat.track_names[i], alias, size[i])?;
+          subs[i] = Some((req, alias, prio, rs));
+        }
+        Some((req, alias, old, rs)) => {
+          // DOWNLOADING with a new ΔP → REQUEST_UPDATE on the subscription's request stream; CACHED → nothing
+          if prio != *old && got_now.get(&*alias).copied().unwrap_or(0) < size[i] {
+            let up = RequestUpdate::new(next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
+            next_req += 1;
+            rs.send(&ControlMessage::RequestUpdate(Box::new(up))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), rs.next_message()).await;
+            *old = prio;
+            updates += 1;
+          }
+        }
+      }
+    }
+    tracks_csv.flush()?;
+    let done = trace.is_some() && t0.elapsed().as_secs_f64() * cfg.fps as f64 >= n_frames as f64;
+    if cfg.guard {
+      let all = (0..n).all(|i| subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= size[i]));
+      if all {
+        std::fs::write(format!("{}/READY", cfg.out_dir), b"")?;
+      }
+    } else if done {
+      break;
+    }
+  }
+  csv.lock().await.flush()?;
+  info!(
+    "[moqsplat] trace done in {:.1} s: received {:.1} MB, {} priority updates",
+    t0.elapsed().as_secs_f64(),
+    total.load(Ordering::Relaxed) as f64 / 1e6,
+    updates
+  );
+  drop(subs);
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::priority;
+
+  // camera at origin looking along −z (identity c2w)
+  const EYE: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+
+  #[test]
+  fn eq1_extremes() {
+    assert_eq!(priority(&EYE, &[0.0, 0.0, -1e-6], 0.5, 0.5, 50.0), 0); // on top of it, dead ahead
+    assert_eq!(priority(&EYE, &[0.0, 0.0, 100.0], 0.5, 0.5, 50.0), 255); // far and behind
+    assert_eq!(priority(&EYE, &[0.0, 0.0, -50.0], 0.5, 0.5, 50.0), 128); // at D_max ahead: ΔP = 0.5
+    assert_eq!(priority(&EYE, &[25.0, 0.0, 0.0], 0.5, 0.5, 50.0), 191); // half D_max, 90° off: ΔP = 0.25
+  }
+}

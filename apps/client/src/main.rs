@@ -30,6 +30,9 @@ mod nerf_trace;
 mod viewport_predictor;
 mod network_predictor;
 mod visibility;
+mod request_policy;
+mod viewer;
+mod moqsplat_view;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -111,11 +114,37 @@ async fn main() -> Result<(), anyhow::Error> {
         fps: cli.fps,
         width: cli.width,
         height: cli.height,
+        max_points: cli.max_points,
+        request_policy: cli.request_policy,
       };
       subscriber::run(moq_conn, config).await
     }
     Command::SubscribeTracks => {
       subscriber::run_subscribe_tracks(moq_conn, cli.namespace, cli.duration).await
+    }
+    Command::VcutsView => {
+      let config = viewer::ViewConfig {
+        sid: cli.sid,
+        trace: std::env::var("MOQ_TRACE_PATH").expect("vcuts-view needs MOQ_TRACE_PATH"),
+        fps: cli.fps,
+        out_dir: cli.save_frame_dir,
+      };
+      viewer::run(moq_conn, config).await
+    }
+    Command::MoqsplatView => {
+      let config = moqsplat_view::MoqsplatConfig {
+        catalog: cli.catalog,
+        trace: std::env::var("MOQ_TRACE_PATH").ok(),
+        fps: cli.fps,
+        out_dir: cli.save_frame_dir,
+        namespace: cli.namespace,
+        guard: cli.guard,
+        loop_ms: cli.loop_ms,
+        w_d: cli.w_d,
+        w_a: cli.w_a,
+        d_max: cli.d_max,
+      };
+      moqsplat_view::run(moq_conn, config).await
     }
     Command::Fetch => {
       let config = fetcher::FetchConfig {
