@@ -29,7 +29,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::info;
 
 pub struct MoqsplatConfig {
@@ -43,6 +43,15 @@ pub struct MoqsplatConfig {
   pub w_d: f64,
   pub w_a: f64,
   pub d_max: f64,
+  pub priorities: String,
+}
+
+/// Per-frame tile priorities and the layer (one order of the tile) to take, computed on the client side from its pose
+/// and the catalog (`data/make_tile_orders.py`).
+#[derive(Deserialize)]
+struct Priorities {
+  prio: Vec<Vec<u8>>,
+  dir: Vec<Vec<usize>>,
 }
 
 #[derive(Deserialize)]
@@ -109,7 +118,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   });
 
   // subscriptions: request stream kept open while subscribed; alias known from SUBSCRIBE_OK
-  let mut subs: Vec<Option<(u64, u64, u8, ControlStreamHandler)>> = (0..n).map(|_| None).collect(); // req id, alias, prio
+  // req id, alias, prio, REQUEST_UPDATE sender (a task per subscription owns its request stream and reads the replies,
+  // so the 100 ms loop never waits on them)
+  let mut subs: Vec<Option<(u64, u64, u8, mpsc::UnboundedSender<RequestUpdate>)>> = (0..n).map(|_| None).collect();
   let mut next_req = 1u64;
   let mut tracks_csv = std::fs::File::create(format!("{}/tracks.csv", cfg.out_dir))?;
   writeln!(tracks_csv, "track,name,track_alias,size_bytes")?;
@@ -120,6 +131,12 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     None => None,
   };
   let n_frames = trace.as_ref().map(|t| t.frames.len()).unwrap_or(1);
+  let pri: Option<Priorities> = if cfg.priorities.is_empty() || cfg.guard {
+    None
+  } else {
+    Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
+  };
+  let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, kept once subscribed
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
   let mut updates = 0u64;
   loop {
@@ -127,9 +144,17 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
     let got_now = got.read().await.clone();
     for i in 0..n {
-      let prio = match &trace {
-        Some(t) => priority(&t.frames[frame].transform_matrix, &cat.groups[i / cat.n_layers].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
-        None => 128,
+      let (g, l) = (i / cat.n_layers, i % cat.n_layers);
+      if let Some(p) = &pri {
+        let f = frame.min(p.dir.len() - 1);
+        if *chosen[g].get_or_insert(p.dir[f][g]) != l {
+          continue;
+        }
+      }
+      let prio = match (&pri, &trace) {
+        (Some(p), _) => p.prio[frame.min(p.prio.len() - 1)][g],
+        (None, Some(t)) => priority(&t.frames[frame].transform_matrix, &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
+        (None, None) => 128,
       };
       match &mut subs[i] {
         None => {
@@ -148,23 +173,39 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
               MessageParameter::new_forward(true),
             ],
           );
-          let (send, recv) = conn.open_bi().await?;
-          let mut rs = ControlStreamHandler::new(send, recv);
-          rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
-          let alias = match rs.next_message().await {
-            Ok(ControlMessage::SubscribeOk(m)) => m.track_alias,
-            other => anyhow::bail!("SUBSCRIBE {}: {:?}", cat.track_names[i], other),
+          // the guard can start before the publisher has announced its namespace: retry for up to 60 s
+          let mut tries = 0;
+          let (alias, mut rs) = loop {
+            let (send, recv) = conn.open_bi().await?;
+            let mut rs = ControlStreamHandler::new(send, recv);
+            rs.send(&ControlMessage::Subscribe(Box::new(sub.clone()))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
+            match rs.next_message().await {
+              Ok(ControlMessage::SubscribeOk(m)) => break (m.track_alias, rs),
+              Ok(ControlMessage::RequestError(_)) if cfg.guard && tries < 60 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+              }
+              other => anyhow::bail!("SUBSCRIBE {}: {:?}", cat.track_names[i], other),
+            }
           };
           writeln!(tracks_csv, "{},{},{},{}", i, cat.track_names[i], alias, size[i])?;
-          subs[i] = Some((req, alias, prio, rs));
+          let (utx, mut urx) = mpsc::unbounded_channel::<RequestUpdate>();
+          tokio::spawn(async move {
+            while let Some(up) = urx.recv().await {
+              if rs.send(&ControlMessage::RequestUpdate(Box::new(up))).await.is_err() {
+                break;
+              }
+              let _ = tokio::time::timeout(Duration::from_secs(2), rs.next_message()).await;
+            }
+          });
+          subs[i] = Some((req, alias, prio, utx));
         }
-        Some((req, alias, old, rs)) => {
+        Some((req, alias, old, utx)) => {
           // DOWNLOADING with a new ΔP → REQUEST_UPDATE on the subscription's request stream; CACHED → nothing
           if prio != *old && got_now.get(&*alias).copied().unwrap_or(0) < size[i] {
             let up = RequestUpdate::new(next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
             next_req += 1;
-            rs.send(&ControlMessage::RequestUpdate(Box::new(up))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
-            let _ = tokio::time::timeout(Duration::from_secs(2), rs.next_message()).await;
+            let _ = utx.send(up);
             *old = prio;
             updates += 1;
           }

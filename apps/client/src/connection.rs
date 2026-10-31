@@ -164,6 +164,9 @@ impl MoqConnection {
 
     let mut transport_config = TransportConfig::default();
     transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    // The relay opens one data stream per subscribed track and keeps it open until the track is complete; the QUIC
+    // default (100) stalled a client holding 147 tile tracks. Same limit as the relay's request streams.
+    transport_config.max_concurrent_uni_streams(10_000u32.into());
 
     let config = c
       .with_custom_tls_and_transport(tls_config, transport_config)
@@ -222,6 +225,9 @@ impl MoqConnection {
 
     let mut transport_config = TransportConfig::default();
     transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    // The relay opens one data stream per subscribed track and keeps it open until the track is complete; the QUIC
+    // default (100) stalled a client holding 147 tile tracks. Same limit as the relay's request streams.
+    transport_config.max_concurrent_uni_streams(10_000u32.into());
     transport_config.keep_alive_interval(Some(Duration::from_secs(3)));
     transport_config.max_idle_timeout(Some(Duration::from_secs(7).try_into()?));
 

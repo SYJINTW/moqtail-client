@@ -275,4 +275,9 @@ pub struct Cli {
     pub w_a: f64,
     #[arg(long, default_value_t = 50.0)]
     pub d_max: f64,
+
+    /// moqsplat-view only: per-frame tile priorities and orders (JSON {"prio": [[u8; tiles]; frames], "dir": [[layer; tiles]; frames]})
+    /// instead of Eq. 1: each tile (catalog Group) gets one track, the layer `dir` names when it is first subscribed
+    #[arg(long, default_value = "")]
+    pub priorities: String,
 }

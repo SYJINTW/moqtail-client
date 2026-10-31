@@ -329,12 +329,38 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let stream_routes: StreamRoutes = Arc::new(TokioMutex::new(HashMap::new()));
     let pending_fetches: PendingFetches = Arc::new(RwLock::new(BTreeMap::new()));
     let fetch_routes: StreamRoutes = Arc::new(TokioMutex::new(HashMap::new()));
+    let rx_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     spawn_stream_dispatcher(
         connection.clone(),
         stream_routes.clone(),
         pending_fetches.clone(),
         fetch_routes.clone(),
+        rx_bytes.clone(),
     );
+
+    // Client bandwidth estimate: bytes received on the connection per 500 ms, sampled only while some layer was
+    // outstanding at both ends of the window (an idle link would otherwise read as a slow one). Replaces the per-layer
+    // size / decode time, which read 10-40 Gbps because the dispatcher hands over the whole file at once.
+    {
+        let (rx_bytes, status, tx) = (rx_bytes.clone(), download_status.clone(), tx_netstat.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let (mut last_t, mut last_b, mut was_busy) = (Instant::now(), 0u64, false);
+            loop {
+                tick.tick().await;
+                let busy = status.lock().await.values().any(|s| matches!(s, LayerStatus::Requested | LayerStatus::Downloading));
+                let (t, b) = (Instant::now(), rx_bytes.load(Ordering::Relaxed));
+                if busy && was_busy {
+                    let timestamp_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64;
+                    let throughput_mbps = (b - last_b) as f64 * 8.0 / (t - last_t).as_secs_f64() / 1e6;
+                    if tx.send(NetworkSample { timestamp_ms, throughput_mbps, rtt_ms: 0.0 }).is_err() {
+                        break;
+                    }
+                }
+                (last_t, last_b, was_busy) = (t, b, busy);
+            }
+        });
+    }
 
     // =========================================================
     // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
@@ -611,7 +637,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                 let ns = config.namespace.clone();
                 let tx_data_clone = tx_data.clone();
                 let tx_log_clone = tx_log.clone();
-                let tx_netstat_clone = tx_netstat.clone();
                 let track_clone = track_name.clone();
                 let tile_registry_clone = tile_registry.clone();
                 let decoder_registry_clone = decoder_registry.clone();
@@ -737,12 +762,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                 compressed_bytes: compressed_size,
                                 decompressed_bytes: decompressed_size,
                                 throughput_mbps, cache_hit_guess,
-                            });
-
-                            let _ = tx_netstat_clone.send(NetworkSample {
-                                timestamp_ms: wall_clock_ms as f64,
-                                throughput_mbps,
-                                rtt_ms: subscribe_rtt_ms,
                             });
 
                             match format {

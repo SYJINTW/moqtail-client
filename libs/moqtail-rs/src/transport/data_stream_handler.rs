@@ -357,14 +357,16 @@ impl RecvDataStream {
           0
         };
         recv_bytes.advance(consumed);
-        *the_header_info.lock().await = Some(header_info.clone().unwrap().1.clone());
+        // None = the header is split across reads: wait for more bytes
+        if let Some((_, h)) = &header_info {
+          *the_header_info.lock().await = Some(h.clone());
+        }
       }
 
       loop {
         let bytes_cursor = recv_bytes.clone().freeze();
         let mut consumed = 0;
-        if !recv_bytes.is_empty() {
-          let header_info = header_info.clone().unwrap().1;
+        if let (false, Some((_, header_info))) = (recv_bytes.is_empty(), header_info.clone()) {
           let (c, object_id, new_fetch_ctx) = Self::read_object(
             bytes_cursor,
             &header_info,

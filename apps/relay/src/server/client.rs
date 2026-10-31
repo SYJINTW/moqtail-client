@@ -58,6 +58,8 @@ struct TokenBucket {
   last_refill: Instant,
   waiting: BTreeMap<(std::cmp::Reverse<i32>, u64), ()>,
   seq: u64,
+  /// Woken when the head of `waiting` may have changed (a waiter left, a priority changed)
+  changed: Arc<Notify>,
 }
 
 impl TokenBucket {
@@ -69,6 +71,7 @@ impl TokenBucket {
       last_refill: Instant::now(),
       waiting: BTreeMap::new(),
       seq: 0,
+      changed: Arc::new(Notify::new()),
     }
   }
 }
@@ -86,9 +89,11 @@ async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32,
     fn drop(&mut self) {
       if let Ok(mut b) = self.rl.lock() {
         b.waiting.remove(&self.key);
+        b.changed.notify_waiters();
       }
     }
   }
+  let changed = rl.lock().unwrap().changed.clone();
   let mut w = {
     let mut b = rl.lock().unwrap();
     b.seq += 1;
@@ -97,6 +102,10 @@ async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32,
     Waiter { rl, key }
   };
   loop {
+    // registered before checking, so a wake-up between the check and the await is not lost
+    let notified = changed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     let wait = {
       let mut b = rl.lock().unwrap();
       let key = &mut w.key;
@@ -115,14 +124,16 @@ async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32,
         b.tokens -= bytes as f64;
         return; // the guard removes the key
       }
-      // head waits for its deficit; others poll, so a new higher-priority arrival overtakes them
-      if b.waiting.keys().next() == Some(key) {
-        Duration::from_secs_f64((needed - b.tokens) / b.rate_bytes_per_sec)
-      } else {
-        Duration::from_millis(1)
-      }
+      // head waits for its deficit (re-checked every 5 ms, so a new higher-priority arrival overtakes it); others
+      // sleep until the head leaves or a priority changes (re-checked every 50 ms all the same)
+      (b.waiting.keys().next() == Some(key)).then(|| Duration::from_secs_f64((needed - b.tokens) / b.rate_bytes_per_sec))
     };
-    tokio::time::sleep(wait.min(Duration::from_millis(5))).await;
+    match wait {
+      Some(d) => tokio::time::sleep(d.min(Duration::from_millis(5))).await,
+      None => {
+        let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+      }
+    }
   }
 }
 
@@ -419,10 +430,7 @@ impl MOQTClient {
           stream_id, self.connection_id
         );
 
-        // remove this from the streams
-        let send_stream_map = self.get_stream_map(stream_id);
-        let mut send_streams = send_stream_map.write().await;
-        send_streams.remove(&stream_id.get_stream_id().to_string());
+        self.remove_stream_by_stream_id(stream_id).await;
 
         return Err(anyhow::anyhow!(
           "Failed to write header payload to send stream ({}): {:?} connection_id: {}",
@@ -478,6 +486,7 @@ impl MOQTClient {
   ) -> Option<Arc<Mutex<TransportSendStream>>> {
     let send_stream_map = self.get_stream_map(stream_id);
     let mut send_streams = send_stream_map.write().await;
+    self.stream_priorities.lock().unwrap().remove(stream_id.get_stream_id().as_str());
     send_streams.remove(stream_id.get_stream_id().as_str())
   }
 
@@ -501,6 +510,9 @@ impl MOQTClient {
       self.stream_priorities.lock().unwrap().insert(key, priority);
       if let Ok(st) = s.try_lock() {
         st.set_priority(priority);
+      }
+      if let Some(rl) = &self.rate_limiter {
+        rl.lock().unwrap().changed.notify_waiters(); // objects already waiting re-read their priority
       }
     }
   }
@@ -551,10 +563,7 @@ impl MOQTClient {
               stream_id.get_stream_id()
             );
             drop(stream);
-            // remove this from the streams
-            let stream_map = self.get_stream_map(stream_id);
-            let mut send_streams = stream_map.write().await;
-            send_streams.remove(stream_id.get_stream_id().as_str());
+            self.remove_stream_by_stream_id(stream_id).await;
           }
         }
       };

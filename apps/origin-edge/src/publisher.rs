@@ -229,20 +229,14 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                                 // 用 glob pattern 找出 tile_x_y_z_layer.* 這個前綴對應的唯一檔案，
                                 // 不管實際副檔名是 .ply 還是 .ply.gz 還是之後的 .ply.drc
                                 let pattern = format!("{}/{}/{}.*", dataset_dir, folder_name, req_track_name);
-                                let file_path = glob::glob(&pattern)
-                                    .unwrap_or_else(|_| panic!("glob pattern 錯誤: {}", pattern))
-                                    .filter_map(Result::ok)
-                                    .next()
-                                    .unwrap_or_else(|| panic!("找不到符合 {} 的檔案！請檢查路徑", pattern));
 
 
                                 let slot = match plan.stream_priority {
                                     Some(sp) => Some(send_gate.acquire(sp).await),
                                     None => None,
                                 };
-                                let payload = fs::read(&file_path).unwrap_or_else(|_| {
-                                    panic!("找不到檔案: {}！請檢查路徑", file_path.display());
-                                });
+                                let payload = read_track(&dataset_dir, &folder_name, &req_track_name)
+                                    .unwrap_or_else(|| panic!("找不到符合 {} 的檔案！請檢查路徑", pattern));
                         
                                 // 開啟通道並準備 Header
                                 let mut stream = conn.open_uni().await?;
@@ -281,7 +275,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                                     )?;
 
                                     // 寫入通道
-                                    handler.send_object(&object, None).await?;
+                                    handler.send_object(&object, object_id.checked_sub(1)).await?; // delta-coded against the previous id
                                     info!("[Publisher] 📦 發送 {} 的 Chunk ID={}, 大小: {} bytes", req_track_name, object_id, chunk_data.len());
                                     object_id += 1;
                                 }
@@ -472,10 +466,13 @@ async fn serve_fetch(
     (Some(std::path::PathBuf::from(format!("{}/scene_manifest.json", dataset_dir))), usize::MAX)
   } else {
     let folder = name.rsplit_once('_').map(|(f, _)| f).unwrap_or(&name);
-    let pattern = format!("{}/{}/{}.*", dataset_dir, folder, name);
-    (glob::glob(&pattern).ok().and_then(|mut g| g.find_map(Result::ok)), 1024 * 1024)
+    (None, 1024 * 1024)
   };
-  let Some(payload) = path.and_then(|p| fs::read(p).ok()) else {
+  let payload = match path {
+    Some(p) => fs::read(p).ok(),
+    None => name.rsplit_once('_').and_then(|(folder, _)| read_track(dataset_dir, folder, &name)),
+  };
+  let Some(payload) = payload else {
     return request_stream.send(&reject(RequestErrorCode::DoesNotExist, "no such track")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
   };
   let chunks: Vec<&[u8]> = payload.chunks(chunk).collect();
@@ -788,4 +785,49 @@ fn generate_payload(size: usize) -> Vec<u8> {
       (seed & 0xFF) as u8
     })
     .collect()
+}
+
+/// Bytes of track `name` (`tile_x_y_z_L`) in `<dataset>/<folder>/`: the file `<name>.*` if there is one, else the tile
+/// stored once (`<folder>.ply`) with its rows permuted by `order_<L>.u32` (one u32 row position per Gaussian, best first:
+/// one sorted index list per viewing direction instead of one copy per direction).
+fn read_track(dataset_dir: &str, folder: &str, name: &str) -> Option<Vec<u8>> {
+  let pattern = format!("{}/{}/{}.*", dataset_dir, folder, name);
+  if let Some(p) = glob::glob(&pattern).ok().and_then(|mut g| g.find_map(Result::ok)) {
+    return fs::read(p).ok();
+  }
+  let layer = name.rsplit_once('_')?.1;
+  let order = fs::read(format!("{}/{}/order_{}.u32", dataset_dir, folder, layer)).ok()?;
+  let base = fs::read(format!("{}/{}/{}.ply", dataset_dir, folder, folder)).ok()?;
+  const END: &[u8] = b"end_header\n";
+  let h = base.windows(END.len()).position(|w| w == END)? + END.len();
+  let n = order.len() / 4;
+  let row = (base.len() - h) / n;
+  let mut out = Vec::with_capacity(base.len());
+  out.extend_from_slice(&base[..h]);
+  for i in order.chunks_exact(4) {
+    let r = u32::from_le_bytes([i[0], i[1], i[2], i[3]]) as usize;
+    out.extend_from_slice(&base[h + r * row..h + (r + 1) * row]);
+  }
+  Some(out)
+}
+
+#[cfg(test)]
+mod read_track_tests {
+  use super::read_track;
+
+  #[test]
+  fn permutes_rows_by_order_list() {
+    let d = std::env::temp_dir().join(format!("read_track_{}", std::process::id()));
+    std::fs::create_dir_all(d.join("tile_3_0_0")).unwrap();
+    let mut base = b"ply\nelement vertex 3\nend_header\n".to_vec();
+    base.extend_from_slice(b"AAAABBBBCCCC"); // 3 rows of 4 B
+    std::fs::write(d.join("tile_3_0_0/tile_3_0_0.ply"), &base).unwrap();
+    let order: Vec<u8> = [2u32, 0, 1].iter().flat_map(|i| i.to_le_bytes()).collect();
+    std::fs::write(d.join("tile_3_0_0/order_5.u32"), order).unwrap();
+    let out = read_track(d.to_str().unwrap(), "tile_3_0_0", "tile_3_0_0_5").unwrap();
+    assert_eq!(&out[out.len() - 12..], b"CCCCAAAABBBB");
+    assert_eq!(&out[..out.len() - 12], b"ply\nelement vertex 3\nend_header\n");
+    assert!(read_track(d.to_str().unwrap(), "tile_3_0_0", "tile_3_0_0_6").is_none());
+    std::fs::remove_dir_all(d).ok();
+  }
 }

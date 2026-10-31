@@ -143,6 +143,7 @@ async fn main() -> Result<(), anyhow::Error> {
         w_d: cli.w_d,
         w_a: cli.w_a,
         d_max: cli.d_max,
+        priorities: cli.priorities,
       };
       moqsplat_view::run(moq_conn, config).await
     }

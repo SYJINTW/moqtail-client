@@ -25,6 +25,7 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::data_stream_handler::{FetchRequest, HeaderInfo, RecvDataStream};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -175,6 +176,7 @@ pub(super) fn spawn_stream_dispatcher(
     routes: StreamRoutes,
     pending_fetches: PendingFetches,
     fetch_routes: StreamRoutes,
+    rx_bytes: Arc<AtomicU64>, // object payload bytes received on this connection (client bandwidth estimate)
 ) {
     tokio::spawn(async move {
         loop {
@@ -188,6 +190,7 @@ pub(super) fn spawn_stream_dispatcher(
             let routes_clone = routes.clone();
             let pending_fetches_clone = pending_fetches.clone();
             let fetch_routes_clone = fetch_routes.clone();
+            let rx_bytes = rx_bytes.clone();
             tokio::spawn(async move {
                 let stream_handler = RecvDataStream::new(stream, pending_fetches_clone);
                 let mut handler = &stream_handler;
@@ -200,6 +203,7 @@ pub(super) fn spawn_stream_dispatcher(
                         Some(obj) => {
                             alias = Some(obj.track_alias);
                             let chunk = obj.payload.unwrap_or_default().to_vec();
+                            rx_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                             full_payload.extend_from_slice(&chunk);
                             handler = next_handler;
                         }

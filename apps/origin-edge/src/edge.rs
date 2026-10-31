@@ -147,15 +147,21 @@ impl TileCache {
         // the publisher sends the file as 1 MB objects on one stream, then closes the stream: collect until
         // the byte count in the PLY header is reached
         let mut buf: Vec<u8> = Vec::new();
+        let mut body_range: Option<(usize, usize)> = None; // (body start, file end), once the header is complete
         let body = loop {
           let Some(p) = rx.recv().await else { anyhow::bail!("{}: channel closed", track) };
           buf.extend_from_slice(&p);
-          if let Some(end) = find(&buf, b"end_header\n") {
+          if body_range.is_none()
+            && let Some(end) = find(&buf, b"end_header\n")
+          {
             let n = ply_vertex_count(&buf[..end]).ok_or_else(|| anyhow::anyhow!("{}: bad header", track))?;
             let body_start = end + b"end_header\n".len();
-            if buf.len() >= body_start + n * self.row_bytes {
-              break Bytes::copy_from_slice(&buf[body_start..]);
-            }
+            body_range = Some((body_start, body_start + n * self.row_bytes));
+          }
+          if let Some((body_start, file_end)) = body_range
+            && buf.len() >= file_end
+          {
+            break Bytes::copy_from_slice(&buf[body_start..]);
           }
         };
         drop(rs);
@@ -307,6 +313,8 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   Ok(())
 }
 
+const VIEWER_GONE: Duration = Duration::from_secs(3);
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
   conn: &Arc<TransportConnection>,
@@ -341,9 +349,18 @@ async fn session(
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut group: u64 = 0;
+  let mut last_pose = (f64::NAN, Instant::now()); // (client time of the latest pose, when it arrived)
   loop {
     tick.tick().await;
     let Some(pose) = *pose_w.borrow() else { continue };
+    // the viewer sends a pose every frame: none for VIEWER_GONE means it left, so stop asking the Gaussian selector
+    // and sending (otherwise the session ticks forever and loads the server for later viewers)
+    if pose.t != last_pose.0 {
+      last_pose = (pose.t, Instant::now());
+    } else if last_pose.1.elapsed() > VIEWER_GONE {
+      info!("[edge] subscriber {} sent no pose for {:?}: session ended", sid, VIEWER_GONE);
+      return Ok(());
+    }
     let ts = Instant::now();
     let mut req = Vec::with_capacity(88);
     req.extend_from_slice(&sid_num.to_le_bytes());
@@ -418,7 +435,7 @@ async fn session(
         for (o, payload) in mine.into_iter().enumerate() {
           let obj = SubgroupObject { object_id: o as u64, properties: Some(vec![]), object_status: None, payload: Some(payload) };
           let object = Object::try_from_subgroup(obj, alias, group, Some(s as u64), Some(PUB_PRIO))?;
-          h.send_object(&object, None).await?;
+          h.send_object(&object, (o as u64).checked_sub(1)).await?; // delta-coded against the previous id
         }
         h.flush().await?;
         h.finish().await?;
