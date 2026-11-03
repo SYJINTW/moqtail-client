@@ -235,7 +235,12 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                                     Some(sp) => Some(send_gate.acquire(sp).await),
                                     None => None,
                                 };
-                                let payload = read_track(&dataset_dir, &folder_name, &req_track_name)
+                                // file read off the async threads: with every tile requested at once, blocking reads stalled all
+                                // of them, keep-alives stopped and the relay dropped the connection after the 7 s idle
+                                // timeout (2026-11-03 large-scene pilot: "Upstream subscription failed")
+                                let (dd, fname, tname) = (dataset_dir.clone(), folder_name.clone(), req_track_name.clone());
+                                let payload = tokio::task::spawn_blocking(move || read_track(&dd, &fname, &tname))
+                                    .await?
                                     .unwrap_or_else(|| panic!("找不到符合 {} 的檔案！請檢查路徑", pattern));
                         
                                 // 開啟通道並準備 Header
@@ -257,8 +262,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                         
                                 /* ----------------------------- Multiple chunks ---------------------------- */
                                 // 把大檔案切成每 1MB 一個 Object 連續發送
-                                let chunk_size = 1024 * 1024; // 1MB 
-                                let chunks = payload.chunks(chunk_size);
+                                let chunks = object_chunks(&payload); // 1 MB, or MOQ_OBJECT_ROWS Gaussians per object
                                 let mut object_id = 0;
                         
                                 for chunk_data in chunks {
@@ -475,7 +479,7 @@ async fn serve_fetch(
   let Some(payload) = payload else {
     return request_stream.send(&reject(RequestErrorCode::DoesNotExist, "no such track")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
   };
-  let chunks: Vec<&[u8]> = payload.chunks(chunk).collect();
+  let chunks: Vec<&[u8]> = if chunk == usize::MAX { payload.chunks(chunk).collect() } else { object_chunks(&payload) };
   let n = chunks.len() as u64;
   let (s, e) = (&props.start_location, &props.end_location);
   let first = if s.group == 0 { s.object } else { n }; // only group 0 exists
@@ -785,6 +789,28 @@ fn generate_payload(size: usize) -> Vec<u8> {
       (seed & 0xFF) as u8
     })
     .collect()
+}
+
+/// Objects of one track file. Default: 1 MB slices (the testbed's unchanged behaviour). With MOQ_OBJECT_ROWS=n and a
+/// PLY payload: object 0 = header + n rows, then n rows per object, so every object holds whole Gaussians and is usable
+/// on its own (same unit as the edge's batches of n Gaussians).
+fn object_chunks(payload: &[u8]) -> Vec<&[u8]> {
+  const END: &[u8] = b"end_header\n";
+  let rows = std::env::var("MOQ_OBJECT_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+  let ply = || {
+    let h = payload.windows(END.len()).position(|w| w == END)? + END.len();
+    let head = std::str::from_utf8(&payload[..h]).ok()?;
+    let n: usize = head.lines().find_map(|l| l.strip_prefix("element vertex "))?.trim().parse().ok()?;
+    (n > 0 && (payload.len() - h) % n == 0).then(|| (h, (payload.len() - h) / n))
+  };
+  match (rows > 0).then(ply).flatten() {
+    Some((h, row)) => {
+      let mut out = vec![&payload[..(h + rows * row).min(payload.len())]];
+      out.extend(payload[out[0].len()..].chunks(rows * row));
+      out
+    }
+    None => payload.chunks(1024 * 1024).collect(),
+  }
 }
 
 /// Bytes of track `name` (`tile_x_y_z_L`) in `<dataset>/<folder>/`: the file `<name>.*` if there is one, else the tile
