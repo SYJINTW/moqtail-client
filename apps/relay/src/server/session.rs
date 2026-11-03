@@ -186,6 +186,9 @@ impl Session {
     };
     match context.connection.open_uni().await {
       Ok(send_stream) => {
+        // control replies first: data streams take QUIC priorities from subscriber priority (above 0 for important
+        // tracks), so under a network cap a default-priority reply waits behind queued data
+        send_stream.set_priority(i32::MAX);
         let session_context = context.clone();
         let connection_id = session_context.connection_id;
         let transport = session_context.transport_kind;
@@ -373,6 +376,7 @@ impl Session {
         stream = context.connection.accept_bi() => {
           match stream {
             Ok((send, recv)) => {
+              send.set_priority(i32::MAX); // request replies (SUBSCRIBE_OK, ...) first, as on the control stream
               let ctx = context.clone();
               tokio::spawn(async move {
                 Self::handle_request_stream(ctx, send, recv).await;
