@@ -280,4 +280,17 @@ pub struct Cli {
     /// instead of Eq. 1: each tile (catalog Group) gets one track, the layer `dir` names when it is first subscribed
     #[arg(long, default_value = "")]
     pub priorities: String,
+
+    /// moqsplat-view with --priorities: how tiles are requested (user 2026-11-02; MoQ priority 0 = most urgent).
+    /// `rank` = every tile subscribed at once, priority = rank of q̂_k (stage 1 sweep 2026-10-31).
+    /// `share` = every tile subscribed, priority = rank of q̂_k x (weight of the tile's next object / tile weight).
+    /// `weight` = every tile subscribed, priority = rank of the weight of the tile's next object (no tile model).
+    /// `window` = VCUTS Algorithm 2: --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot
+    /// takes the unrequested tile with the highest q̂_k / tile bytes.
+    #[arg(long, default_value = "rank")]
+    pub delivery: String,
+
+    /// moqsplat-view, --delivery window: tiles in flight (VCUTS T)
+    #[arg(long, default_value_t = 4)]
+    pub tiles_in_flight: usize,
 }
