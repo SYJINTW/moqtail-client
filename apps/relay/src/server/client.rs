@@ -62,12 +62,16 @@ struct TokenBucket {
   changed: Arc<Notify>,
 }
 
+/// Largest burst, in seconds of rate. Was 1 s; with a `tc` cap and its 100 ms queue in front of the link, a 1 s burst
+/// overflows the queue (2026-11-02: the relay pacer now runs under `tc` so that MoQ priority is enforced).
+const BURST_S: f64 = 0.05;
+
 impl TokenBucket {
   fn new(rate_kbps: u64) -> Self {
     let rate = rate_kbps as f64 * 1000.0 / 8.0; // kbps → bytes/sec
     Self {
       rate_bytes_per_sec: rate,
-      tokens: rate, // start with one second worth of tokens
+      tokens: rate * BURST_S,
       last_refill: Instant::now(),
       waiting: BTreeMap::new(),
       seq: 0,
@@ -117,9 +121,9 @@ async fn consume(rl: &std::sync::Mutex<TokenBucket>, priority: impl Fn() -> i32,
       }
       let now = Instant::now();
       let elapsed = now.duration_since(b.last_refill).as_secs_f64();
-      b.tokens = (b.tokens + elapsed * b.rate_bytes_per_sec).min(b.rate_bytes_per_sec); // cap at 1 second of burst
+      b.tokens = (b.tokens + elapsed * b.rate_bytes_per_sec).min(b.rate_bytes_per_sec * BURST_S);
       b.last_refill = now;
-      let needed = (bytes as f64).min(b.rate_bytes_per_sec); // an object larger than the burst goes into debt
+      let needed = (bytes as f64).min(b.rate_bytes_per_sec * BURST_S); // an object larger than the burst goes into debt
       if b.waiting.keys().next() == Some(key) && b.tokens >= needed {
         b.tokens -= bytes as f64;
         return; // the guard removes the key
