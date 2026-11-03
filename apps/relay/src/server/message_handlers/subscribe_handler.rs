@@ -164,6 +164,83 @@ async fn forward_subscribe_upstream(
   upstream.reset_and_stop(StreamResetCode::Cancelled.to_u64());
 }
 
+/// A late subscriber whose absolute start lies inside what the track already delivered is served from the cache
+/// (Subscription::new replays it). Groups missing from the cache (expired after the cache TTL, or evicted) are fetched
+/// from the publisher first; the replies land in the cache (session.rs, FETCH objects), so the replay then serves
+/// everything on the subscription, with its priority. Without this, a joiner after expiry got nothing for those groups.
+async fn refill_cache_gaps(
+  client: &Arc<MOQTClient>,
+  context: &Arc<SessionContext>,
+  track_arc: &Arc<tokio::sync::RwLock<Track>>,
+  sub: &Subscribe,
+) {
+  let origin: crate::server::subscription::SubscriptionOrigin = sub.clone().into();
+  let state: crate::server::subscription::SubscriptionState = origin.into();
+  let Some(start) = state.start_location.filter(|_| state.filter_type == moqtail::model::control::constant::FilterType::AbsoluteStart) else {
+    return;
+  };
+  let (largest, cache) = {
+    let track = track_arc.read().await;
+    if !matches!(track.get_status().await, TrackStatus::Confirmed { .. }) {
+      return;
+    }
+    let ll = track.largest_location.read().await;
+    (Location::new(ll.group, ll.object), track.cache.clone())
+  };
+  if start > largest {
+    return;
+  }
+  let mut missing = Vec::new();
+  for g in start.group..=largest.group {
+    if !cache.contains_group(g).await {
+      missing.push(g);
+    }
+  }
+  let mut i = 0;
+  while i < missing.len() {
+    // contiguous run of missing groups -> one upstream FETCH
+    let mut j = i;
+    while j + 1 < missing.len() && missing[j + 1] == missing[j] + 1 {
+      j += 1;
+    }
+    let (g0, g1) = (missing[i], missing[j]);
+    i = j + 1;
+    info!(
+      "[DATA-SOURCE] connection_id={} SUBSCRIBE {:?}: groups [{}..{}] not cached, fetching from the publisher",
+      context.connection_id, sub.get_full_track_name(), g0, g1
+    );
+    let sent = {
+      let track = track_arc.read().await;
+      // no parameters: SUBSCRIBE's (filter, forward) are not valid on a FETCH and the publisher fails to parse it
+      super::fetch_handler::send_upstream_fetch_for_range(client, context, &track, &[], g0, g1).await
+    };
+    let Some((relay_request_id, publisher, mut rx)) = sent else {
+      warn!("refill_cache_gaps | could not fetch groups [{}..{}] from the publisher", g0, g1);
+      continue;
+    };
+    let timeout = context.server_config.upstream_fetch_timeout;
+    let mut n = 0u64;
+    loop {
+      match tokio::time::timeout(timeout, rx.recv()).await {
+        Ok(Some(crate::server::session_context::UpstreamFetchEvent::Object(_))) => n += 1,
+        Ok(Some(crate::server::session_context::UpstreamFetchEvent::Error(e))) => {
+          warn!("refill_cache_gaps | upstream fetch error for groups [{}..{}]: {}", g0, g1, e);
+          break;
+        }
+        Ok(Some(crate::server::session_context::UpstreamFetchEvent::StreamClosed)) | Ok(None) => break,
+        Err(_) => {
+          warn!("refill_cache_gaps | upstream fetch timed out for groups [{}..{}]", g0, g1);
+          break;
+        }
+      }
+    }
+    info!("refill_cache_gaps | groups [{}..{}]: {} objects fetched into the cache", g0, g1, n);
+    context.upstream_fetch_senders.write().await.remove(&relay_request_id);
+    context.relay_pending_requests.write().await.remove(&relay_request_id);
+    publisher.outgoing_fetch_requests.write().await.remove(&relay_request_id);
+  }
+}
+
 async fn handle_subscribe_message(
   client: Arc<MOQTClient>,
   stream_handler: &mut ControlStreamHandler,
@@ -279,6 +356,10 @@ async fn handle_subscribe_message(
       )
     })
     .await;
+
+  if !is_creator {
+    refill_cache_gaps(&client, &context, &track_arc, &sub).await;
+  }
 
   let track = track_arc.read().await;
 

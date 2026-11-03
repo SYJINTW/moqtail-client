@@ -502,7 +502,7 @@ pub async fn handle(
               &client,
               &context,
               &track_read,
-              &fetch,
+              &fetch.parameters,
               gap_start,
               gap_end,
             )
@@ -755,12 +755,12 @@ pub(crate) async fn cancel_fetch(client: Arc<MOQTClient>, request_id: u64) {
 /// Send an upstream Fetch to the publisher for a cache gap [gap_start, gap_end].
 /// Returns the relay request ID, the publisher client, and an mpsc::Receiver through which
 /// upstream objects will be forwarded.
-#[allow(dead_code)]
-async fn send_upstream_fetch_for_range(
+/// Also used by a late SUBSCRIBE whose cached range has gaps (subscribe_handler::refill_cache_gaps).
+pub(crate) async fn send_upstream_fetch_for_range(
   client: &Arc<MOQTClient>,
   context: &Arc<SessionContext>,
   track_read: &crate::server::track::Track,
-  original_fetch: &Fetch,
+  parameters: &[moqtail::model::parameter::message_parameter::MessageParameter],
   gap_start: u64,
   gap_end: u64,
 ) -> Option<(u64, Arc<MOQTClient>, mpsc::Receiver<UpstreamFetchEvent>)> {
@@ -802,7 +802,7 @@ async fn send_upstream_fetch_for_range(
   let upstream_fetch = Fetch::new_standalone(
     relay_request_id,
     standalone_props,
-    original_fetch.parameters.clone(),
+    parameters.to_vec(),
   );
 
   let (upstream_tx, upstream_rx) = mpsc::channel(UPSTREAM_FETCH_CHANNEL_CAPACITY);
