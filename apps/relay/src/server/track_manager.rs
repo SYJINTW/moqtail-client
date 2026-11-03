@@ -132,23 +132,31 @@ impl TrackManager {
     connection_id: usize,
     track_alias: u64,
   ) -> Option<Arc<RwLock<Track>>> {
-    let track_aliases = self.track_aliases.read().await;
-    if let Some(full_track_name) = track_aliases.get(&(connection_id, track_alias)) {
-      let tracks = self.tracks.read().await;
-      return tracks.get(full_track_name).cloned();
-    }
-    None
+    // Never hold one of the two maps while waiting for the other: add_track and remove_track take tracks then
+    // track_aliases, so holding track_aliases here while waiting for tracks deadlocked the relay (2026-11-03: a viewer
+    // leaving while the server still sent on its track; every later SUBSCRIBE then waited forever on tracks).
+    let full_track_name = self
+      .track_aliases
+      .read()
+      .await
+      .get(&(connection_id, track_alias))
+      .cloned()?;
+    self.tracks.read().await.get(&full_track_name).cloned()
   }
 
   pub async fn remove_track(&self, full_track_name: &FullTrackName) {
-    let mut tracks = self.tracks.write().await;
-    if let Some(track_guard) = tracks.remove(full_track_name) {
+    // take the track out of the map and release the map before touching the track or track_aliases (see get_track_by_alias)
+    let removed = self.tracks.write().await.remove(full_track_name);
+    if let Some(track_guard) = removed {
       info!(
         "remove_track | removed track by name: {:?}",
         full_track_name
       );
-      let track = track_guard.read().await;
-      for (connection_id, track_alias) in track.publisher_aliases.read().await.iter() {
+      let aliases: Vec<(usize, u64)> = {
+        let track = track_guard.read().await;
+        track.publisher_aliases.read().await.iter().map(|(c, a)| (*c, *a)).collect()
+      };
+      for (connection_id, track_alias) in aliases.iter() {
         // remove the alias mapping
         let mut track_aliases = self.track_aliases.write().await;
         if track_aliases
@@ -221,8 +229,7 @@ impl TrackManager {
   /// Remove a single publisher alias without removing the full track entry.
   /// Used when a publisher sends PublishDone or when only one of several publishers disconnects.
   pub async fn remove_publisher_alias(&self, connection_id: usize, track_alias: u64) {
-    let mut track_aliases = self.track_aliases.write().await;
-    let track_name_opt = track_aliases.remove(&(connection_id, track_alias));
+    let track_name_opt = self.track_aliases.write().await.remove(&(connection_id, track_alias));  // released at once
     if let Some(track_name) = track_name_opt {
       info!(
         "Removed publisher alias {}@{} from track_aliases, track: {}",

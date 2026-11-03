@@ -748,14 +748,16 @@ impl Session {
     let mut tracks_with_no_publishers: Vec<moqtail::model::data::full_track_name::FullTrackName> =
       Vec::new();
     {
-      let tracks = track_manager_cleanup.tracks.read().await;
+      // snapshot, then release the map: remove_publisher_alias below takes track_aliases and tracks again
+      let tracks: Vec<_> = track_manager_cleanup.tracks.read().await.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
       for (full_track_name, track_lock) in tracks.iter() {
-        let track = track_lock.read().await;
-        if let Some(alias) = track.remove_publisher(context.connection_id).await {
+        // the track's guard is dropped before remove_publisher_alias, which reads this track again
+        let alias = track_lock.read().await.remove_publisher(context.connection_id).await;
+        if let Some(alias) = alias {
           track_manager_cleanup
             .remove_publisher_alias(context.connection_id, alias)
             .await;
-          if !track.has_publishers().await {
+          if !track_lock.read().await.has_publishers().await {
             tracks_with_no_publishers.push(full_track_name.clone());
           }
         }
@@ -792,7 +794,8 @@ impl Session {
     );
 
     // Remove client from all remaining tracks (as a subscriber)
-    for track_lock in track_manager_cleanup.tracks.read().await.values() {
+    let tracks: Vec<_> = track_manager_cleanup.tracks.read().await.values().cloned().collect();
+    for track_lock in tracks {
       let track = track_lock.read().await;
       track.remove_subscription(context.connection_id).await;
     }
