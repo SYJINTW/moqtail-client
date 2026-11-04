@@ -97,7 +97,7 @@ pub fn load_traces_from_nerf_json(json_path: &str, height_over_width: f32, fps: 
     let tan_fovy = tan_fovx * height_over_width; // camera_angle_x is horizontal FOV
 
     let znear = 0.2f32;
-    let zfar = 100.0f32;
+    let zfar = 1.0e6f32; // no practical far plane (2026-11-04): 100 units cut off distant parts of large scenes
     let proj_mat = get_projection_matrix(znear, zfar, tan_fovx, tan_fovy);
 
     let mut traces = Vec::new();
