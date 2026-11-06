@@ -110,7 +110,8 @@ impl Catalog {
   /// Gaussians of track i received completely after `got` bytes.
   fn rows_received(&self, i: usize, got: u64) -> u64 {
     match self.object_end_bytes.get(i) {
-      Some(ends) => ends.partition_point(|&e| e <= got) as u64 * self.gaussians_per_object,
+      Some(ends) => (ends.partition_point(|&e| e <= got) as u64 * self.gaussians_per_object)
+        .min(self.index_offsets[i + 1] - self.index_offsets[i]), // the last object is short
       None => got.saturating_sub(self.header_bytes[i]) / self.row_bytes,
     }
   }
@@ -389,6 +390,7 @@ mod tests {
     assert_eq!(cat.rows_received(0, 29), 0);
     assert_eq!(cat.rows_received(0, 30), 1024);
     assert_eq!(cat.rows_received(0, 69), 2048);
+    assert_eq!(cat.rows_received(0, 70), 2500); // all three objects, the last one short
   }
 
   #[test]
