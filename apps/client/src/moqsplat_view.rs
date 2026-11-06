@@ -59,12 +59,12 @@ struct Priorities {
   q: Vec<Vec<f64>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Group {
   centroid: [f64; 3],
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Catalog {
   track_names: Vec<String>,
   groups: Vec<Group>,
@@ -79,6 +79,41 @@ struct Catalog {
   object_weight: Vec<Vec<f64>>,
   #[serde(default)]
   track_weight: Vec<f64>,
+  /// SPZ-coded dataset (data/spz_encode_dataset.py): bytes per track, and per track the cumulative bytes at the end of
+  /// each object. Empty = rows sent raw.
+  #[serde(default)]
+  coded_bytes: Vec<u64>,
+  #[serde(default)]
+  object_end_bytes: Vec<Vec<u64>>,
+}
+
+impl Catalog {
+  /// Total bytes of track i on the wire.
+  fn track_bytes(&self, i: usize) -> u64 {
+    match self.coded_bytes.get(i) {
+      Some(&b) => b,
+      None => self.header_bytes[i] + (self.index_offsets[i + 1] - self.index_offsets[i]) * self.row_bytes,
+    }
+  }
+
+  /// Gaussians in object `obj` of track i, whose payload is `len` bytes (logged in arrivals.csv, so readers need not know the coding).
+  fn rows_in_object(&self, i: usize, obj: u64, len: u64) -> u64 {
+    if self.coded_bytes.get(i).is_some() {
+      let total = self.index_offsets[i + 1] - self.index_offsets[i];
+      self.gaussians_per_object.min(total.saturating_sub(obj * self.gaussians_per_object))
+    } else {
+      let header = if obj == 0 { self.header_bytes[i] } else { 0 };
+      len.saturating_sub(header) / self.row_bytes
+    }
+  }
+
+  /// Gaussians of track i received completely after `got` bytes.
+  fn rows_received(&self, i: usize, got: u64) -> u64 {
+    match self.object_end_bytes.get(i) {
+      Some(ends) => ends.partition_point(|&e| e <= got) as u64 * self.gaussians_per_object,
+      None => got.saturating_sub(self.header_bytes[i]) / self.row_bytes,
+    }
+  }
 }
 
 /// MoQ priority per track for the --delivery variants (None = not requested now). `track[g]` = the track taken for
@@ -103,7 +138,7 @@ fn delivery_priorities(
         .iter()
         .map(|&i| {
           let g = i / cat.n_layers;
-          let rows = got[i].saturating_sub(cat.header_bytes[i]) / cat.row_bytes;
+          let rows = cat.rows_received(i, got[i]);
           let ow = &cat.object_weight[i];
           let w = ow[((rows / cat.gaussians_per_object.max(1)) as usize).min(ow.len() - 1)];
           (i, if mode == "share" { q[g] * w / cat.track_weight[i].max(1e-30) } else { w })
@@ -144,8 +179,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   std::fs::create_dir_all(&cfg.out_dir)?;
   let cat: Catalog = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.catalog)?))?;
   let n = cat.track_names.len();
-  let size: Vec<u64> =
-    (0..n).map(|i| cat.header_bytes[i] + (cat.index_offsets[i + 1] - cat.index_offsets[i]) * cat.row_bytes).collect();
+  let size: Vec<u64> = (0..n).map(|i| cat.track_bytes(i)).collect();
   let conn = moq.connection.clone();
   let t0 = Instant::now();
 
@@ -153,12 +187,15 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   let got: Arc<RwLock<HashMap<u64, u64>>> = Arc::new(RwLock::new(HashMap::new()));
   let total = Arc::new(AtomicU64::new(0));
   let csv = Arc::new(Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{}/arrivals.csv", cfg.out_dir))?)));
-  writeln!(csv.lock().await, "t_s,track_alias,object,bytes")?;
-  let (c, got_c, total_c, csv_c) = (conn.clone(), got.clone(), total.clone(), csv.clone());
+  writeln!(csv.lock().await, "t_s,track_alias,object,bytes,rows")?;
+  let track_of: Arc<RwLock<HashMap<u64, usize>>> = Arc::new(RwLock::new(HashMap::new()));
+  let (c, got_c, total_c, csv_c, track_of_c, cat_c) =
+    (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), cat.clone());
   tokio::spawn(async move {
     let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = c.accept_uni().await {
       let (got, total, csv, pending) = (got_c.clone(), total_c.clone(), csv_c.clone(), pending.clone());
+      let (track_of, cat) = (track_of_c.clone(), cat_c.clone());
       tokio::spawn(async move {
         let h = RecvDataStream::new(stream, pending);
         let mut handler = &h;
@@ -170,7 +207,11 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           let t = t0.elapsed().as_secs_f64();
           *got.write().await.entry(obj.track_alias).or_insert(0) += p.len() as u64;
           total.fetch_add(p.len() as u64, Ordering::Relaxed);
-          let _ = writeln!(csv.lock().await, "{:.6},{},{},{}", t, obj.track_alias, obj.location.object, p.len());
+          let rows = match track_of.read().await.get(&obj.track_alias) {
+            Some(&i) => cat.rows_in_object(i, obj.location.object, p.len() as u64).to_string(),
+            None => String::new(),
+          };
+          let _ = writeln!(csv.lock().await, "{:.6},{},{},{},{}", t, obj.track_alias, obj.location.object, p.len(), rows);
         }
       });
     }
@@ -274,6 +315,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           );
           // the guard can start before the publisher has announced its namespace: retry for up to 60 s
           let (conn, stx, name, guard) = (conn.clone(), stx.clone(), cat.track_names[i].clone(), cfg.guard);
+          let track_of = track_of.clone();
           tokio::spawn(async move {
             let reply: Result<(u64, ControlStreamHandler)> = async {
               let mut tries = 0;
@@ -292,6 +334,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
               }
             }
             .await;
+            if let Ok((alias, _)) = &reply {
+              track_of.write().await.insert(*alias, i); // before any data of this track is logged
+            }
             let _ = stx.send((i, req, prio, reply));
           });
         }
@@ -331,7 +376,47 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use super::priority;
+  use super::{priority, Catalog};
+
+  #[test]
+  fn coded_track_progress_counts_whole_objects() {
+    let cat: Catalog = serde_json::from_str(
+      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,2500],
+          "gaussians_per_object":1024,"coded_bytes":[70],"object_end_bytes":[[30,60,70]]}"#,
+    )
+    .unwrap();
+    assert_eq!(cat.track_bytes(0), 70);
+    assert_eq!(cat.rows_received(0, 29), 0);
+    assert_eq!(cat.rows_received(0, 30), 1024);
+    assert_eq!(cat.rows_received(0, 69), 2048);
+  }
+
+  #[test]
+  fn raw_track_progress_is_rows() {
+    let cat: Catalog = serde_json::from_str(
+      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,10]}"#,
+    )
+    .unwrap();
+    assert_eq!(cat.track_bytes(0), 100 + 10 * 236);
+    assert_eq!(cat.rows_received(0, 100 + 3 * 236 + 5), 3);
+  }
+
+  #[test]
+  fn rows_logged_per_object() {
+    let raw: Catalog = serde_json::from_str(
+      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,10]}"#,
+    )
+    .unwrap();
+    assert_eq!(raw.rows_in_object(0, 0, 100 + 4 * 236), 4); // first object carries the PLY header
+    assert_eq!(raw.rows_in_object(0, 1, 6 * 236), 6);
+    let coded: Catalog = serde_json::from_str(
+      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,2500],
+          "gaussians_per_object":1024,"coded_bytes":[70],"object_end_bytes":[[30,60,70]]}"#,
+    )
+    .unwrap();
+    assert_eq!(coded.rows_in_object(0, 0, 30), 1024);
+    assert_eq!(coded.rows_in_object(0, 2, 10), 2500 - 2048); // last object holds the remainder
+  }
 
   // camera at origin looking along −z (identity c2w)
   const EYE: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];

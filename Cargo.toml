@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/relay", "apps/client", "apps/origin-edge", "libs/moqtail-rs"]
+members = ["apps/relay", "apps/client", "apps/origin-edge", "libs/moqtail-rs", "libs/spz-sys"]
 resolver = "2"
 
 [workspace.dependencies]

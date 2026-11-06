@@ -795,6 +795,9 @@ fn generate_payload(size: usize) -> Vec<u8> {
 /// PLY payload: object 0 = header + n rows, then n rows per object, so every object holds whole Gaussians and is usable
 /// on its own (same unit as the edge's batches of n Gaussians).
 fn object_chunks(payload: &[u8]) -> Vec<&[u8]> {
+  if let Some(blobs) = spz_objects(payload) {
+    return blobs;
+  }
   const END: &[u8] = b"end_header\n";
   let rows = std::env::var("MOQ_OBJECT_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
   let ply = || {
@@ -811,6 +814,23 @@ fn object_chunks(payload: &[u8]) -> Vec<&[u8]> {
     }
     None => payload.chunks(1024 * 1024).collect(),
   }
+}
+
+/// A track coded with SPZ (data/spz_encode_dataset.py): magic `SPZO`, u32 object count n, n x u32 blob size, then the
+/// blobs. Each blob is one MoQ object (1024 Gaussians coded together, decodable alone).
+fn spz_objects(payload: &[u8]) -> Option<Vec<&[u8]>> {
+  if payload.len() < 8 || &payload[..4] != b"SPZO" {
+    return None;
+  }
+  let n = u32::from_le_bytes(payload[4..8].try_into().ok()?) as usize;
+  let mut at = 8 + 4 * n;
+  let mut out = Vec::with_capacity(n);
+  for i in 0..n {
+    let s = u32::from_le_bytes(payload.get(8 + 4 * i..12 + 4 * i)?.try_into().ok()?) as usize;
+    out.push(payload.get(at..at + s)?);
+    at += s;
+  }
+  (at == payload.len()).then_some(out)
 }
 
 /// Bytes of track `name` (`tile_x_y_z_L`) in `<dataset>/<folder>/`: the file `<name>.*` if there is one, else the tile
@@ -855,5 +875,23 @@ mod read_track_tests {
     assert_eq!(&out[..out.len() - 12], b"ply\nelement vertex 3\nend_header\n");
     assert!(read_track(d.to_str().unwrap(), "tile_3_0_0", "tile_3_0_0_6").is_none());
     std::fs::remove_dir_all(d).ok();
+  }
+}
+
+#[cfg(test)]
+mod spz_objects_tests {
+  use super::{object_chunks, spz_objects};
+
+  #[test]
+  fn splits_spzo_into_blobs_and_rejects_bad_sizes() {
+    let mut f = b"SPZO".to_vec();
+    f.extend_from_slice(&2u32.to_le_bytes());
+    f.extend_from_slice(&3u32.to_le_bytes());
+    f.extend_from_slice(&2u32.to_le_bytes());
+    f.extend_from_slice(b"abcde");
+    assert_eq!(spz_objects(&f).unwrap(), vec![&b"abc"[..], &b"de"[..]]);
+    assert_eq!(object_chunks(&f).len(), 2);
+    f.push(b'x'); // trailing byte: sizes no longer add up
+    assert!(spz_objects(&f).is_none());
   }
 }
