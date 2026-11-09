@@ -5,7 +5,8 @@
 //! (subscribers). On the subscriber relay the edge publishes namespace `edge`; a SUBSCRIBE for track `<sid>` starts that
 //! subscriber's session: subscribe `pose/<sid>`/`pose`, then every tick ask the scheduler and send what it returns.
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
-//! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, count x row bytes.
+//! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, then the rows: count x row
+//! bytes (codec raw) or one SPZ blob of the batch's Gaussians (codec spz; self-contained, positions stay raw).
 //! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
 
 use crate::connection::MoqConnection;
@@ -35,6 +36,22 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex, OnceCell, RwLock, mpsc, watch};
 use tracing::{error, info, warn};
 
+#[derive(Clone, Copy)]
+pub enum Codec {
+  Raw,
+  Spz { sh1_bits: u8, sh_rest_bits: u8 },
+}
+
+impl Codec {
+  pub fn parse(name: &str, sh1_bits: u8, sh_rest_bits: u8) -> Result<Self> {
+    match name {
+      "raw" => Ok(Codec::Raw),
+      "spz" => Ok(Codec::Spz { sh1_bits, sh_rest_bits }),
+      _ => Err(anyhow::anyhow!("--codec must be raw or spz, got {name}")),
+    }
+  }
+}
+
 pub struct EdgeConfig {
   pub upstream: String,
   pub no_cert_validation: bool,
@@ -44,6 +61,7 @@ pub struct EdgeConfig {
   pub streams: usize,
   pub batch: usize,
   pub row_bytes: usize,
+  pub codec: Codec,
   pub log_dir: String,
   pub prefetch_all: bool,
 }
@@ -350,6 +368,7 @@ async fn session(
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut group: u64 = 0;
   let mut last_pose = (f64::NAN, Instant::now()); // (client time of the latest pose, when it arrived)
+  let mut last_coded_bytes: u64 = 0; // payload bytes of the previous tick's batches, told to the selector (codec spz only; 0 = raw)
   loop {
     tick.tick().await;
     let Some(pose) = *pose_w.borrow() else { continue };
@@ -362,7 +381,7 @@ async fn session(
       return Ok(());
     }
     let ts = Instant::now();
-    let mut req = Vec::with_capacity(88);
+    let mut req = Vec::with_capacity(96);
     req.extend_from_slice(&sid_num.to_le_bytes());
     req.extend_from_slice(&pose.t.to_le_bytes());
     req.extend_from_slice(&pose.bytes_rx.to_le_bytes());
@@ -370,7 +389,9 @@ async fn session(
       req.extend_from_slice(&v.to_le_bytes());
     }
     req.extend_from_slice(&pose.fov_x.to_le_bytes());
+    req.extend_from_slice(&last_coded_bytes.to_le_bytes());
     sched.write_all(&req).await?;
+    last_coded_bytes = 0; // reported once
     let n = sched.read_u32_le().await? as usize;
     let mut idx = vec![0u8; n * 4];
     sched.read_exact(&mut idx).await?;
@@ -405,19 +426,38 @@ async fn session(
       }
     }
     let mut batches: Vec<Bytes> = Vec::with_capacity(n.div_ceil(cfg.batch));
+    let mut spz_jobs = Vec::new();
     for chunk in pos.chunks(cfg.batch) {
       let mut b = Vec::with_capacity(4 + chunk.len() * (4 + cfg.row_bytes));
       b.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
       for p in chunk {
         b.extend_from_slice(&p.to_le_bytes());
       }
+      let mut rows = Vec::with_capacity(chunk.len() * cfg.row_bytes);
       for &p in chunk {
         let k = offsets.partition_point(|&o| o <= p as u64) - 1;
         let j = (p as u64 - offsets[k]) as usize;
         let body = tiles[k].unwrap();
-        b.extend_from_slice(&body[j * cfg.row_bytes..(j + 1) * cfg.row_bytes]);
+        rows.extend_from_slice(&body[j * cfg.row_bytes..(j + 1) * cfg.row_bytes]);
       }
-      batches.push(Bytes::from(b));
+      match cfg.codec {
+        Codec::Raw => {
+          b.extend_from_slice(&rows);
+          batches.push(Bytes::from(b));
+        }
+        Codec::Spz { sh1_bits, sh_rest_bits } => {
+          // SPZ rows are 59 f32 (little endian), as in the tile PLYs; encoded on the blocking pool, one batch per job
+          spz_jobs.push(tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            let f: Vec<f32> = rows.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let blob = spz_sys::encode(&f, sh1_bits, sh_rest_bits).map_err(|e| anyhow::anyhow!(e))?;
+            b.extend_from_slice(&blob);
+            Ok(Bytes::from(b))
+          }));
+        }
+      }
+    }
+    for j in spz_jobs {
+      batches.push(j.await??);
     }
     let tile_wait_ms = tw.elapsed().as_secs_f64() * 1e3;
 
@@ -446,6 +486,9 @@ async fn session(
       w.await??;
     }
     let bytes: usize = batches.iter().map(|b| b.len()).sum();
+    if matches!(cfg.codec, Codec::Spz { .. }) {
+      last_coded_bytes = bytes as u64;
+    }
     writeln!(
       log,
       "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{}",

@@ -242,6 +242,18 @@ pub struct Cli {
   #[arg(long, default_value_t = 248)]
   pub row_bytes: usize,
 
+  /// Edge only: how a batch's Gaussians are coded on the wire: raw rows, or one SPZ blob per batch (config/gsmoqt.yaml transport.codec)
+  #[arg(long, default_value = "raw")]
+  pub codec: String,
+
+  /// Edge only, codec spz: bits of SH degree 1
+  #[arg(long, default_value_t = 8)]
+  pub sh1_bits: u8,
+
+  /// Edge only, codec spz: bits of SH degrees 2-3
+  #[arg(long, default_value_t = 8)]
+  pub sh_rest_bits: u8,
+
   /// Edge only: directory for origin_fetch.csv and edge_ticks_<sid>.csv
   #[arg(long, default_value = "edge_logs")]
   pub log_dir: String,

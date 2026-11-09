@@ -102,6 +102,10 @@ async fn main() -> Result<(), anyhow::Error> {
       subscriber::run_subscribe_tracks(moq_conn, cli.namespace, cli.duration).await
     }
     Command::Edge => {
+      // spz-sys encodes the 59-float row of the PLY (236 B); another row size would panic inside the encoder thread
+      if cli.codec == "spz" && cli.row_bytes != 236 {
+        anyhow::bail!("--codec spz needs --row-bytes 236, got {}", cli.row_bytes);
+      }
       let config = edge::EdgeConfig {
         upstream: cli.upstream,
         no_cert_validation: cli.no_cert_validation,
@@ -111,6 +115,7 @@ async fn main() -> Result<(), anyhow::Error> {
         streams: cli.streams,
         batch: cli.batch,
         row_bytes: cli.row_bytes,
+        codec: edge::Codec::parse(&cli.codec, cli.sh1_bits, cli.sh_rest_bits)?,
         log_dir: cli.log_dir,
         prefetch_all: cli.prefetch_all,
       };

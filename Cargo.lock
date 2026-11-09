@@ -1747,6 +1747,7 @@ dependencies = [
  "glob",
  "moqtail",
  "rand 0.9.3",
+ "spz-sys",
  "tokio",
  "tracing",
  "tracing-subscriber",
