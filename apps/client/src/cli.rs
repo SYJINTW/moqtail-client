@@ -293,4 +293,15 @@ pub struct Cli {
     /// moqsplat-view, --delivery window: tiles in flight (VCUTS T)
     #[arg(long, default_value_t = 4)]
     pub tiles_in_flight: usize,
+
+    /// moqsplat-view: most tracks subscribed and not yet complete at once (0 = no limit: every track in the first tick).
+    /// A complete track frees a slot; the next tracks go out in priority order.
+    #[arg(long, default_value_t = 0)]
+    pub max_subscribed: usize,
+
+    /// moqsplat-view: ramp-up of the limit: start with --ramp-start tracks, add --ramp-step more every tick (0 = no ramp).
+    #[arg(long, default_value_t = 10)]
+    pub ramp_start: usize,
+    #[arg(long, default_value_t = 0)]
+    pub ramp_step: usize,
 }

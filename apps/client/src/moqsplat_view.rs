@@ -46,6 +46,9 @@ pub struct MoqsplatConfig {
   pub priorities: String,
   pub delivery: String,
   pub window: usize,
+  pub max_subscribed: usize,
+  pub ramp_start: usize,
+  pub ramp_step: usize,
 }
 
 /// Per-frame tile priorities and the layer (one order of the tile) to take, computed on the client side from its pose
@@ -244,8 +247,10 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, kept once subscribed
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
   let mut updates = 0u64;
+  let mut ticks = 0usize;
   loop {
     tick.tick().await;
+    ticks += 1;
     let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
     let got_now = got.read().await.clone();
     // --delivery share / weight / window: priorities for every tile's track from q̂_k and per-object weights
@@ -274,7 +279,28 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       });
       subs[i] = Some((req, alias, prio, utx)); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
     }
-    for i in 0..n {
+    // limit on tracks subscribed and not complete: --max-subscribed, grown by --ramp-step per tick from --ramp-start;
+    // new SUBSCRIBEs go out in priority order (0 = most urgent) when a limit is set
+    let mut cap = if cfg.max_subscribed == 0 { n } else { cfg.max_subscribed };
+    if cfg.ramp_step > 0 {
+      cap = cap.min(cfg.ramp_start.saturating_add(cfg.ramp_step.saturating_mul(ticks - 1)));
+    }
+    let mut slots = if cap >= n {
+      usize::MAX
+    } else {
+      let open = (0..n)
+        .filter(|&i| asked[i] && !subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= size[i]))
+        .count();
+      cap.saturating_sub(open)
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    if slots != usize::MAX {
+      if let Some(p) = &pri {
+        let f = frame.min(p.prio.len() - 1);
+        order.sort_by_key(|&i| p.prio[f][i / cat.n_layers]);
+      }
+    }
+    for i in order {
       let (g, l) = (i / cat.n_layers, i % cat.n_layers);
       if let Some(p) = &pri {
         let f = frame.min(p.dir.len() - 1);
@@ -297,8 +323,14 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       };
       match &mut subs[i] {
         None if asked[i] => {} // waiting for SUBSCRIBE_OK
+        None if slots == 0 => {
+          chosen[g] = None; // over the limit: the direction is picked when it goes out
+        }
         None => {
           // MISSING → SUBSCRIBE
+          if slots != usize::MAX {
+            slots -= 1; // slots > 0 here
+          }
           asked[i] = true;
           let req = next_req;
           next_req += 1;
