@@ -287,7 +287,8 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                                 handler.flush().await?;
                                 drop(handler); // 主動關閉資料流，讓 Client 瞬間收到 None
                                 drop(slot); // free the send slot before parking below
-                                
+                                drop(payload); // the relay holds the track now; parked tasks kept every track in memory (Exp. 1 smoke 2026-11-10)
+
                                 info!("[Publisher] {} 發送完畢 (共 {} 個 Chunk)，保持軌道開啟等待 Client 斷開...", req_track_name, object_id);
                                 std::future::pending::<()>().await;
                             
