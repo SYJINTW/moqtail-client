@@ -1,0 +1,466 @@
+//! Tile quality model on the client (`moqsplat-view --tile-model online`, GS-MOQT todo item 16a): q̂_k for every tile
+//! from the client's own pose, the same numbers the offline priorities file held (GS-MOQT `data/make_tile_orders.py`,
+//! `data/client_tile_model.py`), computed every priority-loop tick instead of read from `priorities/u<p>.json`.
+//!
+//! Inputs (all on the client): the trace pose of the current frame, the catalog (tile centroids, per-track tile weight,
+//! axis directions) and `<dataset>/tile_model_online.json` written by GS-MOQT `data/export_tile_model.py` (LightGBM
+//! text dump, tile boxes and counts, per-tile statistics). Model = the scale-free client tile model of every scene
+//! (equal-count tiles; ClientTileModel.q_hat): v_k (edge/visibility.py tiles_in_view), cos_cam_tile, f_lNs, f_ld,
+//! f_s0-2, f_lWs, f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0.
+//! Tile weight = catalog `weight_key` of the track taken (the order nearest to the tile -> camera direction).
+//! Camera as Scene.camera (VCUTS MiniCam from a NeRF c2w); float32 where the Python side computes in float32.
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+/// One LightGBM regression model from its text dump (`booster.model_to_string()`): sum of the trees' leaf values
+/// (the first tree holds the boost-from-average init score; shrinkage is already in the leaf values).
+pub struct Gbdt {
+  trees: Vec<Tree>,
+  n_features: usize,
+}
+
+struct Tree {
+  split_feature: Vec<usize>,
+  threshold: Vec<f64>,
+  decision_type: Vec<u8>,
+  left: Vec<i32>,
+  right: Vec<i32>,
+  leaf_value: Vec<f64>,
+}
+
+impl Tree {
+  fn predict(&self, x: &[f32]) -> f64 {
+    if self.split_feature.is_empty() {
+      return self.leaf_value[0];
+    }
+    let mut node = 0i32;
+    while node >= 0 {
+      let n = node as usize;
+      let mut f = x[self.split_feature[n]] as f64;
+      let dt = self.decision_type[n];
+      let missing = (dt >> 2) & 3; // 0 none, 1 zero, 2 NaN (LightGBM NumericalDecision)
+      if f.is_nan() && missing != 2 {
+        f = 0.0;
+      }
+      let go_default = (missing == 1 && (-1e-35..=1e-35).contains(&f)) || (missing == 2 && f.is_nan());
+      let left = if go_default { dt & 2 != 0 } else { f <= self.threshold[n] };
+      node = if left { self.left[n] } else { self.right[n] };
+    }
+    self.leaf_value[!node as usize]
+  }
+}
+
+impl Gbdt {
+  pub fn parse(text: &str) -> Result<Self> {
+    let mut trees = Vec::new();
+    let mut n_features = 0;
+    let mut cur: Option<HashMap<&str, &str>> = None;
+    let finish = |m: HashMap<&str, &str>| -> Result<Tree> {
+      fn nums<T: std::str::FromStr>(m: &HashMap<&str, &str>, k: &str) -> Result<Vec<T>> {
+        m.get(k).map_or(Ok(vec![]), |s| {
+          s.split_whitespace().map(|v| v.parse::<T>().map_err(|_| anyhow::anyhow!("LightGBM {k}: {v}"))).collect()
+        })
+      }
+      if m.get("num_cat").is_some_and(|v| *v != "0") || m.get("is_linear").is_some_and(|v| *v != "0") {
+        bail!("LightGBM: categorical splits or linear trees not supported");
+      }
+      let t = Tree {
+        split_feature: nums(&m, "split_feature")?,
+        threshold: nums(&m, "threshold")?,
+        decision_type: nums(&m, "decision_type")?,
+        left: nums(&m, "left_child")?,
+        right: nums(&m, "right_child")?,
+        leaf_value: nums(&m, "leaf_value")?,
+      };
+      if t.decision_type.iter().any(|d| d & 1 != 0) {
+        bail!("LightGBM: categorical split");
+      }
+      Ok(t)
+    };
+    for line in text.lines() {
+      let line = line.trim();
+      if line.starts_with("Tree=") {
+        if let Some(m) = cur.take() {
+          trees.push(finish(m)?);
+        }
+        cur = Some(HashMap::new());
+      } else if line == "end of trees" {
+        if let Some(m) = cur.take() {
+          trees.push(finish(m)?);
+        }
+        break;
+      } else if let Some((k, v)) = line.split_once('=') {
+        match &mut cur {
+          Some(m) => {
+            m.insert(k, v);
+          }
+          None => match k {
+            "max_feature_idx" => n_features = v.parse::<usize>()? + 1,
+            "objective" if !v.starts_with("regression") => bail!("LightGBM objective {v}: only regression (no output transform)"),
+            "num_tree_per_iteration" | "num_class" if v != "1" => bail!("LightGBM {k}={v}: one output only"),
+            "average_output" => bail!("LightGBM average_output (random forest) not supported"),
+            _ => {}
+          },
+        }
+      }
+    }
+    if trees.is_empty() {
+      bail!("LightGBM: no trees");
+    }
+    Ok(Gbdt { trees, n_features })
+  }
+
+  pub fn predict(&self, x: &[f32]) -> f64 {
+    debug_assert_eq!(x.len(), self.n_features);
+    self.trees.iter().map(|t| t.predict(x)).sum()
+  }
+}
+
+#[derive(Deserialize)]
+struct Spec {
+  kind: String,
+  cols: Vec<String>,
+  model_txt: String,
+  weight_key: String,
+  tile_min: Vec<[f64; 3]>,
+  tile_max: Vec<[f64; 3]>,
+  tile_n: Vec<f64>,
+  width: u32,
+  height: u32,
+}
+
+/// The trace as the Python side reads it (float64), so poses and the field of view match the offline priorities.
+#[derive(Deserialize)]
+struct Trace {
+  camera_angle_x: f64,
+  frames: Vec<TraceFrame>,
+}
+
+#[derive(Deserialize)]
+struct TraceFrame {
+  transform_matrix: [[f64; 4]; 4],
+}
+
+/// VCUTS MiniCam built as GS-MOQT edge/scheduler.py Scene.camera does (float32 world-view transform, row-vector
+/// convention: p_view = [p, 1] · wv; camera looks along +z).
+struct Cam {
+  wv: [[f32; 4]; 4],
+  center: [f32; 3],
+  fov_x: f64,
+  fov_y: f64,
+}
+
+fn inv4(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+  // Gauss-Jordan with partial pivoting
+  let mut a = *m;
+  let mut b = [[0.0; 4]; 4];
+  for (i, r) in b.iter_mut().enumerate() {
+    r[i] = 1.0;
+  }
+  for c in 0..4 {
+    let p = (c..4).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap()).unwrap();
+    a.swap(c, p);
+    b.swap(c, p);
+    let d = a[c][c];
+    for j in 0..4 {
+      a[c][j] /= d;
+      b[c][j] /= d;
+    }
+    for i in 0..4 {
+      if i != c {
+        let f = a[i][c];
+        for j in 0..4 {
+          a[i][j] -= f * a[c][j];
+          b[i][j] -= f * b[c][j];
+        }
+      }
+    }
+  }
+  b
+}
+
+impl Cam {
+  fn new(c2w_nerf: &[[f64; 4]; 4], fov_x: f64, w: u32, h: u32) -> Self {
+    // client_tile_model / make_tile_orders pass the pose as float32
+    let mut c2w = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+      for j in 0..4 {
+        c2w[i][j] = c2w_nerf[i][j] as f32 as f64;
+      }
+    }
+    for r in c2w.iter_mut().take(3) {
+      r[1] = -r[1];
+      r[2] = -r[2];
+    }
+    let w2c = inv4(&c2w);
+    let mut wv = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+      for j in 0..4 {
+        wv[i][j] = w2c[j][i] as f32;
+      }
+    }
+    let mut wv64 = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+      for j in 0..4 {
+        wv64[i][j] = wv[i][j] as f64;
+      }
+    }
+    let iv = inv4(&wv64);
+    let center = [iv[3][0] as f32, iv[3][1] as f32, iv[3][2] as f32];
+    let focal = w as f64 / (2.0 * (fov_x / 2.0).tan()); // fov2focal, then focal2fov for the height
+    let fov_y = 2.0 * (h as f64 / (2.0 * focal)).atan();
+    Cam { wv, center, fov_x, fov_y }
+  }
+
+  fn view(&self, p: [f32; 3]) -> [f32; 3] {
+    let w = &self.wv;
+    let mut o = [0.0f32; 3];
+    for (j, v) in o.iter_mut().enumerate() {
+      *v = p[0] * w[0][j] + p[1] * w[1][j] + p[2] * w[2][j] + w[3][j];
+    }
+    o
+  }
+}
+
+pub struct TileModel {
+  spec: Spec,
+  stat: HashMap<String, Vec<f64>>,
+  gbdt: Gbdt,
+  mn: Vec<[f32; 3]>,
+  mx: Vec<[f32; 3]>,
+  centre: Vec<[f32; 3]>,
+  trace: Trace,
+  /// catalog: tile centroids (direction choice), per-track tile weight, orders per tile, axis directions
+  centroid: Vec<[f64; 3]>,
+  track_weight: Vec<f64>,
+  n_layers: usize,
+  axes: Vec<[f64; 3]>,
+}
+
+/// q̂_k, MoQ priority from its rank and the order to take, per tile, for one pose.
+pub struct Plan {
+  pub q: Vec<f64>,
+  pub prio: Vec<u8>,
+  pub dir: Vec<usize>,
+}
+
+impl TileModel {
+  /// spec: `<dataset>/tile_model_online.json`; catalog: the dataset's catalog.json; trace: the camera path.
+  pub fn load(spec_path: &str, catalog_path: &str, trace_path: &str) -> Result<Self> {
+    let raw: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
+      std::fs::File::open(spec_path).with_context(|| format!("{spec_path} (GS-MOQT data/export_tile_model.py)"))?,
+    ))?;
+    let stat: HashMap<String, Vec<f64>> = serde_json::from_value(raw["static"].clone())?;
+    let spec: Spec = serde_json::from_value(raw)?;
+    if spec.kind != "client" {
+      bail!("{spec_path}: tile model kind {} (only the scale-free client model)", spec.kind);
+    }
+    let gbdt = Gbdt::parse(&std::fs::read_to_string(&spec.model_txt).with_context(|| spec.model_txt.clone())?)?;
+    if gbdt.n_features != spec.cols.len() {
+      bail!("{}: {} model inputs, spec lists {}", spec.model_txt, gbdt.n_features, spec.cols.len());
+    }
+    let cat: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(catalog_path)?))?;
+    let centroid: Vec<[f64; 3]> =
+      cat["groups"].as_array().context("catalog groups")?.iter().map(|g| serde_json::from_value(g["centroid"].clone())).collect::<Result<_, _>>()?;
+    let n_layers = cat["n_layers"].as_u64().context("catalog n_layers")? as usize;
+    let key = &spec.weight_key;
+    let track_weight: Vec<f64> = serde_json::from_value(cat[key].clone()).with_context(|| format!("catalog {key}"))?;
+    let mut axes = vec![];
+    if n_layers > 1 {
+      if cat["directions"].as_str() != Some("axis") || n_layers != 6 {
+        bail!("online tile model: view-independent or 6 axis directions only");
+      }
+      let up: [f64; 3] = serde_json::from_value(cat["up"].clone())?;
+      let b: [[f64; 3]; 2] = serde_json::from_value(cat["azimuth_basis"].clone())?;
+      let neg = |v: [f64; 3]| [-v[0], -v[1], -v[2]];
+      axes = vec![b[0], neg(b[0]), b[1], neg(b[1]), up, neg(up)];
+    }
+    let f32x3 = |v: &[f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
+    let mn: Vec<[f32; 3]> = spec.tile_min.iter().map(f32x3).collect();
+    let mx: Vec<[f32; 3]> = spec.tile_max.iter().map(f32x3).collect();
+    let centre = mn.iter().zip(&mx).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]).collect();
+    if centroid.len() != mn.len() || track_weight.len() != mn.len() * n_layers {
+      bail!("catalog has {} tiles / {} track weights, tile model {} tiles", centroid.len(), track_weight.len(), mn.len());
+    }
+    for j in 0..3 {
+      if !stat.contains_key(&format!("scale_{j}_mean")) {
+        bail!("{spec_path}: static column scale_{j}_mean missing (f_s{j})");
+      }
+    }
+    for c in &spec.cols {
+      let per_pose =
+        matches!(c.as_str(), "v_k" | "cos_cam_tile" | "f_lNs" | "f_ld" | "f_s0" | "f_s1" | "f_s2" | "f_lWs" | "f_lWN");
+      if !per_pose && !stat.contains_key(c) {
+        bail!("tile model input {c}: neither computed nor in the spec's static columns");
+      }
+    }
+    let trace: Trace = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(trace_path)?))?;
+    Ok(TileModel { spec, stat, gbdt, mn, mx, centre, trace, centroid, track_weight, n_layers, axes })
+  }
+
+  /// edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
+  /// right, top, bottom); no far plane.
+  fn in_view(&self, cam: &Cam) -> Vec<bool> {
+    let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
+    (0..self.mn.len())
+      .map(|k| {
+        let (a, b) = (self.mn[k], self.mx[k]);
+        let mut all = [true; 5];
+        for i in 0..8 {
+          let c = [if i & 4 != 0 { b[0] } else { a[0] }, if i & 2 != 0 { b[1] } else { a[1] }, if i & 1 != 0 { b[2] } else { a[2] }];
+          let [x, y, z] = cam.view(c);
+          let side = [z < 0.01, x > z * tx, -x > z * tx, y > z * ty, -y > z * ty];
+          for s in 0..5 {
+            all[s] &= side[s];
+          }
+        }
+        !all.iter().any(|&o| o)
+      })
+      .collect()
+  }
+
+  /// The tile plan at trace frame `f` (clamped to the trace).
+  pub fn plan(&self, f: usize) -> Plan {
+    let fr = &self.trace.frames[f.min(self.trace.frames.len() - 1)].transform_matrix;
+    let nt = self.mn.len();
+    let pos = [fr[0][3], fr[1][3], fr[2][3]];
+    let dir: Vec<usize> = (0..nt)
+      .map(|g| {
+        if self.n_layers == 1 {
+          return 0;
+        }
+        let c = self.centroid[g];
+        let v = [pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]; // tile -> camera
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+        let mut best = (0, f64::NEG_INFINITY);
+        for (l, a) in self.axes.iter().enumerate() {
+          let d = (v[0] * a[0] + v[1] * a[1] + v[2] * a[2]) / n;
+          if d > best.1 {
+            best = (l, d);
+          }
+        }
+        best.0
+      })
+      .collect();
+    let cam = Cam::new(fr, self.trace.camera_angle_x, self.spec.width, self.spec.height);
+    let w: Vec<f64> = (0..nt).map(|g| self.track_weight[g * self.n_layers + dir[g]]).collect();
+    let q = self.q_client(&cam, &w);
+    // rank 0 = highest q̂ (stable: ties by tile index), priority round-half-even(255 · rank / (T − 1)) as numpy
+    let mut order: Vec<usize> = (0..nt).collect();
+    order.sort_by(|&a, &b| q[b].partial_cmp(&q[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut prio = vec![0u8; nt];
+    let m = (nt.max(2) - 1) as f64;
+    for (r, &g) in order.iter().enumerate() {
+      prio[g] = round_half_even(255.0 * r as f64 / m) as u8;
+    }
+    Plan { q, prio, dir }
+  }
+
+  fn predict(&self, f: &HashMap<&str, f32>, k: usize) -> f64 {
+    let x: Vec<f32> = self.spec.cols.iter().map(|c| f.get(c.as_str()).copied().unwrap_or_else(|| self.stat[c][k] as f32)).collect();
+    self.gbdt.predict(&x)
+  }
+
+  fn q_client(&self, cam: &Cam, w: &[f64]) -> Vec<f64> {
+    let nt = self.mn.len();
+    let v = self.in_view(cam);
+    let pos = [cam.center[0] as f64, cam.center[1] as f64, cam.center[2] as f64];
+    let f3 = [cam.wv[0][2] as f64, cam.wv[1][2] as f64, cam.wv[2][2] as f64];
+    let fnorm = (f3[0] * f3[0] + f3[1] * f3[1] + f3[2] * f3[2]).sqrt();
+    let mut dist = vec![0.0; nt];
+    let mut cos = vec![0.0; nt];
+    for k in 0..nt {
+      let t = self.centre[k];
+      let to = [t[0] as f64 - pos[0], t[1] as f64 - pos[1], t[2] as f64 - pos[2]];
+      dist[k] = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+      let d = dist[k].max(1e-12);
+      cos[k] = (0..3).map(|j| to[j] / d * (f3[j] / fnorm)).sum();
+    }
+    let m: Vec<usize> = (0..nt).filter(|&k| v[k] && w[k] > 0.0).collect();
+    let mut q = vec![0.0; nt];
+    if m.is_empty() {
+      return q;
+    }
+    let n = &self.spec.tile_n;
+    let mean = |x: &dyn Fn(usize) -> f64| m.iter().map(|&k| x(k)).sum::<f64>() / m.len() as f64;
+    let n_sum: f64 = m.iter().map(|&k| n[k]).sum();
+    let w_sum: f64 = m.iter().map(|&k| w[k]).sum();
+    let mut dm: Vec<f64> = m.iter().map(|&k| dist[k]).collect();
+    dm.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = if dm.len() % 2 == 1 { dm[dm.len() / 2] } else { (dm[dm.len() / 2 - 1] + dm[dm.len() / 2]) / 2.0 };
+    let s: Vec<&Vec<f64>> = (0..3).map(|j| &self.stat[&format!("scale_{j}_mean")]).collect();
+    let s_mean: Vec<f64> = (0..3).map(|j| mean(&|k| s[j][k])).collect();
+    let wn = |k: usize| (w[k] / n[k].max(1.0)).ln();
+    let wn_mean = mean(&wn);
+    for &k in &m {
+      let f: HashMap<&str, f32> = [
+        ("v_k", 1.0f32),
+        ("cos_cam_tile", cos[k] as f32),
+        ("f_lNs", (n[k].max(1.0) / n_sum).ln() as f32),
+        ("f_ld", (dist[k].max(1e-9) / med).ln() as f32),
+        ("f_s0", (s[0][k] - s_mean[0]) as f32),
+        ("f_s1", (s[1][k] - s_mean[1]) as f32),
+        ("f_s2", (s[2][k] - s_mean[2]) as f32),
+        ("f_lWs", (w[k] / w_sum).ln() as f32),
+        ("f_lWN", (wn(k) - wn_mean) as f32),
+      ]
+      .into_iter()
+      .collect();
+      q[k] = self.predict(&f, k).exp();
+    }
+    q
+  }
+}
+
+fn round_half_even(x: f64) -> f64 {
+  let r = x.round();
+  if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r - x.signum() } else { r }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{Gbdt, TileModel, round_half_even};
+  use std::io::Write;
+
+  /// Offline dump of every trace frame's plan, in the q_hat.csv format, for the comparison with the Python q̂
+  /// (GS-MOQT output/checks/2026-11-10_rust_tile_model/compare_q_hat.py):
+  /// TILE_MODEL_DUMP=<spec>,<catalog>,<trace>,<out.csv> cargo test -p client dump_plans -- --ignored
+  #[test]
+  #[ignore]
+  fn dump_plans() {
+    let a: Vec<String> = std::env::var("TILE_MODEL_DUMP").unwrap().split(',').map(String::from).collect();
+    let m = TileModel::load(&a[0], &a[1], &a[2]).unwrap();
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
+    writeln!(w, "t_s,frame,tile,q_hat,prio,dir").unwrap();
+    for f in 0..m.trace.frames.len() {
+      let p = m.plan(f);
+      for g in 0..p.q.len() {
+        writeln!(w, "0,{},{},{:e},{},{}", f, g, p.q[g], p.prio[g], p.dir[g]).unwrap();
+      }
+    }
+  }
+
+  #[test]
+  fn numpy_rounding() {
+    assert_eq!(round_half_even(0.5), 0.0);
+    assert_eq!(round_half_even(1.5), 2.0);
+    assert_eq!(round_half_even(2.5), 2.0);
+    assert_eq!(round_half_even(2.4), 2.0);
+    assert_eq!(round_half_even(254.6), 255.0);
+  }
+
+  #[test]
+  fn tree_walk_and_missing() {
+    // stump on feature 0 at 1.5 (default left, missing type NaN = decision_type 2 | 8 = 10) + a one-leaf tree
+    let txt = "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=1\nobjective=regression\n\n\
+      Tree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\nthreshold=1.5\ndecision_type=10\nleft_child=-1\nright_child=-2\n\
+      leaf_value=1 2\nshrinkage=1\n\nTree=1\nnum_leaves=1\nnum_cat=0\nleaf_value=0.25\nshrinkage=1\n\nend of trees\n";
+    let g = Gbdt::parse(txt).unwrap();
+    assert_eq!(g.predict(&[1.0, 0.0]), 1.25);
+    assert_eq!(g.predict(&[1.5, 0.0]), 1.25); // <= threshold goes left
+    assert_eq!(g.predict(&[2.0, 0.0]), 2.25);
+    assert_eq!(g.predict(&[f32::NAN, 0.0]), 1.25); // NaN, missing type NaN, default left
+  }
+}

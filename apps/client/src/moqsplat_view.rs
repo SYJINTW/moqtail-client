@@ -13,6 +13,7 @@
 
 use crate::connection::MoqConnection;
 use crate::nerf_trace::NeRfDatasetJson;
+use crate::tile_model::{Plan, TileModel};
 use anyhow::Result;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -49,6 +50,9 @@ pub struct MoqsplatConfig {
   pub max_subscribed: usize,
   pub ramp_start: usize,
   pub ramp_step: usize,
+  /// `file` = q̂ / priorities / orders from --priorities; `online` = tile quality model on the client from its pose
+  /// every tick (tile_model.rs, `<catalog dir>/tile_model_online.json`), logged to `<out>/q_hat.csv`
+  pub tile_model: String,
 }
 
 /// Per-frame tile priorities and the layer (one order of the tile) to take, computed on the client side from its pose
@@ -239,10 +243,27 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     None => None,
   };
   let n_frames = trace.as_ref().map(|t| t.frames.len()).unwrap_or(1);
-  let pri: Option<Priorities> = if cfg.priorities.is_empty() || cfg.guard {
+  let online: Option<TileModel> = match cfg.tile_model.as_str() {
+    "online" if !cfg.guard => {
+      let spec = std::path::Path::new(&cfg.catalog).with_file_name("tile_model_online.json");
+      let trace_path = cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("--tile-model online needs MOQ_TRACE_PATH"))?;
+      Some(TileModel::load(&spec.to_string_lossy(), &cfg.catalog, trace_path)?)
+    }
+    "online" | "file" => None,
+    m => anyhow::bail!("--tile-model {m}: file or online"),
+  };
+  let pri: Option<Priorities> = if cfg.priorities.is_empty() || cfg.guard || online.is_some() {
     None
   } else {
     Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
+  };
+  let mut q_csv = match &online {
+    Some(_) => {
+      let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{}/q_hat.csv", cfg.out_dir))?);
+      writeln!(f, "t_s,frame,tile,q_hat,prio,dir")?;
+      Some(f)
+    }
+    None => None,
   };
   let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, kept once subscribed
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
@@ -253,15 +274,32 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     ticks += 1;
     let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
     let got_now = got.read().await.clone();
+    // this tick's per-tile q̂, priority and order: from the file at this frame, or computed now from the pose
+    let plan: Option<Plan> = match (&pri, &online) {
+      (Some(p), _) => {
+        let f = frame.min(p.prio.len() - 1);
+        Some(Plan { q: p.q.get(f.min(p.q.len().saturating_sub(1))).cloned().unwrap_or_default(), prio: p.prio[f].clone(), dir: p.dir[f.min(p.dir.len() - 1)].clone() })
+      }
+      (None, Some(m)) => {
+        let pl = m.plan(frame);
+        if let Some(w) = &mut q_csv {
+          let t = t0.elapsed().as_secs_f64();
+          for g in 0..pl.q.len() {
+            writeln!(w, "{:.6},{},{},{:e},{},{}", t, frame, g, pl.q[g], pl.prio[g], pl.dir[g])?;
+          }
+        }
+        Some(pl)
+      }
+      _ => None,
+    };
     // --delivery share / weight / window: priorities for every tile's track from q̂_k and per-object weights
-    let dprio: Option<Vec<Option<u8>>> = match &pri {
+    let dprio: Option<Vec<Option<u8>>> = match &plan {
       Some(p) if cfg.delivery != "rank" => {
-        let f = frame.min(p.dir.len() - 1);
         let track: Vec<usize> =
-          (0..cat.groups.len()).map(|g| g * cat.n_layers + chosen[g].unwrap_or(p.dir[f][g])).collect();
+          (0..cat.groups.len()).map(|g| g * cat.n_layers + chosen[g].unwrap_or(p.dir[g])).collect();
         let got_i: Vec<u64> =
           (0..n).map(|i| subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
-        Some(delivery_priorities(&cfg.delivery, cfg.window, &p.q[f.min(p.q.len() - 1)], &cat, &size, &track, &got_i, &asked))
+        Some(delivery_priorities(&cfg.delivery, cfg.window, &p.q, &cat, &size, &track, &got_i, &asked))
       }
       _ => None,
     };
@@ -295,20 +333,18 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     };
     let mut order: Vec<usize> = (0..n).collect();
     if slots != usize::MAX {
-      if let Some(p) = &pri {
-        let f = frame.min(p.prio.len() - 1);
-        order.sort_by_key(|&i| p.prio[f][i / cat.n_layers]);
+      if let Some(p) = &plan {
+        order.sort_by_key(|&i| p.prio[i / cat.n_layers]);
       }
     }
     for i in order {
       let (g, l) = (i / cat.n_layers, i % cat.n_layers);
-      if let Some(p) = &pri {
-        let f = frame.min(p.dir.len() - 1);
-        if *chosen[g].get_or_insert(p.dir[f][g]) != l {
+      if let Some(p) = &plan {
+        if *chosen[g].get_or_insert(p.dir[g]) != l {
           continue;
         }
       }
-      let prio = match (&pri, &trace) {
+      let prio = match (&plan, &trace) {
         (Some(_), _) if dprio.is_some() => match dprio.as_ref().unwrap()[i] {
           Some(p) => p,
           None if subs[i].is_none() && !asked[i] => {
@@ -317,7 +353,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           }
           None => 255, // complete
         },
-        (Some(p), _) => p.prio[frame.min(p.prio.len() - 1)][g],
+        (Some(p), _) => p.prio[g],
         (None, Some(t)) => priority(&t.frames[frame].transform_matrix, &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
         (None, None) => 128,
       };
@@ -397,6 +433,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     }
   }
   csv.lock().await.flush()?;
+  if let Some(w) = &mut q_csv {
+    w.flush()?;
+  }
   info!(
     "[moqsplat] trace done in {:.1} s: received {:.1} MB, {} priority updates",
     t0.elapsed().as_secs_f64(),

@@ -304,4 +304,10 @@ pub struct Cli {
     pub ramp_start: usize,
     #[arg(long, default_value_t = 0)]
     pub ramp_step: usize,
+
+    /// moqsplat-view: where q̂_k, tile priorities and orders come from. `file` = --priorities (precomputed offline);
+    /// `online` = the tile quality model on the client, from its own pose every tick (`<catalog dir>/tile_model_online.json`
+    /// from GS-MOQT data/export_tile_model.py; --priorities is then ignored), logged to `<save-frame-dir>/q_hat.csv`
+    #[arg(long, default_value = "file")]
+    pub tile_model: String,
 }

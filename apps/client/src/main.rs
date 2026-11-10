@@ -33,6 +33,7 @@ mod visibility;
 mod request_policy;
 mod viewer;
 mod moqsplat_view;
+mod tile_model;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -149,6 +150,7 @@ async fn main() -> Result<(), anyhow::Error> {
         max_subscribed: cli.max_subscribed,
         ramp_start: cli.ramp_start,
         ramp_step: cli.ramp_step,
+        tile_model: cli.tile_model,
       };
       moqsplat_view::run(moq_conn, config).await
     }
