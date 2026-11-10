@@ -40,7 +40,10 @@ type ObjectParseResult =
 // Timeout for header and subsequent objects. 600 s, not 15: under a bandwidth cap the relay sends by priority, so a
 // low-priority stream is announced (a later stream id opens it) long before its first byte arrives.
 const DATA_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
-const MTU_SIZE: usize = 1500; // Standard MTU size
+// Read size of a data stream. Every read re-parses a copy of the unparsed bytes, so a 1024-Gaussian object (242 kB)
+// read 1500 B at a time cost ~80x its size in copies. Edge tile fetch on Rubble (404 tiles, ~200 MB/s, 2026-11-10):
+// relay ~650 % and edge 400-650 % CPU, UDP receive drops, and the relay-edge connection hit its 7 s idle timeout.
+const READ_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Default)]
 struct FetchReadState {
@@ -329,7 +332,7 @@ impl RecvDataStream {
     notify: Arc<Notify>,
   ) -> Result<(), RecvDataStreamReadError> {
     let mut header_info = None;
-    let mut recv_buf = Box::new([0u8; MTU_SIZE]);
+    let mut recv_buf = vec![0u8; READ_BUF_SIZE];
     let mut recv_bytes = BytesMut::new();
     let mut timeout_at = Instant::now() + DATA_STREAM_TIMEOUT;
 
@@ -664,6 +667,12 @@ impl RecvDataStream {
     }
 
     loop {
+      // Register for the next notification before checking: notify_waiters() stores no permit, so a notification
+      // between the checks below and the wait would be lost (the reader may then never notify again).
+      let notified = self.notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+
       // First, check if there are any objects available
       {
         let mut objects = self.objects.write().await;
@@ -682,7 +691,7 @@ impl RecvDataStream {
         }
       } else {
         // Wait for notification that a new object may be available or the stream is closed.
-        self.notify.notified().await;
+        notified.await;
       }
     }
   }
@@ -1136,5 +1145,45 @@ mod tests {
 
     let received = receiver.next_object().await.1.unwrap();
     assert_eq!(object, received);
+  }
+
+  // The reader queues the last object, closes the stream and notifies; if that happens while the consumer is between
+  // its queue check and its wait, the wake-up must not be lost (notify_waiters stores no permit). No read task here:
+  // the test plays the reader, many times. It lands in the gap only rarely: the code before the fix failed once in
+  // 620 000 rounds (2026-11-10), so a pass is weak evidence; a failure is a real lost wake-up.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn test_close_between_check_and_wait_is_not_lost() {
+    let (_send, recv) = setup_stream_pair().await;
+    let recv_stream = Arc::new(Mutex::new(TransportRecvStream::WebTransport(recv)));
+    let object = make_object_from_fetch(&make_fetch_object());
+    for round in 0..200_000 {
+      let s = Arc::new(RecvDataStream {
+        recv_stream: recv_stream.clone(),
+        header_info: Arc::new(Mutex::new(None)),
+        pending_fetches: Arc::new(RwLock::new(BTreeMap::new())),
+        objects: Arc::new(RwLock::new(VecDeque::new())),
+        is_closed: Arc::new(AtomicBool::new(false)),
+        malformed_track: Arc::new(AtomicBool::new(false)),
+        started_read_task: Arc::new(AtomicBool::new(true)),
+        notify: Arc::new(Notify::new()),
+      });
+      let reader = {
+        let (s, o) = (s.clone(), object.clone());
+        tokio::spawn(async move {
+          s.objects.write().await.push_back(o);
+          s.is_closed.store(true, Ordering::Relaxed);
+          s.notify.notify_waiters();
+        })
+      };
+      let got = tokio::time::timeout(Duration::from_secs(1), async {
+        let first = s.next_object().await.1;
+        let second = s.next_object().await.1;
+        (first, second)
+      })
+      .await;
+      reader.await.unwrap();
+      let (first, second) = got.unwrap_or_else(|_| panic!("round {round}: consumer missed the reader's wake-up"));
+      assert!(first.is_some() && second.is_none(), "round {round}");
+    }
   }
 }

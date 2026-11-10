@@ -167,6 +167,10 @@ impl MoqConnection {
     // The relay opens one request stream per upstream SUBSCRIBE and keeps it while any subscriber holds the
     // track. The QUIC default (100) stalled a guard on its 101st track; match the relay's own limit.
     transport_config.max_concurrent_bidi_streams(10_000u32.into());
+    // The relay opens one data stream per subscribed tile and, while it waits for a free stream, holds the lock
+    // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all
+    // tiles at once (Campus 565, Rubble 404) can stop past 100 streams, the QUIC default. Same limit as the client.
+    transport_config.max_concurrent_uni_streams(10_000u32.into());
 
     let config = c
       .with_custom_tls_and_transport(tls_config, transport_config)
@@ -228,6 +232,10 @@ impl MoqConnection {
     // The relay opens one request stream per upstream SUBSCRIBE and keeps it while any subscriber holds the
     // track. The QUIC default (100) stalled a guard on its 101st track; match the relay's own limit.
     transport_config.max_concurrent_bidi_streams(10_000u32.into());
+    // The relay opens one data stream per subscribed tile and, while it waits for a free stream, holds the lock
+    // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all
+    // tiles at once (Campus 565, Rubble 404) can stop past 100 streams, the QUIC default. Same limit as the client.
+    transport_config.max_concurrent_uni_streams(10_000u32.into());
     transport_config.keep_alive_interval(Some(Duration::from_secs(3)));
     transport_config.max_idle_timeout(Some(Duration::from_secs(7).try_into()?));
 
