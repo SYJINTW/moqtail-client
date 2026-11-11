@@ -95,21 +95,10 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub max_publish_streams: u64,
 
-  /// Simulate a bandwidth cap per subscriber connection (kbps). 0 = unlimited.
-  /// Useful for testing QUIC stream priority scheduling without OS-level throttling.
+  /// The first N connections to this relay, in connection order (publisher, guard, edge, ...), always use BBR, also
+  /// with --cc oracle.
   #[arg(long, default_value_t = 0)]
-  pub write_kbps_limit: u64,
-
-  /// The first N connections to this relay, in connection order (publisher, guard, edge, ...), are not capped by
-  /// --write-kbps-limit, e.g. the publisher and a guard that fills the cache.
-  #[arg(long, default_value_t = 0)]
-  pub write_kbps_exempt_first: u64,
-
-  /// Pace each subscriber connection (not the first --write-kbps-exempt-first) at this factor x the bandwidth estimate
-  /// its client reports in a datagram (client --bw-estimator, `estimates.rs`); unpaced (or at --write-kbps-limit if
-  /// set) until the first report. 0 = off.
-  #[arg(long, default_value_t = 0.0)]
-  pub pace_from_client: f64,
+  pub bbr_first_connections: u64,
 
   /// URI advertised to clients in GOAWAY so they can migrate to another relay.
   /// Empty reuses the current URI. Future admin API overrides this at runtime.
@@ -130,6 +119,31 @@ pub struct Cli {
   /// from upstream, per track) as CSV snapshots into this folder once a second.
   #[arg(long)]
   pub cache_stats_dir: Option<String>,
+  /// QUIC send buffer per connection in MB (quinn `send_window`: unsent plus unacknowledged bytes). Large enough to
+  /// hold what the relay forwards, writes never wait and QUIC picks every packet by stream priority. 0 = quinn default
+  /// (about 10 MB).
+  #[arg(long, default_value_t = 4096)]
+  pub send_window_mb: u64,
+  /// Append a sample of every data stream to this CSV every 50 ms (epoch ms, connection, track, QUIC priority, bytes
+  /// handed to QUIC so far). Off by default.
+  #[arg(long)]
+  pub send_log: Option<String>,
+  /// Congestion control of the viewer connections: bbr (default) or oracle (QUIC sends at the rate given by
+  /// --oracle-rate-mbps or --oracle-trace; full knowledge of the link). The first --bbr-first-connections connections
+  /// always use bbr.
+  #[arg(long, value_enum, default_value = "bbr")]
+  pub cc: CongestionControl,
+  #[arg(long)]
+  pub oracle_rate_mbps: Option<f64>,
+  /// CSV time_s,rate_mbps, time from the connection start.
+  #[arg(long)]
+  pub oracle_trace: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CongestionControl {
+  Bbr,
+  Oracle,
 }
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -150,17 +164,18 @@ pub struct AppConfig {
   pub max_active_requests: u64,
   pub max_subscriber_lag: u64,
   pub max_publish_streams: u64,
-  /// 0 = unlimited. Non-zero caps relay writes to this many kbps per subscriber connection.
-  pub write_kbps_limit: u64,
-  pub write_kbps_exempt_first: u64,
-  /// >0: pace at this factor x the client's reported bandwidth estimate
-  pub pace_from_client: f64,
+  pub bbr_first_connections: u64,
   /// Default GOAWAY redirect URI; the runtime value lives on `Server`.
   pub redirect_uri: Option<String>,
   pub max_upstream_fetch_gaps: u64,
   pub upstream_fetch_timeout: Duration,
   pub extra_ports: Vec<u16>,
   pub cache_stats_dir: Option<String>,
+  pub send_window_mb: u64,
+  pub send_log: Option<String>,
+  pub cc: CongestionControl,
+  pub oracle_rate_mbps: Option<f64>,
+  pub oracle_trace: Option<String>,
 }
 
 impl AppConfig {
@@ -186,14 +201,17 @@ impl AppConfig {
         max_active_requests: cli.max_active_requests,
         max_subscriber_lag: cli.max_subscriber_lag,
         max_publish_streams: cli.max_publish_streams,
-        write_kbps_limit: cli.write_kbps_limit,
-        write_kbps_exempt_first: cli.write_kbps_exempt_first,
-        pace_from_client: cli.pace_from_client,
+        bbr_first_connections: cli.bbr_first_connections,
         redirect_uri: cli.redirect_uri,
         max_upstream_fetch_gaps: cli.max_upstream_fetch_gaps,
         upstream_fetch_timeout: Duration::from_secs(cli.upstream_fetch_timeout_secs),
         extra_ports: cli.extra_ports,
         cache_stats_dir: cli.cache_stats_dir,
+        send_window_mb: cli.send_window_mb,
+        send_log: cli.send_log,
+        cc: cli.cc,
+        oracle_rate_mbps: cli.oracle_rate_mbps,
+        oracle_trace: cli.oracle_trace,
       }
     })
   }
@@ -226,12 +244,28 @@ impl AppConfig {
 
     // set up BBR congestion control
     let mut transport_config = TransportConfig::default();
-    transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    match self.cc {
+      CongestionControl::Bbr => transport_config.congestion_controller_factory(Arc::new(BbrConfig::default())),
+      CongestionControl::Oracle => {
+        let rate = match (&self.oracle_trace, self.oracle_rate_mbps) {
+          (Some(path), _) => crate::server::oracle_cc::Rate::from_trace_file(path)?,
+          (None, Some(mbps)) => crate::server::oracle_cc::Rate::Fixed(mbps),
+          (None, None) => anyhow::bail!("--cc oracle needs --oracle-rate-mbps or --oracle-trace"),
+        };
+        transport_config.congestion_controller_factory(Arc::new(crate::server::oracle_cc::OracleFactory {
+          rate,
+          bbr_first: self.bbr_first_connections,
+        }))
+      }
+    };
     transport_config.keep_alive_interval(Some(Duration::from_secs(self.keep_alive_interval)));
     transport_config.max_idle_timeout(Some(Duration::from_secs(self.max_idle_timeout).try_into()?));
     // Request flow control: bound the number of concurrent request streams a peer
     // may open.
     transport_config.max_concurrent_bidi_streams(self.max_request_stream_limit());
+    if self.send_window_mb > 0 {
+      transport_config.send_window(self.send_window_mb << 20);
+    }
 
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto_config));
     server_config.transport_config(Arc::new(transport_config));
@@ -311,14 +345,17 @@ mod tests {
       max_active_requests: 0,
       max_subscriber_lag: 0,
       max_publish_streams: 0,
-      write_kbps_limit: 0,
-      write_kbps_exempt_first: 0,
-      pace_from_client: 0.0,
+      bbr_first_connections: 0,
       redirect_uri: None,
       max_upstream_fetch_gaps: 10,
       upstream_fetch_timeout: Duration::from_secs(10),
       extra_ports: vec![],
       cache_stats_dir: None,
+      send_window_mb: 0,
+      send_log: None,
+      cc: CongestionControl::Bbr,
+      oracle_rate_mbps: None,
+      oracle_trace: None,
     }
   }
 

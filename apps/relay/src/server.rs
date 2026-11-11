@@ -16,6 +16,7 @@ mod cache_stats;
 mod client;
 mod client_manager;
 mod config;
+mod oracle_cc;
 mod errors;
 mod message_handlers;
 mod object_logger;

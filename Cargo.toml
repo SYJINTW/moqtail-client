@@ -1,6 +1,10 @@
 [workspace]
 members = ["apps/relay", "apps/client", "apps/origin-edge", "libs/moqtail-rs", "libs/spz-sys"]
 resolver = "2"
+exclude = ["vendor"]
 
 [workspace.dependencies]
 wtransport = { version = "0.7.1", features = ["quinn"] }
+
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }

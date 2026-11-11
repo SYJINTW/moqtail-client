@@ -57,7 +57,7 @@ async fn main() -> Result<(), anyhow::Error> {
   );
 
   let moq_conn =
-    MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport).await?;
+    MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport, cli.stream_window_mb).await?;
 
   match cli.command {
     Command::Publish => {

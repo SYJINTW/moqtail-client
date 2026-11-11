@@ -47,6 +47,11 @@ impl WholeTile {
     Ok(WholeTile { mn, mx: boxes("tile_max_corners")?, budget: known_mbps * 1e6 / 8.0 * WINDOW_MS as f64 / 1e3, prio: vec![None; n] })
   }
 
+  /// A buffer eviction cancelled tile `i`: it counts as never requested and may be requested again.
+  pub fn evicted(&mut self, i: usize) {
+    self.prio[i] = None;
+  }
+
   /// Priorities per track (None = not requested). `c2w`, `fov_x` = the client's pose; `rank_prio[g]` = the tile
   /// ranking (0 = best); `size`, `got` = bytes per track.
   pub fn plan(&mut self, c2w: &[[f32; 4]; 4], fov_x: f64, rank_prio: &[u8], size: &[u64], got: &[u64]) -> Vec<Option<u8>> {
@@ -96,6 +101,18 @@ mod tests {
     assert_eq!(w.plan(&EYE, 1.0, &[10, 0, 5], &size, &[0, 100_000, 0]), p);
     // 0.1 MB outstanding: tile 0 fits, keeps the priority it is requested with
     assert_eq!(w.plan(&EYE, 1.0, &[0, 10, 5], &size, &[0, 200_000, 0]), vec![Some(0), Some(0), None]);
+  }
+
+  #[test]
+  fn evicted_tile_is_no_longer_outstanding_and_can_be_requested_again() {
+    let mut w = wt(8.0); // 0.5 MB per window
+    let size = [400_000, 300_000, 100];
+    assert_eq!(w.plan(&EYE, 1.0, &[10, 0, 5], &size, &[0, 0, 0]), vec![None, Some(0), None]);
+    // tile 1 evicted (nothing of it held): its 0.3 MB no longer blocks tile 0, which now ranks first
+    w.evicted(1);
+    assert_eq!(w.plan(&EYE, 1.0, &[0, 10, 5], &size, &[0, 0, 0]), vec![Some(0), None, None]);
+    // tile 0 complete: tile 1 is requested again
+    assert_eq!(w.plan(&EYE, 1.0, &[0, 10, 5], &size, &[400_000, 0, 0]), vec![Some(0), Some(10), None]);
   }
 
   #[test]

@@ -8,7 +8,7 @@
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
-//! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv` to `--save-frame-dir`
+//! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv`, `client.json` (resolved delivery mode, buffer, known rate; read by the scorers) to `--save-frame-dir`
 //! - `--buffer-mb`: buffer limit and replacement (buffer.rs); `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
 use crate::buffer::ClientBuffer;
@@ -207,6 +207,17 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   } else {
     None
   };
+  use clap::ValueEnum;
+  std::fs::write(
+    format!("{}/client.json", cfg.out_dir),
+    serde_json::json!({
+      "delivery": cfg.delivery.to_possible_value().unwrap().get_name(),
+      "buffer_mb": cfg.buffer_mb,
+      "known_mbps": cfg.known_mbps,
+      "guard": cfg.guard,
+    })
+    .to_string(),
+  )?;
   let mut whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json, cfg.known_mbps)?) } else { None };
 
   // receive: every object of every track
@@ -259,7 +270,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   });
 
   if let Some(k) = bw_kind {
-    crate::estimates::spawn_bandwidth_reporter(conn.clone(), total.clone(), k, &cfg.out_dir, t0)?;
+    crate::estimates::spawn_bandwidth_reporter(total.clone(), k, &cfg.out_dir, t0)?;
   }
 
   // per track: request id, alias, priority, REQUEST_UPDATE sender (a task per subscription owns its request stream)
@@ -319,6 +330,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
         subs[i] = None;
         asked[i] = false;
         chosen[i / cat.n_layers] = None;
+        if let Some(w) = &mut whole {
+          w.evicted(i);
+        }
       }
       for (i, s) in subs.iter().enumerate() {
         if let Some(s) = s {

@@ -2,8 +2,6 @@
 
 use crate::nerf_trace::NeRfFrameJson;
 use anyhow::Result;
-use bytes::Bytes;
-use moqtail::transport::connection::TransportConnection;
 use predictors::bandwidth::{BandwidthEstimator, Kind, SAMPLE_S};
 use predictors::viewport::{C2w, ErrorLog, PosePredictor};
 use std::io::Write;
@@ -11,14 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Datagram to the relay every sample: this magic, then the estimate in bytes/s (f64, little endian). 'G' (0x47)
-/// cannot start a MoQ object datagram: its type is a one-byte varint <= 0x3f.
-pub const BW_DATAGRAM_MAGIC: &[u8; 4] = b"GSBW";
-
-/// Every `SAMPLE_S`: the bytes `received` since the last sample go into the estimator; the estimate goes to the relay
-/// and into the returned cell (f64 bits, bytes/s; 0 = none yet). Logged to `<out_dir>/bw_estimate.csv`.
+/// Every `SAMPLE_S`: the bytes `received` since the last sample go into the estimator; the estimate goes into the returned cell (f64 bits, bytes/s; 0 = none yet). Logged to `<out_dir>/bw_estimate.csv`.
 pub fn spawn_bandwidth_reporter(
-  conn: Arc<TransportConnection>, received: Arc<AtomicU64>, kind: Kind, out_dir: &str, t0: Instant,
+  received: Arc<AtomicU64>, kind: Kind, out_dir: &str, t0: Instant,
 ) -> Result<Arc<AtomicU64>> {
   let mut log = std::fs::File::create(format!("{out_dir}/bw_estimate.csv"))?;
   writeln!(log, "t_s,bytes,sample_mbps,estimate_mbps")?;
@@ -35,10 +28,6 @@ pub fn spawn_bandwidth_reporter(
       let e = est.push(b - last_b, dt);
       if let Some(e) = e {
         cell.store(e.to_bits(), Ordering::Relaxed);
-        let mut d = Vec::with_capacity(12);
-        d.extend_from_slice(BW_DATAGRAM_MAGIC);
-        d.extend_from_slice(&e.to_le_bytes());
-        let _ = conn.send_datagram(Bytes::from(d)); // lost or refused: the next one follows
       }
       let _ = writeln!(
         log,

@@ -19,9 +19,5 @@ use server::Server;
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
   let mut server = Server::new();
-  let _ = server
-    .start()
-    .instrument(tracing::trace_span!("server"))
-    .await;
-  Ok(())
+  server.start().instrument(tracing::trace_span!("server")).await
 }

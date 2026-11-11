@@ -257,6 +257,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   // scheduler handshake: tile offsets
   let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
+  probe.write_all(&request_size(cfg.client_bw).to_le_bytes()).await?;
   let n_tiles = probe.read_u32_le().await? as usize;
   let mut offsets = vec![0u64; n_tiles + 1];
   for o in offsets.iter_mut() {
@@ -349,6 +350,11 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
 const VIEWER_GONE: Duration = Duration::from_secs(3);
 
+/// Bytes of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW); sent on connect so the selector can check it runs with the same --client-bw.
+fn request_size(client_bw: bool) -> u32 {
+  if client_bw { 104 } else { 96 }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
   conn: &Arc<TransportConnection>,
@@ -396,6 +402,7 @@ async fn session(
   });
 
   let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
+  sched.write_all(&request_size(cfg.client_bw).to_le_bytes()).await?;
   let n_tiles = sched.read_u32_le().await? as usize;
   let mut skip = vec![0u8; (n_tiles + 1) * 8];
   sched.read_exact(&mut skip).await?;
@@ -430,7 +437,7 @@ async fn session(
         c2w = std::array::from_fn(|k| p[k / 4][k % 4]);
       }
     }
-    let mut req = Vec::with_capacity(104);
+    let mut req = Vec::with_capacity(request_size(cfg.client_bw) as usize);
     req.extend_from_slice(&sid_num.to_le_bytes());
     req.extend_from_slice(&pose.t.to_le_bytes());
     req.extend_from_slice(&pose.bytes_rx.to_le_bytes());
@@ -440,7 +447,7 @@ async fn session(
     req.extend_from_slice(&pose.fov_x.to_le_bytes());
     req.extend_from_slice(&last_coded_bytes.to_le_bytes());
     if cfg.client_bw {
-      req.extend_from_slice(&pose.bw_est.to_le_bytes()); // 104 B request: the selector runs with --client-bw
+      req.extend_from_slice(&pose.bw_est.to_le_bytes());
     }
     sched.write_all(&req).await?;
     last_coded_bytes = 0; // reported once

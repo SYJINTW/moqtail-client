@@ -166,6 +166,11 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub no_cert_validation: bool,
 
+    /// QUIC flow-control credit per stream in MB (receive window): how far the relay may send ahead of what this
+    /// client has read on one track; large, so a track is never held back by it. 0 = quinn default (1.25 MB).
+    #[arg(long, default_value_t = 1024)]
+    pub stream_window_mb: u64,
+
     /// Delivery mode: how objects are sent/received (subgroup streams or QUIC datagrams)
     #[arg(long, value_enum, default_value = "subgroup")]
     pub delivery_mode: DeliveryMode,

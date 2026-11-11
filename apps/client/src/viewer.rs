@@ -150,7 +150,7 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
   });
 
   let bw_est = match bw_kind {
-    Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(conn.clone(), bytes_rx.clone(), k, &cfg.out_dir, t0)?),
+    Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(bytes_rx.clone(), k, &cfg.out_dir, t0)?),
     None => None,
   };
 

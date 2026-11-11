@@ -49,6 +49,7 @@ impl MoqConnection {
     server: &str,
     no_cert_validation: bool,
     transport: Transport,
+    stream_window_mb: u64,
   ) -> Result<Self> {
     let mut setup_options = Vec::new();
 
@@ -77,12 +78,12 @@ impl MoqConnection {
             .try_into()
             .unwrap(),
         );
-        Self::connect_quic(&url.authority, no_cert_validation).await?
+        Self::connect_quic(&url.authority, no_cert_validation, stream_window_mb).await?
       }
       Transport::WebTransport => {
         // WebTransport derives an https:// URI from the moqt:// URL; the CONNECT
         // request carries the authority/path, so no AUTHORITY/PATH setup options.
-        Self::connect_webtransport(&url.to_https(), no_cert_validation).await?
+        Self::connect_webtransport(&url.to_https(), no_cert_validation, stream_window_mb).await?
       }
     };
 
@@ -148,6 +149,7 @@ impl MoqConnection {
   async fn connect_webtransport(
     server: &str,
     no_cert_validation: bool,
+    stream_window_mb: u64,
   ) -> Result<TransportConnection> {
     let c = ClientConfig::builder().with_bind_default();
 
@@ -162,11 +164,7 @@ impl MoqConnection {
 
     info!("alpn protocols: {:?}", tls_config.alpn_protocols);
 
-    let mut transport_config = TransportConfig::default();
-    transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
-    // The relay opens one data stream per subscribed track and keeps it open until the track is complete; the QUIC
-    // default (100) stalled a client holding 147 tile tracks. Same limit as the relay's request streams.
-    transport_config.max_concurrent_uni_streams(10_000u32.into());
+    let transport_config = transport_config(stream_window_mb);
 
     let config = c
       .with_custom_tls_and_transport(tls_config, transport_config)
@@ -194,7 +192,7 @@ impl MoqConnection {
   /// Connects over raw QUIC (`moqt://authority[/path]`). ALPN here is
   /// the MOQT version string itself (no `h3`) -- that's what the relay's ALPN demux
   /// uses to route the connection to the raw-QUIC path instead of WebTransport.
-  async fn connect_quic(authority: &str, no_cert_validation: bool) -> Result<TransportConnection> {
+  async fn connect_quic(authority: &str, no_cert_validation: bool, stream_window_mb: u64) -> Result<TransportConnection> {
     let (host, port) = match authority.rsplit_once(':') {
       Some((host, port)) => (
         host,
@@ -223,11 +221,7 @@ impl MoqConnection {
 
     let quic_crypto_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?;
 
-    let mut transport_config = TransportConfig::default();
-    transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
-    // The relay opens one data stream per subscribed track and keeps it open until the track is complete; the QUIC
-    // default (100) stalled a client holding 147 tile tracks. Same limit as the relay's request streams.
-    transport_config.max_concurrent_uni_streams(10_000u32.into());
+    let mut transport_config = transport_config(stream_window_mb);
     transport_config.keep_alive_interval(Some(Duration::from_secs(3)));
     transport_config.max_idle_timeout(Some(Duration::from_secs(7).try_into()?));
 
@@ -248,6 +242,19 @@ impl MoqConnection {
       .await?;
     Ok(TransportConnection::Quic(connection))
   }
+}
+
+fn transport_config(stream_window_mb: u64) -> TransportConfig {
+  let mut config = TransportConfig::default();
+  config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+  // The relay opens one data stream per subscribed track and keeps it open until the track is complete; the QUIC
+  // default (100) stalled a client holding 147 tile tracks. Same limit as the relay's request streams.
+  config.max_concurrent_uni_streams(10_000u32.into());
+  // Flow-control credit per stream: the relay can buffer no more than this of a track ahead of what the client read.
+  if stream_window_mb > 0 {
+    config.stream_receive_window(quinn::VarInt::from_u64(stream_window_mb << 20).unwrap_or(quinn::VarInt::MAX));
+  }
+  config
 }
 
 async fn resolve_host_port(host: &str, port: u16) -> Result<SocketAddr> {
