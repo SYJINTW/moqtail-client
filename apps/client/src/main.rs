@@ -32,8 +32,10 @@ mod network_predictor;
 mod visibility;
 mod request_policy;
 mod viewer;
+mod buffer;
 mod moqsplat_view;
 mod tile_model;
+mod whole_tile;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -151,6 +153,9 @@ async fn main() -> Result<(), anyhow::Error> {
         ramp_start: cli.ramp_start,
         ramp_step: cli.ramp_step,
         tile_model: cli.tile_model,
+        buffer_mb: cli.buffer_mb,
+        buffer_policy: cli.buffer_policy,
+        known_mbps: cli.known_mbps,
       };
       moqsplat_view::run(moq_conn, config).await
     }

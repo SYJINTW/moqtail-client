@@ -287,6 +287,8 @@ pub struct Cli {
     /// `weight` = every tile subscribed, priority = rank of the weight of the tile's next object (no tile model).
     /// `window` = VCUTS Algorithm 2: --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot
     /// takes the unrequested tile with the highest q̂_k / tile bytes.
+    /// `whole` = LTS-like: whole tiles in view, by rank, as many as one 500 ms window's budget (--known-mbps) holds;
+    /// a tile counts only when complete (whole_tile.rs).
     #[arg(long, default_value = "rank")]
     pub delivery: String,
 
@@ -310,4 +312,18 @@ pub struct Cli {
     /// from GS-MOQT data/export_tile_model.py; --priorities is then ignored), logged to `<save-frame-dir>/q_hat.csv`
     #[arg(long, default_value = "file")]
     pub tile_model: String,
+
+    /// moqsplat-view: client buffer limit in MB of decoded Gaussians (catalog row_bytes, 236 B, each; 1000 = 4.2 M).
+    /// 0 = no limit (default). Needs tile boxes in the catalog. Logs `<save-frame-dir>/{buffer,evictions}.csv`.
+    #[arg(long, default_value_t = 0.0)]
+    pub buffer_mb: f64,
+
+    /// moqsplat-view with --buffer-mb: which track goes first when full (buffer.rs): `lru` (tile out of view longest),
+    /// `lfu` (tile in view in fewest ticks), `predictive` (not in view now or within 1 s of the extrapolated path)
+    #[arg(long, default_value = "lru")]
+    pub buffer_policy: String,
+
+    /// moqsplat-view --delivery whole: link rate in Mbit/s the whole-tile request budget assumes (the true cap)
+    #[arg(long, default_value_t = 0.0)]
+    pub known_mbps: f64,
 }
