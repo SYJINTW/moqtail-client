@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cache_stats;
 mod client;
 mod client_manager;
 mod config;
@@ -94,7 +95,25 @@ impl Server {
   }
 
   pub async fn start(&mut self) -> Result<()> {
-    let endpoint = self.app_config.build_quic_endpoint().await?;
+    let endpoint = self.app_config.build_quic_endpoint(self.app_config.port).await?;
+    if let Some(dir) = &self.app_config.cache_stats_dir {
+      cache_stats::start(dir);
+    }
+    // --extra-ports: more listeners into the same relay state (cache, tracks); no graceful drain on these
+    for &port in &self.app_config.extra_ports {
+      let extra = self.app_config.build_quic_endpoint(port).await?;
+      let server = self.clone();
+      tokio::spawn(async move {
+        while let Some(incoming) = extra.accept().await {
+          let server = server.clone();
+          tokio::spawn(async move {
+            if let Err(e) = Self::accept_incoming(incoming, server, port).await {
+              error!("Error occurred in a session on port {}: {:?}", port, e);
+            }
+          });
+        }
+      });
+    }
 
     info!(
       "{} is running -- WebTransport clients: https://{}:{}  Raw QUIC clients: moqt://{}:{}",
@@ -148,8 +167,9 @@ impl Server {
             break;
           };
           let server = self.clone();
+          let port = self.app_config.port;
           tokio::spawn(async move {
-            match Self::accept_incoming(incoming, server).await {
+            match Self::accept_incoming(incoming, server, port).await {
               Ok(_) => {
                 info!("New session: {}", id);
               }
@@ -194,7 +214,7 @@ impl Server {
   /// `h3` is routed to the existing WebTransport path, any MOQT version string
   /// (e.g. `moqt-18`) is routed to the raw-QUIC path. Both share the same UDP
   /// socket/port; see `AppConfig::build_quic_endpoint` for the listener setup.
-  async fn accept_incoming(incoming: quinn::Incoming, server: Server) -> Result<()> {
+  async fn accept_incoming(incoming: quinn::Incoming, server: Server, port: u16) -> Result<()> {
     let remote_addr = incoming.remote_address();
     let mut connecting = incoming.accept()?;
 
@@ -208,7 +228,7 @@ impl Server {
       Some(b"h3") => {
         debug!(remote = %remote_addr, "demuxed incoming QUIC connection as WebTransport (h3)");
         let session_request = IncomingSessionFuture::with_quic_connecting(connecting).await?;
-        Session::accept_webtransport(session_request, server)
+        Session::accept_webtransport(session_request, server, port)
           .await
           .map(|_| ())
       }
@@ -219,7 +239,7 @@ impl Server {
           "demuxed incoming QUIC connection as raw QUIC"
         );
         let connection = connecting.await?;
-        Session::accept_quic(connection, server).await.map(|_| ())
+        Session::accept_quic(connection, server, port).await.map(|_| ())
       }
       None => {
         warn!(

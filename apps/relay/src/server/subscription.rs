@@ -312,6 +312,8 @@ pub struct Subscription {
   /// Used to open a QUIC send stream for a new mid-group subscriber with the exact
   /// original header rather than a synthesized one.
   active_subgroup_headers: ActiveSubgroupHeaderMap,
+  /// True while the join replays the cache: objects written then count as cache hits (`cache_stats`)
+  replaying_cache: Arc<AtomicBool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -347,6 +349,7 @@ impl Subscription {
       check_switch_context_on_next_object: Arc::new(AtomicBool::new(false)),
       pending_header: Arc::new(Mutex::new(None)),
       active_subgroup_headers,
+      replaying_cache: Arc::new(AtomicBool::new(false)),
     }
   }
 
@@ -394,6 +397,7 @@ impl Subscription {
       st.last_received_object_location = Some(largest);
     }
 
+    crate::server::cache_stats::track(relay_track_id, sub.full_track_name.to_string());
     let mut instance = sub.clone();
 
     tokio::spawn(async move {
@@ -428,6 +432,7 @@ impl Subscription {
                 let mut last_stream_id: Option<StreamId> = None;
 
                 let mut cache_served_count: u64 = 0;  // <-- 新增計數器
+                instance.replaying_cache.store(true, Ordering::Relaxed);
 
                 loop {
                   match object_receiver.recv().await {
@@ -514,6 +519,7 @@ impl Subscription {
                     }
                   }
                 }
+                instance.replaying_cache.store(false, Ordering::Relaxed);
                 info!(
                     "[DATA-SOURCE] connection_id={} relay_track_id={} FINISHED cache catch-up: served {} objects FROM CACHE",
                     instance.client_connection_id, relay_track_id, cache_served_count
@@ -1324,6 +1330,7 @@ impl Subscription {
       );
       */
 
+      let n_bytes = object_bytes.len();
       self
         .subscriber
         .write_stream_object(
@@ -1333,6 +1340,14 @@ impl Subscription {
           Some(send_stream.clone()),
         )
         .await
+        .map(|()| {
+          crate::server::cache_stats::sent(
+            self.client_connection_id,
+            self.relay_track_id,
+            self.replaying_cache.load(Ordering::Relaxed),
+            n_bytes,
+          )
+        })
         .map_err(|open_stream_err| {
           error!(
             "Error writing object to stream for subscriber={} relay_track_id={}, error: {:?}",
