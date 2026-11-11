@@ -337,6 +337,7 @@ impl Track {
     header_info: Option<&HeaderInfo>,
   ) -> Result<(), anyhow::Error> {
     let _ingest = self.ingest_lock.lock().await;
+    crate::server::cache_stats::upstream(self.relay_track_id, object.payload.as_ref().map_or(0, |b| b.len()));
     info!(
       "[DATA-SOURCE] relay_track_id={} LIVE object arriving: location={:?} — will broadcast to all current subscribers",
       self.relay_track_id, object.location

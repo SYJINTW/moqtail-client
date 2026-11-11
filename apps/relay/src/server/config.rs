@@ -116,6 +116,14 @@ pub struct Cli {
   /// Timeout in seconds for upstream fetch responses
   #[arg(long, default_value_t = 10)]
   pub upstream_fetch_timeout_secs: u64,
+  /// More UDP ports this relay listens on, sharing one cache (comma separated), so a kernel shaper that matches the
+  /// relay's source port can cap each subscriber that connects to its own port separately.
+  #[arg(long, value_delimiter = ',')]
+  pub extra_ports: Vec<u16>,
+  /// Write the cache hit counts (objects sent from cache vs forwarded live, per connection and track; objects received
+  /// from upstream, per track) as CSV snapshots into this folder once a second.
+  #[arg(long)]
+  pub cache_stats_dir: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -143,6 +151,8 @@ pub struct AppConfig {
   pub redirect_uri: Option<String>,
   pub max_upstream_fetch_gaps: u64,
   pub upstream_fetch_timeout: Duration,
+  pub extra_ports: Vec<u16>,
+  pub cache_stats_dir: Option<String>,
 }
 
 impl AppConfig {
@@ -173,16 +183,18 @@ impl AppConfig {
         redirect_uri: cli.redirect_uri,
         max_upstream_fetch_gaps: cli.max_upstream_fetch_gaps,
         upstream_fetch_timeout: Duration::from_secs(cli.upstream_fetch_timeout_secs),
+        extra_ports: cli.extra_ports,
+        cache_stats_dir: cli.cache_stats_dir,
       }
     })
   }
 
-  /// Builds the relay's single QUIC listener. WebTransport and raw-QUIC clients share
+  /// Builds one QUIC listener on `port` (the relay's `--port`, or one of `--extra-ports`). WebTransport and raw-QUIC clients share
   /// this one UDP socket/port: the TLS config offers ALPN for both `h3` (WebTransport,
   /// added by `build_default_tls_config`) and the MOQT versions (raw QUIC), and the
   /// accept loop in `Server::start` demultiplexes by the negotiated protocol before
   /// handing the connection to either path. See `Server::start` for the demux.
-  pub async fn build_quic_endpoint(&self) -> Result<quinn::Endpoint> {
+  pub async fn build_quic_endpoint(&self, port: u16) -> Result<quinn::Endpoint> {
     let identity = match Identity::load_pemfiles(&self.cert_file, &self.key_file).await {
       Ok(identity) => identity,
       Err(e) => {
@@ -215,7 +227,7 @@ impl AppConfig {
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto_config));
     server_config.transport_config(Arc::new(transport_config));
 
-    let socket = bind_dual_stack_udp_socket(self.port)?;
+    let socket = bind_dual_stack_udp_socket(port)?;
     let runtime = quinn::default_runtime()
       .ok_or_else(|| anyhow::anyhow!("no async runtime found for QUIC endpoint"))?;
     let endpoint = quinn::Endpoint::new(

@@ -67,6 +67,7 @@ impl Session {
   pub async fn accept_webtransport(
     session_request: SessionRequest,
     server: Server,
+    port: u16,
   ) -> Result<Session> {
     let remote_addr = session_request.remote_address();
     let origin = session_request.origin();
@@ -117,20 +118,20 @@ impl Session {
         .accept_with_headers(response_headers)
         .await?,
     );
-    Self::start(connection, server).await
+    Self::start(connection, server, port).await
   }
 
   /// Accepts a connection that the relay's ALPN demux (see `Server::accept_incoming`)
   /// has already identified as raw QUIC (negotiated ALPN is a MOQT version string).
   /// Raw QUIC has no headers/path/origin and the version was already pinned by ALPN
   /// during the demux, so there's nothing WebTransport-specific to do here.
-  pub async fn accept_quic(connection: quinn::Connection, server: Server) -> Result<Session> {
-    Self::start(TransportConnection::Quic(connection), server).await
+  pub async fn accept_quic(connection: quinn::Connection, server: Server, port: u16) -> Result<Session> {
+    Self::start(TransportConnection::Quic(connection), server, port).await
   }
 
   /// Shared session bootstrap once a connection has been accepted by either transport:
   /// build the `SessionContext` and spawn the long-lived control-stream/close-watcher tasks.
-  async fn start(connection: TransportConnection, server: Server) -> Result<Session> {
+  async fn start(connection: TransportConnection, server: Server, port: u16) -> Result<Session> {
     let client_manager = server.client_manager.clone();
     let track_manager = server.track_manager.clone();
     let server_config = server.app_config;
@@ -161,6 +162,7 @@ impl Session {
       context.transport_kind,
       context.connection.remote_address()
     );
+    crate::server::cache_stats::connection(context.connection_id, port, context.connection.remote_address());
 
     tokio::spawn(Self::handle_connection_close(context.clone()));
     tokio::spawn(Self::accept_control_stream(context.clone()));
@@ -949,6 +951,7 @@ impl Session {
 
           if is_fetch {
             if let Ok(fetch_object) = object.clone().try_into_fetch() {
+              crate::server::cache_stats::upstream(track.relay_track_id, object.payload.as_ref().map_or(0, |b| b.len()));
               track.cache.add_object(fetch_object).await;
             }
           } else if let Err(e) = track
