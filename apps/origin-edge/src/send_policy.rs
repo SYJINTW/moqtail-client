@@ -1,4 +1,4 @@
-//! Send policy (`--send-policy`): per track, how the publisher sends it. Select with `--send-policy`.
+//! Send policy (`--send-policy`): per track, how the publisher sends it.
 //!
 //! Levers the publisher has today:
 //! - `publisher_priority` in the subgroup header. The relay orders its relay → client streams by
@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
+use crate::cli::SendPolicyKind;
 
 pub struct SendPlan {
     pub publisher_priority: u8,
@@ -29,7 +30,7 @@ pub struct SendPlan {
 /// QUIC stream priority alone does not order a cold start: every send task keeps writing, the
 /// connection send buffer stays full of all streams' data, and they all progress together
 /// (observed: 53 MB house tile at priority 0 still took 11 s among 74 base layers).
-/// ponytail: a large low-priority send holds its slot to the end (no preemption); add per-object
+/// A large low-priority send holds its slot to the end (no preemption); add per-object
 /// gating if that matters.
 pub struct SendGate {
     state: Mutex<GateState>,
@@ -109,12 +110,11 @@ pub trait SendPolicy: Send + Sync {
     fn plan(&self, track: &str, subscriber_priority: Option<u8>) -> SendPlan;
 }
 
-pub fn from_name(name: &str, publisher_priority: u8) -> Box<dyn SendPolicy> {
-    match name {
-        "all_at_once" => Box::new(AllAtOnce { publisher_priority }),
-        "in_order" => Box::new(InOrder { publisher_priority }),
-        "base_first" => Box::new(BaseFirst),
-        other => panic!("unknown --send-policy {other} (all_at_once | in_order | base_first)"),
+pub fn from_kind(kind: SendPolicyKind, publisher_priority: u8) -> Box<dyn SendPolicy> {
+    match kind {
+        SendPolicyKind::AllAtOnce => Box::new(AllAtOnce { publisher_priority }),
+        SendPolicyKind::InOrder => Box::new(InOrder { publisher_priority }),
+        SendPolicyKind::BaseFirst => Box::new(BaseFirst),
     }
 }
 

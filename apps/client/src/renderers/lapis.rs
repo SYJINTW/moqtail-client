@@ -15,7 +15,6 @@
 use super::{RendererBackend, warn_unexpected_chunk};
 use crate::scene_model::SceneChunk;
 
-// C++ FFI 函式宣告 (LapisGS)
 unsafe extern "C" {
     fn lapisgs_init_gpu_memory(max_points: usize, floats_per_point: usize);
     fn lapisgs_update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize, resolution: f32);
@@ -34,9 +33,6 @@ unsafe extern "C" {
     fn lapisgs_free_gpu_memory();
 }
 
-// =========================================================
-// 實作 LapisGS 包裝
-// =========================================================
 pub struct LapisRasterizer;
 impl RendererBackend for LapisRasterizer {
     fn init(&mut self, max_points: usize, floats_per_point: usize) {

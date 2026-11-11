@@ -71,7 +71,6 @@ pub async fn run(moq: MoqConnection, config: FetchConfig) -> Result<()> {
 
   let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
 
-  // Send Fetch request
   let request_id = 0u64;
   let ns = Tuple::from_utf8_path(&config.namespace);
   let standalone_fetch_props = StandaloneFetchProps {
@@ -103,15 +102,10 @@ pub async fn run(moq: MoqConnection, config: FetchConfig) -> Result<()> {
     .await
     .insert(request_id, FetchRequest::new(request_id, 1, fetch, 0));
 
-  // Listen for incoming streams with fetch response
   let conn = connection.clone();
   let pending_fetches_clone = pending_fetches.clone();
 
-  // If cancel_after is set, create a oneshot channel to signal the main task
-  // cancel_after is the number of objects to receive before sending FETCH_CANCEL
-  // make sure that there is a publisher sending enough objects to trigger the cancellation
-  // in a reasonable time frame otherwise you may get Track Does Not Exist error or
-  // not enough objects received before the test ends
+  // cancel_after: send FETCH_CANCEL after this many objects; the publisher must send at least that many.
   let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel::<FetchReceiveSignal>();
 
   let cancel_after = config.cancel_after;
@@ -137,7 +131,6 @@ pub async fn run(moq: MoqConnection, config: FetchConfig) -> Result<()> {
                 total_objects += 1;
                 handler = next_handler;
 
-                // Signal cancellation if threshold reached
                 if cancel_after > 0 && total_objects >= cancel_after {
                   info!("Received {} objects, signaling FETCH_CANCEL", total_objects);
                   let _ = signal_tx.send(FetchReceiveSignal::CancelAfter);
@@ -203,7 +196,6 @@ pub async fn run(moq: MoqConnection, config: FetchConfig) -> Result<()> {
     request_stream.reset_and_stop(StreamResetCode::Cancelled.to_u64());
   }
 
-  // Wait for fetch data to arrive
   if cancel_after > 0 {
     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
   }

@@ -7,6 +7,9 @@
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
 //! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, then the rows: count x row
 //! bytes (codec raw) or one SPZ blob of the batch's Gaussians (codec spz; self-contained, positions stay raw).
+//! Pose track objects (`client -c vcuts-view`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
+//! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate). `--predict-horizon-s`: the selector gets
+//! the viewport predictor's pose (libs/predictors, fed every pose object) instead of the latest one.
 //! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
 
 use crate::connection::MoqConnection;
@@ -26,6 +29,7 @@ use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
+use predictors::viewport::{ErrorLog, PosePredictor};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::Arc;
@@ -64,6 +68,8 @@ pub struct EdgeConfig {
   pub codec: Codec,
   pub log_dir: String,
   pub prefetch_all: bool,
+  pub predict_horizon_s: f64,
+  pub client_bw: bool,
 }
 
 const PUB_PRIO: u8 = 128;
@@ -206,13 +212,21 @@ fn ply_vertex_count(header: &[u8]) -> Option<usize> {
   s.lines().find_map(|l| l.strip_prefix("element vertex ")?.trim().parse().ok())
 }
 
-/// Latest pose of one subscriber: t_client f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64 (88 B).
+/// Latest pose of one subscriber: t_client f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, bandwidth estimate f64.
 #[derive(Clone, Copy)]
 struct Pose {
   t: f64,
   c2w: [f32; 16],
   fov_x: f32,
   bytes_rx: u64,
+  /// client bandwidth estimate, bytes/s (0 = none)
+  bw_est: f64,
+  /// when it arrived here
+  rx_at: Instant,
+}
+
+fn c2w_rows(c: &[f32; 16]) -> [[f32; 4]; 4] {
+  std::array::from_fn(|i| std::array::from_fn(|j| c[4 * i + j]))
 }
 
 fn parse_pose(p: &[u8]) -> Option<Pose> {
@@ -229,6 +243,8 @@ fn parse_pose(p: &[u8]) -> Option<Pose> {
     c2w,
     fov_x: f(76),
     bytes_rx: u64::from_le_bytes(p[80..88].try_into().unwrap()),
+    bw_est: p.get(88..96).map_or(0.0, |b| f64::from_le_bytes(b.try_into().unwrap())),
+    rx_at: Instant::now(),
   })
 }
 
@@ -349,9 +365,31 @@ async fn session(
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
   let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
   let (pose_tx, pose_w) = watch::channel::<Option<Pose>>(None);
+  // viewport predictor fed with every pose; its predictions scored once the pose of their target time arrives
+  let predict = cfg.predict_horizon_s > 0.0;
+  let pred = Arc::new(std::sync::Mutex::new((PosePredictor::new(), ErrorLog::new())));
+  let mut err_log = if predict {
+    let mut f = std::fs::File::create(format!("{}/pose_error_{}.csv", cfg.log_dir, sid))?;
+    writeln!(f, "t_made,t_target,t_true,pos_err,ang_err_deg")?;
+    Some(f)
+  } else {
+    None
+  };
+  let pred_c = pred.clone();
   tokio::spawn(async move {
     while let Some(p) = pose_rx.recv().await {
       if let Some(p) = parse_pose(&p) {
+        if let Some(f) = &mut err_log {
+          let c = c2w_rows(&p.c2w);
+          let rows = {
+            let mut g = pred_c.lock().unwrap();
+            g.0.push(p.t, &c);
+            g.1.observe(p.t, &c)
+          };
+          for r in rows {
+            let _ = writeln!(f, "{:.4},{:.4},{:.4},{:.5},{:.4}", r.t_made, r.t_target, r.t_true, r.pos_err, r.ang_err_deg);
+          }
+        }
         let _ = pose_tx.send(Some(p));
       }
     }
@@ -381,15 +419,29 @@ async fn session(
       return Ok(());
     }
     let ts = Instant::now();
-    let mut req = Vec::with_capacity(96);
+    let mut c2w = pose.c2w;
+    if predict {
+      // the viewer's time now (client clock of its latest pose + time since it arrived), plus the horizon
+      let now_c = pose.t + pose.rx_at.elapsed().as_secs_f64();
+      let target = now_c + cfg.predict_horizon_s;
+      let mut g = pred.lock().unwrap();
+      if let Some(p) = g.0.predict(target) {
+        g.1.predicted(now_c, target, p);
+        c2w = std::array::from_fn(|k| p[k / 4][k % 4]);
+      }
+    }
+    let mut req = Vec::with_capacity(104);
     req.extend_from_slice(&sid_num.to_le_bytes());
     req.extend_from_slice(&pose.t.to_le_bytes());
     req.extend_from_slice(&pose.bytes_rx.to_le_bytes());
-    for v in pose.c2w {
+    for v in c2w {
       req.extend_from_slice(&v.to_le_bytes());
     }
     req.extend_from_slice(&pose.fov_x.to_le_bytes());
     req.extend_from_slice(&last_coded_bytes.to_le_bytes());
+    if cfg.client_bw {
+      req.extend_from_slice(&pose.bw_est.to_le_bytes()); // 104 B request: the selector runs with --client-bw
+    }
     sched.write_all(&req).await?;
     last_coded_bytes = 0; // reported once
     let n = sched.read_u32_le().await? as usize;

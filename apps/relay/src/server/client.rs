@@ -220,8 +220,10 @@ impl MOQTClient {
     let cfg = crate::server::config::AppConfig::load();
     let kbps = cfg.write_kbps_limit;
     let nth = CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let rate_limiter = if kbps > 0 && nth >= cfg.write_kbps_exempt_first {
-      Some(Arc::new(std::sync::Mutex::new(TokenBucket::new(kbps))))
+    let from_client = cfg.pace_from_client > 0.0;
+    let rate_limiter = if (kbps > 0 || from_client) && nth >= cfg.write_kbps_exempt_first {
+      // pacing from the client's estimate: unpaced (10 Gbit/s) until its first report, so that report measures the link
+      Some(Arc::new(std::sync::Mutex::new(TokenBucket::new(if kbps > 0 { kbps } else { 10_000_000 }))))
     } else {
       None
     };
@@ -253,6 +255,22 @@ impl MOQTClient {
       rate_limiter,
       stream_priorities: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
+  }
+
+  /// `--pace-from-client`: pace this connection at that factor x `est` (bytes/s, the client's bandwidth estimate).
+  /// Returns the new rate in bytes/s, None if the connection is not paced (exempt) or the flag is off.
+  pub(crate) fn pace_from_estimate(&self, est: f64) -> Option<f64> {
+    let f = crate::server::config::AppConfig::load().pace_from_client;
+    let rl = self.rate_limiter.as_ref().filter(|_| f > 0.0 && est.is_finite() && est > 0.0)?;
+    let mut b = rl.lock().unwrap();
+    let now = Instant::now();
+    let elapsed = now.duration_since(b.last_refill).as_secs_f64(); // credit the time so far at the old rate
+    b.tokens = (b.tokens + elapsed * b.rate_bytes_per_sec).min(b.rate_bytes_per_sec * BURST_S);
+    b.last_refill = now;
+    b.rate_bytes_per_sec = f * est;
+    b.tokens = b.tokens.min(b.rate_bytes_per_sec * BURST_S);
+    b.changed.notify_waiters();
+    Some(b.rate_bytes_per_sec)
   }
 
   pub(crate) async fn add_announced_track_namespace(&self, track_namespace: Tuple) {

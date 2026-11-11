@@ -68,7 +68,7 @@ pub struct PublishConfig {
 
 pub struct PublishNamespaceConfig {
     pub namespace: String,
-    pub send_policy: String,
+    pub send_policy: crate::cli::SendPolicyKind,
     pub delivery_mode: DeliveryMode,
     pub group_count: u64,
     pub interval: u64,
@@ -117,8 +117,8 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
     // Step 2: the relay forwards each SUBSCRIBE on its own bidirectional request
     // stream. Accept those streams and answer SUBSCRIBE on the same stream.
     let track_alias_counter = Arc::new(std::sync::atomic::AtomicU64::new(1));
-    let send_policy: Arc<dyn SendPolicy> = Arc::from(send_policy::from_name(&config.send_policy, config.publisher_priority));
-    let send_gate = send_policy::SendGate::new(4); // ponytail: 4 concurrent track sends when a policy sets priorities
+    let send_policy: Arc<dyn SendPolicy> = Arc::from(send_policy::from_kind(config.send_policy, config.publisher_priority));
+    let send_gate = send_policy::SendGate::new(4); // 4 concurrent track sends when a policy sets priorities
 
     info!(
         "Waiting for Subscribe request streams on namespace '{}'...",

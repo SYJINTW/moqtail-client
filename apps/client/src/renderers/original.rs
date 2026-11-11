@@ -15,7 +15,6 @@
 use super::{RendererBackend, warn_unexpected_chunk};
 use crate::scene_model::SceneChunk;
 
-// C++ FFI 函式宣告 (Original 3DGS)
 unsafe extern "C" {
     fn orig_init_gpu_memory(max_points: usize, floats_per_point: usize);
     fn orig_update_gaussians_on_gpu(host_new_data: *const f32, new_points: usize, floats_per_point: usize);
@@ -34,9 +33,6 @@ unsafe extern "C" {
     fn orig_free_gpu_memory();
 }
 
-// =========================================================
-// 實作 Original 3DGS 包裝
-// =========================================================
 pub struct OriginalRasterizer;
 impl RendererBackend for OriginalRasterizer {
     fn init(&mut self, max_points: usize, floats_per_point: usize) {

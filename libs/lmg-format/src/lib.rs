@@ -104,7 +104,7 @@ fn need<'a>(m: &'a HashMap<String, String>, k: &str) -> Result<&'a String, Strin
 }
 
 impl Bundle {
-    /// 只解析 safetensors bytes，不碰硬碟。streaming 場景用這個。
+    /// Parses safetensors bytes only, no disk access (streaming).
     pub fn from_bytes(raw: &[u8]) -> Result<Bundle, String> {
         let st = SafeTensors::deserialize(raw).map_err(|e| e.to_string())?;
         let (_, header) = SafeTensors::read_metadata(raw).map_err(|e| e.to_string())?;
@@ -157,7 +157,7 @@ impl Bundle {
         })
     }
 
-    /// 從目錄讀取 scene.safetensors，內部改呼叫 from_bytes。
+    /// Reads scene.safetensors from a directory, via from_bytes.
     pub fn open(dir: &Path) -> Result<Bundle, String> {
         let params = dir.join(PARAMS_NAME);
         let raw = std::fs::read(&params).map_err(|e| format!("{}: {}", params.display(), e))?;

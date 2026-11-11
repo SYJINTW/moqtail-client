@@ -12,16 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// =========================================================
-// Renderer Backend：把上傳到 GPU / 畫面渲染的邏輯統一成一個 Trait。
+// Renderer backends behind one trait for GPU upload and rendering.
 //
-// 要新增一個渲染後端，照這個步驟：
-//   1. 在 renderers/ 底下新增一個檔案（例如 my_backend.rs），實作 RendererBackend trait
-//   2. 在這個檔案上面 `mod my_backend;`
-//   3. 在 crate::models::RasterizerType 加一個對應的 variant
-//   4. 在 create_renderer() 裡加一個 match arm
-// 不需要碰 subscriber::run() 裡任何其他的 orchestration 邏輯。
-// =========================================================
+// To add a backend: add a file in renderers/, declare it with `mod`, add a variant to crate::models::RasterizerType
+// and a match arm in create_renderer().
 
 mod original;
 mod lapis;
@@ -39,31 +33,28 @@ use tracing::{error, info};
 
 pub trait RendererBackend: Send + Sync {
     fn init(&mut self, max_points: usize, floats_per_point: usize);
-    /// 把新收到的一塊場景資料上傳到 GPU
+    /// Uploads a received scene chunk to the GPU
     fn upload(&mut self, chunk: SceneChunk);
     fn render(
         &self,
-        // Rendering views
         frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, width: i32, height: i32,
-        // User traces
         view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], cam_pos: &[f32; 3],
         tan_fovx: f32, tan_fovy: f32
     );
     fn free(&mut self);
-    /// 這個後端的 render() 會不會填 depth_out (目前只有 Mesh 會)
+    /// Whether render() fills depth_out (only Mesh does)
     fn produces_depth(&self) -> bool { false }
 }
 
-/// 3DGS 家族共用：收到 Mesh 資料代表 Metadata 的 rasterizer 與 layer format 對不起來
+/// Shared by the 3DGS backends: a Mesh chunk means the metadata's rasterizer and layer format disagree
 fn warn_unexpected_chunk(backend: &str, chunk: &SceneChunk) {
     if let SceneChunk::Mesh { .. } = chunk {
         error!("[Render] {} 後端收到 Mesh 資料，請檢查 Metadata 的 rasterizer.backend 與 layer.format 是否一致。", backend);
     }
 }
 
-/// 依設定檔宣告的 rasterizer 種類，建立對應的渲染後端。
-/// 這是唯一需要知道所有後端存在的地方——render thread 拿到 `Box<dyn RendererBackend>`
-/// 之後，接下來完全透過 trait 呼叫，不必再知道實際是哪一種後端。
+/// Creates the backend for the rasterizer type declared in the metadata.
+/// The only place that knows every backend; the render thread uses the trait afterwards.
 pub fn create_renderer(rasterizer_type: RasterizerType, width: u32, height: u32) -> Option<Box<dyn RendererBackend>> {
     match rasterizer_type {
         RasterizerType::Gaussian => {

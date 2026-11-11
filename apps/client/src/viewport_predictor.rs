@@ -1,21 +1,18 @@
-//! Viewport 預測器：吃一段歷史軌跡，吐出未來一段時間的預測軌跡。
-//! `ViewportPredictor` 是 trait，方便之後替換不同的預測演算法；
-//! `LinearExtrapolationPredictor` 是 baseline。
+//! Viewport predictor: takes a history of viewports, returns the predicted trajectory.
+//! `LinearExtrapolationPredictor` is the baseline.
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportSample {
-    /// 相機在世界座標的位置 (不是 view_matrix 的平移分量，見 camera_math.rs 的說明)。
+    /// Camera position in world coordinates (not the view_matrix translation; see camera_math.rs).
     pub position: [f32; 3],
-    /// 朝向，四元數 (w, x, y, z)，跟 camera_math::view_matrix_to_quat 回傳的格式一致。
+    /// Orientation quaternion (w, x, y, z), as camera_math::view_matrix_to_quat returns it.
     pub rotation: [f32; 4],
     pub timestamp_ms: f64,
 }
 
-/// 任何 viewport predictor 都要實作這個 trait。
-/// history 依時間由舊到新排序。
-/// 回傳從「現在」起、每隔 step_ms、一路到 horizon_ms 為止的一系列預測 viewport
-/// (不含 history 裡最後一筆本身)。用軌跡而不是單點，是因為資料不會馬上到——
-/// 決策視窗評估的是「這段時間內」使用者可能看到哪些 tile，不是只看終點那一瞬間。
+/// Implemented by every viewport predictor. `history` is ordered oldest to newest.
+/// Returns predicted viewports every `step_ms` from now up to `horizon_ms` (excluding the last history sample).
+/// A trajectory, not a point: data arrives late, so the decision window covers what the user may see in the meantime.
 pub trait ViewportPredictor: Send + Sync {
     fn predict_trajectory(
         &self,
@@ -25,8 +22,8 @@ pub trait ViewportPredictor: Send + Sync {
     ) -> Vec<ViewportSample>;
 }
 
-/// Baseline：用最近 window_size 筆樣本算線性速度，外插整條軌跡。
-/// 旋轉部分用最近兩筆做 slerp，同樣的 t 往外插。
+/// Baseline: linear velocity over the last `window_size` samples, extrapolated along the trajectory;
+/// rotation slerps the last two samples, extrapolated with the same t.
 pub struct LinearExtrapolationPredictor {
     pub window_size: usize,
 }
@@ -61,7 +58,7 @@ impl ViewportPredictor for LinearExtrapolationPredictor {
         }
 
         if n == 1 {
-            // 只有一筆樣本，沒有速度可以估，整條軌跡都停在原地。
+            // One sample: no velocity, the whole trajectory stays put.
             return steps
                 .into_iter()
                 .map(|dt| ViewportSample { timestamp_ms: last.timestamp_ms + dt, ..last })
@@ -90,7 +87,7 @@ impl ViewportPredictor for LinearExtrapolationPredictor {
                     last.position[1] + vel[1] * dt as f32,
                     last.position[2] + vel[2] * dt as f32,
                 ];
-                let t_slerp = 1.0 + (dt / step_dt) as f32; // t>1 代表往外插
+                let t_slerp = 1.0 + (dt / step_dt) as f32; // t>1 extrapolates
                 let rotation = slerp(prev.rotation, last.rotation, t_slerp);
                 ViewportSample { position, rotation, timestamp_ms: last.timestamp_ms + dt }
             })
@@ -107,7 +104,7 @@ fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
     [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
 }
 
-/// 允許 t 超過 [0,1] 做外插；t=0 回傳 a，t=1 回傳 b。
+/// t outside [0,1] extrapolates; t=0 returns a, t=1 returns b.
 fn slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     let mut b = b;
     let mut cos_theta = quat_dot(a, b);
@@ -156,7 +153,7 @@ mod tests {
             ViewportSample { position: [1.0, 0.0, 0.0], rotation: [1.0, 0.0, 0.0, 0.0], timestamp_ms: 100.0 },
             ViewportSample { position: [2.0, 0.0, 0.0], rotation: [1.0, 0.0, 0.0, 0.0], timestamp_ms: 200.0 },
         ];
-        // 速度是 1 unit / 100ms，預測 200ms 後應該在 x=4
+        // velocity is 1 unit / 100 ms, so x=4 after 200 ms
         let traj = p.predict_trajectory(&history, 200.0, 200.0);
         assert_eq!(traj.len(), 1);
         assert!((traj[0].position[0] - 4.0).abs() < 1e-4, "got {:?}", traj[0].position);

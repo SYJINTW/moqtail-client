@@ -1,16 +1,16 @@
-//! MoQSplat subscriber (`-c moqsplat-view`), the paper's Section III prototype (arXiv 2609.18624), on moqtail.
-//! No rendering: logs every object that arrives; quality is rendered offline (`GS-MOQT/edge/eval_quality.py`).
+//! Subscriber for catalog tracks (`-c moqsplat-view`): MoQSplat's priority loop, or tile priorities from a file or the
+//! client tile quality model. No rendering: logs every arriving object; quality is rendered offline.
 //!
-//! - catalog (`--catalog`, data/<scene>_moqsplat/catalog.json): one track `tile_g_0_0_L` per (Group g, Subgroup L)
-//! - every `--loop-ms` (paper: 100 ms) at the current trace pose, per Group:
-//!   ΔP = W_d · max(0, 1 − min(D, D_max) / D_max) + W_a · max(0, cos θ)          (paper Eq. 1)
-//!   D = distance camera → Group centroid, θ = angle between view direction and the direction to the centroid.
-//!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (MoQ: 0 = most urgent).
-//!   MISSING Subgroup → SUBSCRIBE with that priority; DOWNLOADING → REQUEST_UPDATE (SUBSCRIBE_UPDATE) when it changed;
-//!   CACHED (all bytes in) → nothing. One Track covers the scene, so the Track-in-viewport test always passes.
+//! - catalog (`--catalog`): one track `tile_g_0_0_L` per (group g, layer L)
+//! - every `--loop-ms`, per group, at the current pose (MoQSplat Eq. 1):
+//!   ΔP = W_d · max(0, 1 − min(D, D_max) / D_max) + W_a · max(0, cos θ)
+//!   D = distance camera → group centroid, θ = angle between view direction and the direction to the centroid.
+//!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
+//! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
-//! - writes `<out>/arrivals.csv` (t_s, track_alias, object, bytes) and `<out>/tracks.csv` (track, name, alias)
+//! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv` to `--save-frame-dir`
 
+use crate::cli::{BwEstimator, Delivery, TileModelSource};
 use crate::connection::MoqConnection;
 use crate::nerf_trace::NeRfDatasetJson;
 use crate::tile_model::{Plan, TileModel};
@@ -45,23 +45,22 @@ pub struct MoqsplatConfig {
   pub w_a: f64,
   pub d_max: f64,
   pub priorities: String,
-  pub delivery: String,
+  pub delivery: Delivery,
   pub window: usize,
   pub max_subscribed: usize,
   pub ramp_start: usize,
   pub ramp_step: usize,
-  /// `file` = q̂ / priorities / orders from --priorities; `online` = tile quality model on the client from its pose
-  /// every tick (tile_model.rs, `<catalog dir>/tile_model_online.json`), logged to `<out>/q_hat.csv`
-  pub tile_model: String,
+  pub tile_model: TileModelSource,
+  pub bw_estimator: BwEstimator,
+  pub predict_horizon_s: f64,
 }
 
-/// Per-frame tile priorities and the layer (one order of the tile) to take, computed on the client side from its pose
-/// and the catalog (`data/make_tile_orders.py`).
+/// Per-frame tile priorities and the layer (one order of the tile) to take (`data/make_tile_orders.py`).
 #[derive(Deserialize)]
 struct Priorities {
   prio: Vec<Vec<u8>>,
   dir: Vec<Vec<usize>>,
-  /// q̂_k per frame and tile (ML tile model at the true pose); needed by --delivery share / window
+  /// q̂_k per frame and tile; needed by --delivery share / window
   #[serde(default)]
   q: Vec<Vec<f64>>,
 }
@@ -79,15 +78,14 @@ struct Catalog {
   row_bytes: u64,
   header_bytes: Vec<u64>,
   index_offsets: Vec<u64>,
-  /// Gaussians per MoQ object and, per track, the weight of each object and of the whole track (make_tile_orders.py)
   #[serde(default)]
   gaussians_per_object: u64,
+  /// Per track: the weight of each object and of the whole track
   #[serde(default)]
   object_weight: Vec<Vec<f64>>,
   #[serde(default)]
   track_weight: Vec<f64>,
-  /// SPZ-coded dataset (data/spz_encode_dataset.py): bytes per track, and per track the cumulative bytes at the end of
-  /// each object. Empty = rows sent raw.
+  /// SPZ-coded dataset: bytes per track, and per track the cumulative bytes at the end of each object. Empty = raw rows.
   #[serde(default)]
   coded_bytes: Vec<u64>,
   #[serde(default)]
@@ -103,7 +101,7 @@ impl Catalog {
     }
   }
 
-  /// Gaussians in object `obj` of track i, whose payload is `len` bytes (logged in arrivals.csv, so readers need not know the coding).
+  /// Gaussians in object `obj` of track i, whose payload is `len` bytes.
   fn rows_in_object(&self, i: usize, obj: u64, len: u64) -> u64 {
     if self.coded_bytes.get(i).is_some() {
       let total = self.index_offsets[i + 1] - self.index_offsets[i];
@@ -124,10 +122,10 @@ impl Catalog {
   }
 }
 
-/// MoQ priority per track for the --delivery variants (None = not requested now). `track[g]` = the track taken for
-/// tile g, `got[i]` = bytes received on track i, `asked[i]` = SUBSCRIBE sent.
+/// MoQ priority per track for --delivery (None = not requested now). `track[g]` = the track taken for tile g,
+/// `got[i]` = bytes received on track i, `asked[i]` = SUBSCRIBE sent.
 fn delivery_priorities(
-  mode: &str, window: usize, q: &[f64], cat: &Catalog, size: &[u64], track: &[usize], got: &[u64], asked: &[bool],
+  mode: Delivery, window: usize, q: &[f64], cat: &Catalog, size: &[u64], track: &[usize], got: &[u64], asked: &[bool],
 ) -> Vec<Option<u8>> {
   let n = cat.track_names.len();
   let mut out = vec![None; n];
@@ -141,7 +139,7 @@ fn delivery_priorities(
     }
   };
   match mode {
-    "share" | "weight" => {
+    Delivery::Share | Delivery::Weight => {
       let vals = open
         .iter()
         .map(|&i| {
@@ -149,12 +147,12 @@ fn delivery_priorities(
           let rows = cat.rows_received(i, got[i]);
           let ow = &cat.object_weight[i];
           let w = ow[((rows / cat.gaussians_per_object.max(1)) as usize).min(ow.len() - 1)];
-          (i, if mode == "share" { q[g] * w / cat.track_weight[i].max(1e-30) } else { w })
+          (i, if mode == Delivery::Share { q[g] * w / cat.track_weight[i].max(1e-30) } else { w })
         })
         .collect();
       rank_to_prio(vals, &mut out);
     }
-    "window" => {
+    Delivery::Window => {
       let busy = open.iter().filter(|&&i| asked[i]).count();
       let mut cand: Vec<(usize, f64)> =
         open.iter().filter(|&&i| !asked[i]).map(|&i| (i, q[i / cat.n_layers] / size[i] as f64)).collect();
@@ -166,7 +164,7 @@ fn delivery_priorities(
         out[i] = Some(128);
       }
     }
-    _ => unreachable!("--delivery {mode}"),
+    Delivery::Rank => unreachable!("rank needs no delivery priorities"),
   }
   out
 }
@@ -190,12 +188,17 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   let size: Vec<u64> = (0..n).map(|i| cat.track_bytes(i)).collect();
   let conn = moq.connection.clone();
   let t0 = Instant::now();
+  let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
+  let mut pose_src = crate::estimates::PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_horizon_s }, &cfg.out_dir)?;
 
-  // receive: every object of every track; bytes per alias decide CACHED
+  // receive: every object of every track
   let got: Arc<RwLock<HashMap<u64, u64>>> = Arc::new(RwLock::new(HashMap::new()));
   let total = Arc::new(AtomicU64::new(0));
   let csv = Arc::new(Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{}/arrivals.csv", cfg.out_dir))?)));
   writeln!(csv.lock().await, "t_s,track_alias,object,bytes,rows")?;
+  // send time of each answered SUBSCRIBE, on the arrivals.csv clock
+  let subs_csv = Arc::new(std::sync::Mutex::new(std::fs::File::create(format!("{}/subscribes.csv", cfg.out_dir))?));
+  writeln!(subs_csv.lock().unwrap(), "t_s,request_id,track_alias,track")?;
   let track_of: Arc<RwLock<HashMap<u64, usize>>> = Arc::new(RwLock::new(HashMap::new()));
   let (c, got_c, total_c, csv_c, track_of_c, cat_c) =
     (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), cat.clone());
@@ -225,13 +228,14 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     }
   });
 
-  // subscriptions: request stream kept open while subscribed; alias known from SUBSCRIBE_OK
-  // req id, alias, prio, REQUEST_UPDATE sender (a task per subscription owns its request stream and reads the replies,
-  // so the 100 ms loop never waits on them)
+  if let Some(k) = bw_kind {
+    crate::estimates::spawn_bandwidth_reporter(conn.clone(), total.clone(), k, &cfg.out_dir, t0)?;
+  }
+
+  // per track: request id, alias, priority, REQUEST_UPDATE sender (a task per subscription owns its request stream)
   let mut subs: Vec<Option<(u64, u64, u8, mpsc::UnboundedSender<RequestUpdate>)>> = (0..n).map(|_| None).collect();
   let mut next_req = 1u64;
-  // SUBSCRIBE_OK replies come back from per-subscription tasks, so the loop never waits on them: under a network cap a
-  // reply can sit ~1 s behind queued data at the relay, and waiting on each of ~150 in turn stalled the loop for 80 s
+  // SUBSCRIBE_OK replies arrive from per-subscription tasks: under a cap they queue behind data at the relay, so the loop must not wait
   let (stx, mut srx) = mpsc::unbounded_channel::<(usize, u64, u8, Result<(u64, ControlStreamHandler)>)>();
   let mut asked = vec![false; n]; // SUBSCRIBE sent
   let mut tracks_csv = std::fs::File::create(format!("{}/tracks.csv", cfg.out_dir))?;
@@ -243,20 +247,22 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     None => None,
   };
   let n_frames = trace.as_ref().map(|t| t.frames.len()).unwrap_or(1);
-  let online: Option<TileModel> = match cfg.tile_model.as_str() {
-    "online" if !cfg.guard => {
+  let online: Option<TileModel> = match cfg.tile_model {
+    TileModelSource::Online if !cfg.guard => {
       let spec = std::path::Path::new(&cfg.catalog).with_file_name("tile_model_online.json");
       let trace_path = cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("--tile-model online needs MOQ_TRACE_PATH"))?;
       Some(TileModel::load(&spec.to_string_lossy(), &cfg.catalog, trace_path)?)
     }
-    "online" | "file" => None,
-    m => anyhow::bail!("--tile-model {m}: file or online"),
+    TileModelSource::Online | TileModelSource::File => None,
   };
   let pri: Option<Priorities> = if cfg.priorities.is_empty() || cfg.guard || online.is_some() {
     None
   } else {
     Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
   };
+  if pose_src.predicting() && (pri.is_some() || trace.is_none()) {
+    anyhow::bail!("--predict-horizon-s needs a trace and --tile-model online or MoQSplat's Eq. 1: a --priorities file ranks at the true pose");
+  }
   let mut q_csv = match &online {
     Some(_) => {
       let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{}/q_hat.csv", cfg.out_dir))?);
@@ -265,7 +271,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     }
     None => None,
   };
-  let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, kept once subscribed
+  let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, fixed once subscribed
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
   let mut updates = 0u64;
   let mut ticks = 0usize;
@@ -274,14 +280,18 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     ticks += 1;
     let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
     let got_now = got.read().await.clone();
-    // this tick's per-tile q̂, priority and order: from the file at this frame, or computed now from the pose
+    let pose_now = match &trace {
+      Some(t) => Some(pose_src.at(&t.frames, cfg.fps, frame)?),
+      None => None,
+    };
     let plan: Option<Plan> = match (&pri, &online) {
       (Some(p), _) => {
         let f = frame.min(p.prio.len() - 1);
         Some(Plan { q: p.q.get(f.min(p.q.len().saturating_sub(1))).cloned().unwrap_or_default(), prio: p.prio[f].clone(), dir: p.dir[f.min(p.dir.len() - 1)].clone() })
       }
       (None, Some(m)) => {
-        let pl = m.plan(frame);
+        // the model reads the trace pose as f64
+        let pl = if pose_src.predicting() { m.plan_at(&pose_now.unwrap().map(|r| r.map(|v| v as f64))) } else { m.plan(frame) };
         if let Some(w) = &mut q_csv {
           let t = t0.elapsed().as_secs_f64();
           for g in 0..pl.q.len() {
@@ -292,14 +302,13 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       }
       _ => None,
     };
-    // --delivery share / weight / window: priorities for every tile's track from q̂_k and per-object weights
     let dprio: Option<Vec<Option<u8>>> = match &plan {
-      Some(p) if cfg.delivery != "rank" => {
+      Some(p) if cfg.delivery != Delivery::Rank => {
         let track: Vec<usize> =
           (0..cat.groups.len()).map(|g| g * cat.n_layers + chosen[g].unwrap_or(p.dir[g])).collect();
         let got_i: Vec<u64> =
           (0..n).map(|i| subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
-        Some(delivery_priorities(&cfg.delivery, cfg.window, &p.q, &cat, &size, &track, &got_i, &asked))
+        Some(delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &size, &track, &got_i, &asked))
       }
       _ => None,
     };
@@ -317,8 +326,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       });
       subs[i] = Some((req, alias, prio, utx)); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
     }
-    // limit on tracks subscribed and not complete: --max-subscribed, grown by --ramp-step per tick from --ramp-start;
-    // new SUBSCRIBEs go out in priority order (0 = most urgent) when a limit is set
+    // limit on tracks subscribed and not complete: --max-subscribed, ramped up from --ramp-start by --ramp-step per tick
     let mut cap = if cfg.max_subscribed == 0 { n } else { cfg.max_subscribed };
     if cfg.ramp_step > 0 {
       cap = cap.min(cfg.ramp_start.saturating_add(cfg.ramp_step.saturating_mul(ticks - 1)));
@@ -332,10 +340,8 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       cap.saturating_sub(open)
     };
     let mut order: Vec<usize> = (0..n).collect();
-    if slots != usize::MAX {
-      if let Some(p) = &plan {
-        order.sort_by_key(|&i| p.prio[i / cat.n_layers]);
-      }
+    if let Some(p) = &plan {
+      order.sort_by_key(|&i| p.prio[i / cat.n_layers]); // most urgent SUBSCRIBE first
     }
     for i in order {
       let (g, l) = (i / cat.n_layers, i % cat.n_layers);
@@ -354,7 +360,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           None => 255, // complete
         },
         (Some(p), _) => p.prio[g],
-        (None, Some(t)) => priority(&t.frames[frame].transform_matrix, &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
+        (None, Some(_)) => priority(pose_now.as_ref().unwrap(), &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
         (None, None) => 128,
       };
       match &mut subs[i] {
@@ -363,14 +369,13 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           chosen[g] = None; // over the limit: the direction is picked when it goes out
         }
         None => {
-          // MISSING → SUBSCRIBE
           if slots != usize::MAX {
             slots -= 1; // slots > 0 here
           }
           asked[i] = true;
           let req = next_req;
           next_req += 1;
-          // from the first object: the relay serves a late joiner the cached track (static content)
+          // from the first object: the relay serves a late joiner the cached track
           let sub = Subscribe::new_absolute_start(
             req,
             ns.clone(),
@@ -382,10 +387,12 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
               MessageParameter::new_forward(true),
             ],
           );
-          // the guard can start before the publisher has announced its namespace: retry for up to 60 s
+          // the guard can start before the publisher announced its namespace: retry for up to 60 s
           let (conn, stx, name, guard) = (conn.clone(), stx.clone(), cat.track_names[i].clone(), cfg.guard);
-          let track_of = track_of.clone();
+          let name_log = name.clone();
+          let (track_of, subs_csv) = (track_of.clone(), subs_csv.clone());
           tokio::spawn(async move {
+            let t_sub = t0.elapsed().as_secs_f64();
             let reply: Result<(u64, ControlStreamHandler)> = async {
               let mut tries = 0;
               loop {
@@ -405,12 +412,13 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
             .await;
             if let Ok((alias, _)) = &reply {
               track_of.write().await.insert(*alias, i); // before any data of this track is logged
+              let _ = writeln!(subs_csv.lock().unwrap(), "{:.6},{},{},{}", t_sub, req, alias, name_log);
             }
             let _ = stx.send((i, req, prio, reply));
           });
         }
         Some((req, alias, old, utx)) => {
-          // DOWNLOADING with a new ΔP → REQUEST_UPDATE on the subscription's request stream; CACHED → nothing
+          // changed priority on a track still downloading: REQUEST_UPDATE
           if prio != *old && got_now.get(&*alias).copied().unwrap_or(0) < size[i] {
             let up = RequestUpdate::new(next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
             next_req += 1;

@@ -12,12 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 單一 uni-stream dispatcher（整條 connection 只能有一個地方呼叫 `accept_uni()`），
-//! 以及 LMG 家族的 layer dependency gating（任何 layer 若宣告了 dependency，必須等
-//! 被依賴的 layer 也「已上傳」才能放行；沒有 dependency 的 layer 永遠直接放行）。
-//!
-//! 這兩件事放在同一個檔案，是因為 gating 狀態（[`TileRegistry`]）本來就是
-//! dispatcher 讀出 payload 之後，決定要不要馬上送出 / 暫存的依據。
+//! Single uni-stream dispatcher (the only `accept_uni()` caller on the connection) and layer dependency gating:
+//! a layer that declares a dependency is released only after the layers it depends on are uploaded.
 
 use crate::decoders::derive_lmg_gaussians;
 use crate::scene_model::SceneChunk;
@@ -31,12 +27,7 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{error, info, warn};
 
-// =========================================================
-// 通用 gating 機制：任何 layer 若宣告了 dependency，
-// 必須等被依賴的 layer 也「已上傳」才能放行；沒有 dependency 的 layer 永遠直接放行。
-// =========================================================
-/// 一個 pending 項目，可能是已經解析好的 chunk，也可能是還缺 base mesh、
-/// 需要等 dependency 到位才能真正 derive 出來的 LMG enhancement layer。
+/// A pending layer: an already parsed chunk, or an LMG enhancement layer that still needs its base mesh to derive.
 pub(super) enum PendingPayload {
     Ready(SceneChunk),
     NeedsMesh {
@@ -51,7 +42,7 @@ async fn check_pending(
     tile_id: &str,
 ) {
     loop {
-        // 找出這個 tile 裡，dependency 已經全部滿足的 pending layer
+        // Pending layer of this tile whose dependencies are all uploaded
         let ready_key: Option<(String, u32)> = {
             let reg = registry.lock().await;
             reg.pending.iter().find_map(|((t, l), (_, deps))| {
@@ -78,18 +69,18 @@ async fn check_pending(
                 reg.uploaded_layers.insert(key.clone(), true);
             }
             let _ = tx_data.send(chunk);
-            // 繼續 loop，看這次解鎖有沒有連鎖解鎖別的 layer
+            // Loop again: this unlock may release further layers
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct TileRegistry {
-    /// (tile_id, layer_id) -> 是否已經上傳成功
+    /// (tile_id, layer_id) -> uploaded
     uploaded_layers: HashMap<(String, u32), bool>,
-    /// 存住每個 tile 的 base mesh 原始 bytes，供該 tile 的 enhancement layer 之後使用
+    /// Base mesh bytes per tile, for its enhancement layers
     pub(super) base_mesh_bytes: HashMap<String, Vec<u8>>,
-    /// 還在等依賴的 layer，暫存的 chunk
+    /// Layers waiting for dependencies
     pending: HashMap<(String, u32), (PendingPayload, Vec<u32>)>,
 }
 
@@ -105,22 +96,13 @@ impl TileRegistry {
     }
 }
 
-// =========================================================
-// Stream Dispatcher：整條 connection 只能有一個地方呼叫 accept_uni()，
-// 因為這個 API 的語意是「連線上下一個被打開的 uni-stream，不管是誰的」，
-// 多個 worker 各自呼叫會互搶彼此的 stream。這裡集中 accept，
-// 讀出每個 stream 完整的 payload 之後，依 track_alias 查表轉交給對應的 worker。
-// =========================================================
+// Several workers calling accept_uni() would steal each other's streams, so one dispatcher accepts and routes payloads by track_alias.
 pub(super) type StreamRoutes = Arc<TokioMutex<HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>>>;
-/// FETCH 專用的「目前這個 connection 上，還在等回應的 request_id」表，供
-/// `RecvDataStream::new()` 驗證收到的 FetchHeader；每個 `fetch_track()` 呼叫都要
-/// 在自己這裡登記，不能各自維護一份私有的表，否則 dispatcher 收到的 uni-stream
-/// 有可能不是自己這份表裡認得的 request_id（就是這次要修的 race condition）。
+/// Request_ids with a FETCH in flight, used by `RecvDataStream::new()` to validate FetchHeaders; every `fetch_track()` registers here.
 pub(super) type PendingFetches = Arc<RwLock<BTreeMap<u64, FetchRequest>>>;
 
-/// 註冊一個 track_alias 的接收路由，回傳的 receiver 會在對應的 uni-stream
-/// 收完整份 payload 後收到一筆訊息。呼叫端負責在用完之後呼叫時自行從
-/// StreamRoutes 移除，避免路由表無限增長。
+/// Register a route for a track_alias; the receiver gets the full payload of the matching uni-stream.
+/// The caller removes the route when done.
 pub(super) async fn register_route(
     routes: &StreamRoutes,
     alias: u64,
@@ -131,12 +113,10 @@ pub(super) async fn register_route(
     rx
 }
 
-/// 依 routing key 查表，找到就送出 payload，找不到就丟棄並警告。
-/// SUBSCRIBE（`routes`，key 是 track_alias）跟 FETCH（`fetch_routes`，key 是
-/// request_id）共用同一套「查表 -> 送出 / 警告丟棄」邏輯，只是查的表不同。
+/// Look the key up in the route table and send the payload; warn and drop it when there is no route.
+/// SUBSCRIBE routes by track_alias, FETCH by request_id.
 async fn route_payload(routes: &StreamRoutes, key: u64, kind: &str, full_payload: Vec<u8>) {
-    // A small file can arrive before its SUBSCRIBE_OK has been processed and the route registered
-    // (seen: 25 KB, 1 object, 0.1 s early -> track lost, subscriber hung at the end). Wait for it.
+    // A small file can arrive before its SUBSCRIBE_OK is processed and the route registered; wait for it.
     // ponytail: fixed 2 s ceiling, polling every 10 ms; a per-alias pending buffer if it ever matters.
     let mut sender = None;
     for _ in 0..200 {
@@ -162,15 +142,12 @@ async fn route_payload(routes: &StreamRoutes, key: u64, kind: &str, full_payload
     }
 }
 
-/// 啟動唯一的 dispatcher task：持續 accept_uni()，讀完每個 stream 的
-/// 完整 payload 後，依 stream 的類型分流：
-/// - SUBSCRIBE 轉發的 Subgroup 資料流：依 object 帶的 track_alias 查 `routes`。
-/// - FETCH 的回應流：依 FetchHeader 帶的 request_id 查 `fetch_routes`。
-/// 兩種都查不到路由（例如已經被移除、或從未註冊）就丟棄並警告。
+/// Spawn the dispatcher: accept_uni() forever, read each stream's full payload, then route it:
+/// - Subgroup streams (SUBSCRIBE) by the objects' track_alias in `routes`.
+/// - FETCH response streams by the FetchHeader's request_id in `fetch_routes`.
+/// Payloads without a route are dropped with a warning.
 ///
-/// `pending_fetches` 是整條 connection 共用的一份表，`fetch_track()` 呼叫時
-/// 會把自己的 request_id 登記進去——這裡不能像以前一樣自己生一份永遠是空的
-/// local 表，否則 FetchHeader 驗證永遠找不到對應的 request_id。
+/// `pending_fetches` is shared by the whole connection; `fetch_track()` registers its request_id there.
 pub(super) fn spawn_stream_dispatcher(
     connection: Arc<TransportConnection>,
     routes: StreamRoutes,
@@ -216,10 +193,9 @@ pub(super) fn spawn_stream_dispatcher(
                         route_payload(&fetch_routes_clone, header.request_id, "request_id", full_payload).await;
                     }
                     _ => {
-                        // Subgroup（一般 SUBSCRIBE 轉發），或是 stream 連 header 都還沒解出來就關閉了。
-                        // 這兩種情況都退回舊的 track_alias 查表邏輯，跟以前行為一致。
+                        // Subgroup stream, or one that closed before its header was parsed: route by track_alias.
                         let Some(alias) = alias else {
-                            // 空 stream，沒有任何 object，沒有 track_alias 可查，直接丟棄。
+                            // Empty stream: no object, no track_alias.
                             return;
                         };
                         route_payload(&routes_clone, alias, "track_alias", full_payload).await;
@@ -230,7 +206,7 @@ pub(super) fn spawn_stream_dispatcher(
     });
 }
 
-/// 依 dependency 判斷是否放行；不放行就暫存，放行後順便檢查有沒有其他 pending 也跟著解鎖。
+/// Release the layer if its dependencies are uploaded, otherwise hold it; a release may unlock other pending layers.
 pub(super) async fn send_or_defer(
     registry: &Arc<TokioMutex<TileRegistry>>,
     tx_data: &std_mpsc::Sender<SceneChunk>,
@@ -246,7 +222,7 @@ pub(super) async fn send_or_defer(
         .all(|dep| reg.uploaded_layers.get(&(tile_id.clone(), *dep)).copied().unwrap_or(false));
 
     if ready {
-        drop(reg); // 先釋放鎖，避免 resolve 過程中持鎖太久
+        drop(reg); // release the lock before resolving
         if let Some(chunk) = resolve_payload(registry, &tile_id, layer_id, payload).await {
             reg = registry.lock().await;
             reg.uploaded_layers.insert((tile_id.clone(), layer_id), true);
@@ -259,8 +235,7 @@ pub(super) async fn send_or_defer(
     }
 }
 
-/// 把 PendingPayload 真正轉成 SceneChunk：Ready 直接回傳，
-/// NeedsMesh 則去查 base_mesh_bytes，呼叫 derive_lmg_gaussians。
+/// Turn a PendingPayload into a SceneChunk: Ready as is, NeedsMesh via derive_lmg_gaussians on the stored base mesh.
 async fn resolve_payload(
     registry: &Arc<TokioMutex<TileRegistry>>,
     tile_id: &str,
@@ -276,7 +251,6 @@ async fn resolve_payload(
             };
             match mesh_bytes {
                 Some(mesh_bytes) => {
-                    // layer_id 這裡先傳 0 佔位，實際呼叫處會在下方 check_pending 補正確值
                     derive_lmg_gaussians(&mesh_bytes, &metadata_bytes, tile_id.to_string(), layer_id, resolution)
                 }
                 None => {

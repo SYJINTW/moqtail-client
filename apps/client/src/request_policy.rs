@@ -2,12 +2,13 @@
 //!
 //! The scheduler (`scheduler.rs::viewport_aware_scheduler`) owns the mechanism: decision
 //! window, predictors, status/dependency checks, byte budget, sending `NetworkCommand`s.
-//! A `RequestPolicy` only ranks. Select with `--request-policy` (`from_name`).
+//! A `RequestPolicy` only ranks. Select with `--request-policy` (`from_kind`).
 //!
 //! Subscriber priority reaches the relay in SUBSCRIBE and orders the relay → client streams
 //! (`moqtail-relay` `compute_stream_priority`: lower number = more urgent, subscriber priority
 //! dominates, the publisher's priority breaks ties).
 
+use crate::cli::RequestPolicyKind;
 use crate::scene_model::{LayerInfo, TileInfo};
 use crate::viewport_predictor::ViewportSample;
 use crate::visibility::visible_in_window;
@@ -52,11 +53,10 @@ pub trait RequestPolicy: Send + Sync {
     }
 }
 
-pub fn from_name(name: &str) -> Box<dyn RequestPolicy> {
-    match name {
-        "original" => Box::new(OriginalPolicy),
-        "vd_lod" => Box::new(VdLodPolicy::default()),
-        other => panic!("unknown --request-policy {other} (original | vd_lod)"),
+pub fn from_kind(kind: RequestPolicyKind) -> Box<dyn RequestPolicy> {
+    match kind {
+        RequestPolicyKind::Original => Box::new(OriginalPolicy),
+        RequestPolicyKind::VdLod => Box::new(VdLodPolicy::default()),
     }
 }
 
@@ -69,7 +69,7 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-/// The testbed's original ranking (was `scheduler.rs::score_and_sort`): visible > base layer > near.
+/// The testbed's original ranking: visible > base layer > near.
 /// Priority 0 if visible in the window, else 2.
 pub struct OriginalPolicy;
 

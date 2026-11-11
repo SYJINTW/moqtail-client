@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 場景與網路層共用的資料模型。
-//!
-//! 這裡的型別同時被 `scheduler`（決定下載什麼）跟 `subscriber`（實際下載/上傳到 GPU）
-//! 使用，是兩者之間的共用詞彙，所以獨立成自己的檔案，不歸屬任何一邊。
+//! Data model shared by the scheduler (what to download) and the subscriber (download and GPU upload).
 
 use crate::models::RasterizerConfig;
 use serde::Deserialize;
@@ -29,12 +26,9 @@ pub struct FrameData {
     pub trace_index: usize,
 }
 
-// =========================================================
-// Network Worker -> Render Thread 之間傳遞的一塊場景資料
-// 不同後端吃的資料形狀不一樣，用 enum 包起來走同一條通道
-// =========================================================
+// One piece of scene data from the network worker to the render thread; the backends need different shapes.
 pub enum SceneChunk {
-    /// Mesh：頂點 (每點 3 個 f32)、頂點顏色 (每點 3 個 f32)、三角面片索引 (每面 3 個 i32)
+    /// Vertices (3 f32 each), vertex colors (3 f32 each), triangle indices (3 i32 each)
     Mesh {
         tile_id: String,
         layer_id: u32,
@@ -42,7 +36,7 @@ pub enum SceneChunk {
         colors: Vec<f32>,
         faces: Vec<i32>,
     },
-    /// 3DGS / LapisGS：攤平成 num_points * floats_per_point 的 f32 陣列
+    /// 3DGS / LapisGS: flattened num_points * floats_per_point f32 array
     Gaussians {
         tile_id: String,
         layer_id: u32,
@@ -53,24 +47,17 @@ pub enum SceneChunk {
     },
 }
 
-// =========================================================
-// 下載狀態表：給 Scheduler 查詢用，之後也是 dropping 決策的依據。
-// 跟 TileRegistry 分開放——TileRegistry 只管 LMG dependency gating，
-// 這張表管的是每個 (tile_id, layer_id) 目前的下載生命週期狀態。
-// =========================================================
+// Download state per (tile_id, layer_id), read by the scheduler; separate from TileRegistry, which only does LMG dependency gating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerStatus {
-    Requested,   // 已送出 SUBSCRIBE/FETCH，還沒開始收 bytes
-    Downloading, // 已經開始收 bytes，還沒解析/derive 完成
-    Ready,       // 已成功送進 render pipeline
-    Failed,      // 下載、解碼、或解析失敗
+    Requested,   // SUBSCRIBE/FETCH sent, no bytes yet
+    Downloading, // receiving bytes, not yet parsed/derived
+    Ready,       // sent to the render pipeline
+    Failed,      // download, decode or parse failed
 }
-/// (tile_id, layer_id) -> 目前狀態。Scheduler 跟 Network Engine 共用同一份。
+/// Shared by the scheduler and the network engine.
 pub type DownloadStatusMap = Arc<TokioMutex<HashMap<(String, u32), LayerStatus>>>;
 
-// =========================================================
-// Metadata Parser
-// =========================================================
 #[derive(Deserialize, Debug, Clone)]
 pub struct SceneMetadata {
     pub scene_id: String,
@@ -94,7 +81,6 @@ pub struct TileInfo {
     pub layers: Vec<LayerInfo>,
 }
 
-// 新增這個 Enum 來嚴格定義支援的 3D 格式
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub enum LayerFormat {
     PointCloud,
@@ -108,34 +94,28 @@ pub enum LayerFormat {
 #[derive(Deserialize, Debug, Clone)]
 pub struct LayerInfo {
     pub layer_id: u32,
-    pub track_name: String,       // MOQ 實際訂閱用的 Track 名稱
+    pub track_name: String,      
     pub format: LayerFormat,
-    // #[serde(default = "default_codec")]
-    pub codec: String,            // 資料在線上的「壓縮方式」：例如 "raw", "draco", "gzip", "my_custom_codec"
-    pub dependency: Vec<u32>,     // 依賴的層級
-    pub num_points: usize,        // 點雲數量 (預先分配 GPU 記憶體用)
-    pub size_bytes: usize,        // 檔案大小 (Scheduler 計算頻寬用)
-    pub resolutions: f32,         // 通常用 float，這裡直接宣告為 f32 方便轉換
+    pub codec: String,            // wire compression: "raw", "draco", "gzip", ...
+    pub dependency: Vec<u32>,    
+    pub num_points: usize,        // preallocates GPU memory
+    pub size_bytes: usize,        // used by the scheduler for bandwidth
+    pub resolutions: f32,        
 }
 
-// fn default_codec() -> String { "raw".to_string() }
 
-// =========================================================
-// STREAMING
-// =========================================================
 #[derive(Debug)]
 pub enum NetworkCommand {
     Subscribe {
         track_name: String,
         priority: u8,
         resolution: f32,
-        /// Metadata 裡宣告的 layer 格式，決定下載完要用哪個 PLY 解析器
+        /// Layer format declared in the metadata; selects the PLY parser after download
         format: LayerFormat,
     },
     Drop {
         track_name: String,
     },
-    // 如果你的 MOQ API 支援動態改 Priority，可以加這個
     UpdatePriority {
         track_name: String,
         priority: u8

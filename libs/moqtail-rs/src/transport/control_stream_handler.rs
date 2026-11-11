@@ -725,8 +725,6 @@ mod tests {
         // Small delay to simulate real-world conditions and prevent clumping
         sleep(Duration::from_millis(10)).await;
       }
-      // Optionally close the stream or just drop the sender
-      // sender.finish().await.ok();
     });
 
     // Receive messages on the client side and verify

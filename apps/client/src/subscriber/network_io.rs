@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! MOQ 協定層的請求/接收輔助函式：SUBSCRIBE、FETCH、Joining FETCH，
-//! 以及等待單一 track 完整 payload 收完的小工具。`run()` 直接呼叫這些函式，
-//! 不需要知道底層 control stream / data stream 的細節。
+//! MoQ request helpers for the client: SUBSCRIBE, FETCH, Joining FETCH, and waiting for one track's full payload.
 
 use super::stream_dispatcher::{PendingFetches, StreamRoutes, register_route};
 use crate::stats::ReceptionStats;
@@ -37,10 +35,7 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info};
 
-// =========================================================
-// STREAMING
-// =========================================================
-/// 輔助函式：等待並接收一個特定 track_alias 的完整檔案 (Multiple Chunks)
+/// Wait for the full payload (possibly several objects) of one track alias.
 pub(super) async fn receive_single_file(
     connection: &Arc<TransportConnection>,
     expected_alias: u64,
@@ -54,34 +49,28 @@ pub(super) async fn receive_single_file(
         info!("[Client] Publisher 已開啟資料通道，準備接收資料...");
 
         let stream_handler = RecvDataStream::new(stream, pending_fetches.clone());
-        let mut handler = &stream_handler; // 注意這裡必須加 mut
+        let mut handler = &stream_handler;
 
-        // 用來存放把所有小塊拼起來的完整檔案
         let mut full_payload = Vec::new();
 
         loop {
-            // 讀取這條流裡面的下一個 Object
             let (next_handler, object) = handler.next_object().await;
             match object {
                 Some(obj) => {
                     if first_byte_at.is_none() {
-                        first_byte_at = Some(Instant::now()); // ttfb
+                        first_byte_at = Some(Instant::now());
                     }
                     if obj.track_alias == expected_alias {
                         let chunk = obj.payload.unwrap_or_default().to_vec();
-                        full_payload.extend_from_slice(&chunk); // 將積木接上去
-                        // info!("[Client] 📦 收到 Chunk，目前累積檔案大小: {} bytes", full_payload.len());
+                        full_payload.extend_from_slice(&chunk);
                     }
-                    // 更新 handler 準備收下一個 Object
                     handler = next_handler;
                 }
                 None => {
-                    // Object 為 None 代表 Server 發送完畢並強制 Flush() 關閉通道了
                     info!("[Client] 資料通道關閉，接收完畢！");
                     if !full_payload.is_empty() {
                         return Ok((full_payload, first_byte_at.unwrap_or_else(Instant::now)));
                     } else {
-                        // 如果這個通道是空的，就跳出內層迴圈，繼續等下一個通道
                         break;
                     }
                 }
@@ -144,20 +133,11 @@ pub(super) async fn subscribe_track(
 /// request stream, then read the response's uni-stream(s) until closed.
 /// Returns the concatenated payload bytes.
 ///
-/// 資料流的接收完全交給 [`super::stream_dispatcher::spawn_stream_dispatcher`]（整條
-/// connection 唯一一個呼叫 `accept_uni()` 的地方），這裡只負責登記 request_id、
-/// 送出 FETCH，然後等 dispatcher 把組好的 payload 送過來——跟下面 `subscribe_track`
-/// 的呼叫端（見 `mod.rs`）用 `register_route` 等 track_alias 是同一套機制，只是
-/// key 換成 request_id。這裡如果自己呼叫 accept_uni()，會跟 dispatcher／其他併發的
-/// fetch_track() 呼叫互搶 uni-stream，收到不屬於自己的 FetchHeader。
+/// The dispatcher (the only `accept_uni()` caller on the connection) receives the data stream;
+/// this function registers the request_id, sends FETCH and waits for the payload, as `subscribe_track` callers do with the track alias.
 ///
-/// 登記一定要在送出 FETCH 控制訊息「之前」完成：FETCH_OK（bidi control stream）
-/// 跟資料流（uni stream）是兩條獨立的 QUIC stream，順序不保證——尤其在併發流量大
-/// （例如同時有 guard 在吃頻寬）的時候，資料流有可能比 FETCH_OK 先送達 dispatcher。
-/// 如果那時候 pending_fetches 裡還沒有這個 request_id，dispatcher 會直接把這個
-/// stream 判定成「查無此 request_id」丟棄，而且不會重試——這個呼叫就會永遠卡在
-/// `rx_payload.recv()`，導致 shutdown 時 `active_tasks` 那個 join 永遠等不到，
-/// 整個 process 掛住不會結束。
+/// Register before sending FETCH: FETCH_OK (bidi stream) and the data (uni stream) are independent QUIC streams,
+/// so the data can reach the dispatcher first; an unregistered request_id is dropped without retry and the call would hang forever.
 pub(super) async fn fetch_track(
     connection: &Arc<TransportConnection>,
     namespace: &str,
@@ -176,15 +156,13 @@ pub(super) async fn fetch_track(
         track_namespace: ns,
         track_name: TupleField::from_utf8(track_name),
         start_location: Location::new(0, 0),
-        end_location: Location::new(0, 0), // object=0 -> relay 視為「整個 group」，clamp 到實際 largest object
+        end_location: Location::new(0, 0), // object 0 = whole group, clamped to the largest object
     };
 
     let parameters = vec![MessageParameter::new_subscriber_priority(200)];
     let fetch = Fetch::new_standalone(request_id, standalone_fetch_props, parameters);
 
-    // 送出 FETCH 之前就先登記好 request_id / route：request_id 是我們自己選的，
-    // 送出前就已經知道，不像 SUBSCRIBE 的 track_alias 要等 relay 回應才分配，
-    // 所以這裡可以（也必須）提早登記，完全避免上面說的那個 race。
+    // Register the request_id before sending (see above); unlike a SUBSCRIBE track_alias it is known up front.
     pending_fetches
         .write()
         .await
@@ -213,13 +191,12 @@ pub(super) async fn fetch_track(
             Err(e) => anyhow::bail!("Failed waiting for FetchOk for {}: {:?}", track_name, e),
         }
 
-        // 這條 request stream 沒有其他用途了，但要保留住直到資料收完 ——
-        // 讓 relay 知道這個 fetch 還「活著」。等收完資料再讓它自然被 drop。
+        // Keep the request stream open until the data arrives so the relay sees the fetch as live.
         info!("[Client] 等待 Publisher/Relay 開啟 FETCH 資料通道 (track={})...", track_name);
         let payload = rx_payload.recv().await;
         let first_byte_at = Instant::now();
 
-        drop(request_stream); // 收完資料，這時候才放掉 request stream
+        drop(request_stream);
 
         match payload {
             Some(full_payload) if !full_payload.is_empty() => {
@@ -235,8 +212,7 @@ pub(super) async fn fetch_track(
     }
     .await;
 
-    // 不管上面成功、失敗、還是哪一步提早 bail 出來，登記表都要清乾淨，
-    // 避免無限增長（跟 SUBSCRIBE 那邊的 stream_routes 同一套規矩）。
+    // Clean up the routes on every exit path so they do not grow.
     pending_fetches.write().await.remove(&request_id);
     fetch_routes.lock().await.remove(&request_id);
 
@@ -317,7 +293,6 @@ async fn receive_datagrams(
                 continue;
               }
 
-              // Sanity check
               if obj.group_id >= 10000 || obj.object_id >= 10000 {
                 error!(
                   "Invalid datagram values: group={}, object={}",
@@ -386,7 +361,6 @@ async fn receive_streams(
 ) -> Result<()> {
   info!("Listening for incoming streams...");
 
-  // Build a map from track_alias → label for log output
   let mut alias_to_label = std::collections::HashMap::new();
   alias_to_label.insert(primary_alias, format!("alias={primary_alias}(primary)"));
   if let Some((ref name, alias)) = extra_alias {

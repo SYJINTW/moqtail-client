@@ -118,6 +118,8 @@ async fn main() -> Result<(), anyhow::Error> {
         codec: edge::Codec::parse(&cli.codec, cli.sh1_bits, cli.sh_rest_bits)?,
         log_dir: cli.log_dir,
         prefetch_all: cli.prefetch_all,
+        predict_horizon_s: cli.predict_horizon_s,
+        client_bw: cli.client_bw,
       };
       edge::run(moq_conn, config).await
     }

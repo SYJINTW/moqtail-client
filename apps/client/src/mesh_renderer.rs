@@ -1,15 +1,11 @@
-// Mesh 渲染後端：純 Rust + wgpu，不需要 CUDA。
-//
-// 與 3DGS / LapisGS 的 CUDA rasterizer 不同，Mesh 走的是傳統三角面片光柵化，
-// 因此獨立成一個模組，由 subscriber.rs 依 Metadata 的 rasterizer.backend 決定要不要啟用。
+// Mesh render backend: pure Rust + wgpu, no CUDA; conventional triangle rasterization, enabled by the metadata's rasterizer.backend.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-/// 背景 (沒有任何三角面片覆蓋) 的線性深度值，對齊 Python 端的 bg_mask 慣例。
+/// Linear depth of the background (no triangle covers it); matches the Python bg_mask convention.
 pub const BACKGROUND_DEPTH: f32 = -1.0;
 
-// 頂點結構
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct Vertex {
@@ -35,14 +31,14 @@ const SHADER_SOURCE: &str = "
     fn vs_main(model: VertexInput) -> VertexOutput {
         var out: VertexOutput;
         out.clip_position = camera.view_proj * vec4<f32>(model.position, 1.0);
-        // 修正 Y 軸方向以對齊 OpenCV/PyTorch 習慣
+        // flip Y to match the OpenCV/PyTorch convention
         out.clip_position.y = -out.clip_position.y;
         out.color = model.color;
-        out.w_clip = out.clip_position.w; // 擷取 w_clip 當作線性深度
+        out.w_clip = out.clip_position.w; // w_clip is the linear depth
         return out;
     }
 
-    // 定義雙輸出：同時畫 RGB 和深度
+    // two outputs: RGB and depth
     struct FragmentOutput {
         @location(0) color: vec4<f32>,
         @location(1) linear_depth: f32,
@@ -61,17 +57,17 @@ pub struct MeshRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
-    // CPU 端保留已累積的整份網格，收到新 layer 時往上疊而不是覆蓋
+    // accumulated mesh on the CPU; new layers add to it instead of replacing it
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
     vertex_buffer: Option<wgpu::Buffer>,
     index_buffer: Option<wgpu::Buffer>,
 
-    // 離螢幕算圖用的 Texture 與讀回 CPU 用的 Buffer
+    // offscreen render targets and the CPU readback buffers
     color_texture: wgpu::Texture,
-    // 負責遮擋剔除的系統 Z-Buffer (只在 GPU 內部使用，不讀回 CPU)
+    // occlusion depth test, GPU only
     depth_texture: wgpu::Texture,
-    // 存 w_clip 的貼圖，這才是我們要輸出的線性深度
+    // w_clip, the linear depth that is output
     linear_depth_texture: wgpu::Texture,
     output_color_buffer: wgpu::Buffer,
     output_depth_buffer: wgpu::Buffer,
@@ -83,7 +79,6 @@ pub struct MeshRenderer {
 
 impl MeshRenderer {
     pub async fn new(width: u32, height: u32) -> Result<Self, String> {
-        // 1. 初始化 GPU 設備
         let instance = wgpu::Instance::default();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
@@ -94,13 +89,11 @@ impl MeshRenderer {
             .await
             .map_err(|e| format!("無法建立 wgpu device: {e:?}"))?;
 
-        // 2. 準備 Shader (WGSL 格式)
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Mesh Shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
 
-        // 3. 建立 Pipeline (開啟深度測試)
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Mesh Pipeline"),
             layout: None,
@@ -124,8 +117,7 @@ impl MeshRenderer {
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
-                    // Target 1: Linear Depth (對應 out.linear_depth)
-                    // R32Float 不支援 blending，必須給 None。
+                    // Target 1: linear depth (out.linear_depth); R32Float cannot blend, so None.
                     Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::R32Float,
                         blend: None,
@@ -136,7 +128,7 @@ impl MeshRenderer {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None, // 暫時關閉背面剔除確保雙面可見
+                cull_mode: None, // no culling: both sides visible
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -150,7 +142,6 @@ impl MeshRenderer {
             multiview: None,
         });
 
-        // 4. 準備背景算圖用的 Texture 和讀取用的 Buffer
         let tex_desc = wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -179,12 +170,12 @@ impl MeshRenderer {
 
         let linear_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Linear Depth Texture"),
-            format: wgpu::TextureFormat::R32Float, // 單通道 32-bit float
+            format: wgpu::TextureFormat::R32Float, // single channel
             ..tex_desc
         });
 
-        // 每行像素的 byte 數必須是 256 的倍數 (wgpu 的硬性規定)
-        // RGBA8 與 R32Float 都剛好是 4 bytes/pixel，可以共用同一個 stride。
+        // wgpu requires bytes per row to be a multiple of 256;
+        // RGBA8 and R32Float are both 4 bytes/pixel, so they share one stride.
         let bytes_per_pixel = 4u32;
         let padded_bytes_per_row = (width * bytes_per_pixel + 255) & !255;
 
@@ -221,17 +212,16 @@ impl MeshRenderer {
         })
     }
 
-    /// 疊加一份網格資料。verts/colors 為每頂點 3 個 f32，faces 為每三角形 3 個索引。
+    /// Appends a mesh. verts/colors are 3 f32 per vertex, faces 3 indices per triangle.
     ///
-    /// 語意跟 3DGS 的 update_gaussians_on_gpu 一致：收到 mesh_1 之後畫的是
-    /// mesh_0 + mesh_1，而不是只畫 mesh_1。新進來的 face 索引是相對於自己那份
-    /// 頂點清單的，所以要整體平移已累積的頂點數。
+    /// Like the 3DGS update_gaussians_on_gpu, the next draw is mesh_0 + mesh_1, not only mesh_1;
+    /// the new face indices are relative to its own vertices, so they are shifted by the accumulated vertex count.
     pub fn add_mesh(&mut self, verts: &[f32], colors: &[f32], faces: &[i32]) {
         let base = self.vertices.len() as u32;
         let num_verts = verts.len() / 3;
         self.vertices.reserve(num_verts);
         for i in 0..num_verts {
-            // 顏色可能缺漏 (例如沒有 red/green/blue 也沒有 f_dc)，缺的一律補灰色。
+            // Missing colors (no red/green/blue and no f_dc) become gray.
             let color = if colors.len() >= (i + 1) * 3 {
                 [colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]]
             } else {
@@ -243,7 +233,7 @@ impl MeshRenderer {
             });
         }
 
-        // 把 i32 轉 u32 並平移到累積後的位置
+        // i32 to u32, shifted to the accumulated position
         self.indices
             .extend(faces.iter().map(|&x| x as u32 + base));
 
@@ -263,22 +253,21 @@ impl MeshRenderer {
         ));
     }
 
-    /// 目前已累積的 (頂點數, 三角面片數)
+    /// Accumulated (vertices, triangles)
     pub fn mesh_stats(&self) -> (usize, usize) {
         (self.vertices.len(), self.indices.len() / 3)
     }
 
-    /// 渲染一幀。`rgb_out` 長度需為 width*height*3，`depth_out` 若提供則需為 width*height。
+    /// Renders one frame. `rgb_out` must hold width*height*3 bytes, `depth_out` (if given) width*height floats.
     ///
-    /// 這裡沒有任何 `.await`：wgpu 的 map_async 搭配 `device.poll(Maintain::Wait)`
-    /// 本來就是同步等待，所以直接做成一般函式，讓 Render Thread 可以直接呼叫。
+    /// Synchronous: map_async with `device.poll(Maintain::Wait)` blocks anyway, so the render thread calls it directly.
     pub fn render_into(
         &self,
         view_proj_matrix: &[f32; 16],
         rgb_out: &mut [u8],
         depth_out: Option<&mut [f32]>,
     ) {
-        // 還沒收到任何面片時輸出純黑背景，避免下游拿到空 buffer。
+        // Black background until the first triangles arrive, so downstream never gets an empty buffer.
         if self.indices.is_empty() || self.vertex_buffer.is_none() {
             rgb_out.fill(0);
             if let Some(depth) = depth_out {
@@ -291,7 +280,6 @@ impl MeshRenderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
-        // 1. 建立 Uniform Buffer (相機矩陣)
         let camera_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -319,7 +307,6 @@ impl MeshRenderer {
             .linear_depth_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 2. 開始畫圖！
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
@@ -332,7 +319,7 @@ impl MeshRenderer {
                             store: wgpu::StoreOp::Store,
                         },
                     }),
-                    // w_clip 線性深度輸出，背景填 BACKGROUND_DEPTH
+                    // w_clip linear depth output; the background is BACKGROUND_DEPTH
                     Some(wgpu::RenderPassColorAttachment {
                         view: &linear_depth_view,
                         resolve_target: None,
@@ -347,7 +334,7 @@ impl MeshRenderer {
                         },
                     }),
                 ],
-                // 負責遮擋剔除的系統深度測試 (維持 Clear 1.0)
+                // occlusion depth test (stays Clear 1.0)
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -370,7 +357,6 @@ impl MeshRenderer {
             render_pass.draw_indexed(0..self.indices.len() as u32, 0, 0..1);
         }
 
-        // 3. 把 GPU 的 Texture 複製到可以讀取的 Buffer
         for (texture, buffer) in [
             (&self.color_texture, &self.output_color_buffer),
             (&self.linear_depth_texture, &self.output_depth_buffer),
@@ -400,7 +386,6 @@ impl MeshRenderer {
 
         self.queue.submit(Some(encoder.finish()));
 
-        // 4. 等待 GPU 完成並將資料讀回 CPU
         let color_slice = self.output_color_buffer.slice(..);
         let depth_slice = self.output_depth_buffer.slice(..);
 
@@ -413,7 +398,7 @@ impl MeshRenderer {
             let _ = tx2.send(v);
         });
 
-        self.device.poll(wgpu::Maintain::Wait); // 阻塞等待 GPU
+        self.device.poll(wgpu::Maintain::Wait); // blocks until the GPU is done
         rx.recv()
             .expect("wgpu color map_async callback dropped")
             .expect("讀回 color buffer 失敗");
@@ -421,7 +406,7 @@ impl MeshRenderer {
             .expect("wgpu depth map_async callback dropped")
             .expect("讀回 depth buffer 失敗");
 
-        // 取出資料 (逐行讀取，避開每行結尾的 padding)
+        // row by row, skipping the padding at the end of each row
         let mapped_color = color_slice.get_mapped_range();
         for row in 0..self.height as usize {
             let src = row * self.padded_bytes_per_row as usize;
@@ -438,7 +423,7 @@ impl MeshRenderer {
         if let Some(depth) = depth_out {
             for row in 0..self.height as usize {
                 let src = row * self.padded_bytes_per_row as usize;
-                // 每一行只有前面的 (width * 4) bytes 是真正的深度值
+                // only the first (width * 4) bytes of a row are depth values
                 let row_bytes = &mapped_depth[src..src + self.width as usize * 4];
                 let row_f32: &[f32] = bytemuck::cast_slice(row_bytes);
                 let dst = row * self.width as usize;

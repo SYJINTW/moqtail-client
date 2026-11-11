@@ -77,10 +77,59 @@ pub enum Command {
   SubscribeTracks,
   /// Fetch specific object ranges from a track
   Fetch,
-  /// VCUTS viewer: publish pose from MOQ_TRACE_PATH, log Gaussians from the edge (see viewer.rs)
+  /// Publish the pose from MOQ_TRACE_PATH, log the Gaussians the server sends (viewer.rs)
   VcutsView,
-  /// MoQSplat baseline subscriber: ΔP priorities per Group, log objects (see moqsplat_view.rs)
+  /// Subscribe to catalog tracks and set their priorities; logs arrivals (moqsplat_view.rs)
   MoqsplatView,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub enum RequestPolicyKind {
+  /// Tile order from the manifest
+  Original,
+  /// Visibility / distance / layer utility per byte (VCUTS tile-based baseline)
+  #[value(name = "vd_lod")]
+  VdLod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Delivery {
+  /// Every tile subscribed at once, priority = rank of the tile quality
+  Rank,
+  /// Every tile subscribed, priority = rank of tile quality x (next object's weight / tile weight)
+  Share,
+  /// Every tile subscribed, priority = rank of the next object's weight (no tile quality model)
+  Weight,
+  /// --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot takes the best quality per byte
+  Window,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum TileModelSource {
+  /// Tile quality, priorities and orders from the --priorities file
+  File,
+  /// Tile quality model run on the client from its own pose every tick
+  Online,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum BwEstimator {
+  /// No estimate: server and relay use the true cap
+  Off,
+  /// Harmonic mean of the last 0.5 s
+  Harmonic,
+  /// Exponentially weighted moving average, weight 0.2
+  Ewma,
+}
+
+impl BwEstimator {
+  pub fn kind(self) -> Option<predictors::bandwidth::Kind> {
+    match self {
+      Self::Off => None,
+      Self::Harmonic => Some(predictors::bandwidth::Kind::Harmonic),
+      Self::Ewma => Some(predictors::bandwidth::Kind::Ewma),
+    }
+  }
 }
 
 #[derive(Parser, Debug)]
@@ -91,7 +140,7 @@ pub enum Command {
   about = "MOQtail test client"
 )]
 pub struct Cli {
-    /// Command to run (publish, publish-namespace, subscribe, or fetch)
+    /// Command to run
     #[arg(long, short, value_enum)]
     pub command: Command,
 
@@ -131,15 +180,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 10)]
     pub objects_per_group: u64,
 
-    /// Stride between object IDs within a group (publish only). >1 leaves gaps in
-    /// the object IDs (e.g. 2 emits 0, 2, 4) and sets the Prior Object ID Gap
-    /// property so gaps are communicated explicitly.
+    /// Stride between object IDs in a group; >1 leaves gaps and sets Prior Object ID Gap (publish only)
     #[arg(long, default_value_t = 1)]
     pub object_id_step: u64,
 
-    /// Stride between group IDs (publish only). >1 leaves gaps in the group IDs
-    /// (e.g. 2 emits 0, 2, 4) and sets the Prior Group ID Gap property
-    /// so gaps are communicated explicitly.
+    /// Stride between group IDs; >1 leaves gaps and sets Prior Group ID Gap (publish only)
     #[arg(long, default_value_t = 1)]
     pub group_id_step: u64,
 
@@ -187,24 +232,19 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "ascending")]
     pub group_order: CliGroupOrder,
 
-    /// Additional track to subscribe to for priority testing: "track-name:priority"
-    /// e.g. --extra-track demo2:200
+    /// Extra track to subscribe to, as "track-name:priority", e.g. demo2:200
     #[arg(long)]
     pub extra_track: Option<String>,
 
-    /// Subscription Forward State (subscribe only). Set false to test that a
-    /// joining FETCH against a non-forwarding subscription is rejected.
+    /// Subscription Forward State (subscribe only)
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub forward: bool,
 
-    /// Seconds after subscribing to send a REQUEST_UPDATE setting Forward State 1
-    /// (subscribe only, 0 = never). Use with --forward false to test that delivery
-    /// resumes after Forward flips 0->1.
+    /// Seconds after subscribing to send a REQUEST_UPDATE setting Forward State 1 (subscribe only, 0 = never)
     #[arg(long, default_value_t = 0)]
     pub update_forward_after: u64,
 
-    /// After subscribing, issue a Joining FETCH referencing the subscription
-    /// (subscribe only).
+    /// After subscribing, issue a Joining FETCH (subscribe only)
     #[arg(long, default_value_t = false)]
     pub joining_fetch: bool,
 
@@ -216,19 +256,19 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "relative")]
     pub joining_type: CliJoiningType,
 
-    // [YC] add: window player
-    #[arg(long, help = "啟動即時視窗播放模式 (Window Player)")]
+    /// Show frames in a window instead of saving them (subscribe only)
+    #[arg(long)]
     pub window: bool,
 
-    /// [YC] add: 設定輸出圖片的資料夾路徑
+    /// Folder for the saved frames and logs (subscribe only)
     #[arg(long, default_value = "./output")]
     pub save_frame_dir: String,
 
-    /// [YC] add: 設定是否為守護者模式
+    /// Subscribe to every track and drain it, to fill the relay cache (subscribe only)
     #[arg(long, default_value = "false")]
     pub is_guard: bool,
 
-    /// [YC] add: 設定是否使用 FETCH
+    /// Fetch tracks instead of subscribing (subscribe only)
     #[arg(long, default_value = "false")]
     pub use_fetch: bool,
 
@@ -244,13 +284,13 @@ pub struct Cli {
     #[arg(long, default_value_t = 800)]
     pub height: u32,
 
-    /// GPU preallocation in Gaussians (subscribe only). ~472 B each (AoS + SoA copies): 50M ≈ 22 GiB.
+    /// GPU preallocation in Gaussians, ~472 B each (subscribe only)
     #[arg(long, default_value_t = 50_000_000)]
     pub max_points: usize,
 
-    /// Request policy (subscribe only): what to ask for, in which order, at which priority: `original` = the testbed's unchanged logic: at startup every base layer in manifest order, all equally urgent; then visible > base layer > near; `vd_lod` = Tile-Based baseline from the VCUTS paper (visibility/distance utility per byte, not VCUTS itself), cold start ordered from the first trace pose. See request_policy.rs.
-    #[arg(long, default_value = "original")]
-    pub request_policy: String,
+    /// Tile request policy (subscribe only)
+    #[arg(long, value_enum, default_value = "original")]
+    pub request_policy: RequestPolicyKind,
 
     /// vcuts-view only: subscriber id (delivery track edge/<sid>, pose namespace pose/<sid>)
     #[arg(long, default_value_t = 0)]
@@ -268,46 +308,48 @@ pub struct Cli {
     #[arg(long, default_value_t = 100)]
     pub loop_ms: u64,
 
-    /// moqsplat-view only: ΔP distance weight W_d, angle weight W_a, maximum viewing distance D_max (paper Eq. 1)
+    /// moqsplat-view only: distance weight W_d of the priority (MoQSplat Eq. 1)
     #[arg(long, default_value_t = 0.5)]
     pub w_d: f64,
+    /// moqsplat-view only: angle weight W_a (Eq. 1)
     #[arg(long, default_value_t = 0.5)]
     pub w_a: f64,
+    /// moqsplat-view only: maximum viewing distance D_max (Eq. 1)
     #[arg(long, default_value_t = 50.0)]
     pub d_max: f64,
 
-    /// moqsplat-view only: per-frame tile priorities and orders (JSON {"prio": [[u8; tiles]; frames], "dir": [[layer; tiles]; frames]})
-    /// instead of Eq. 1: each tile (catalog Group) gets one track, the layer `dir` names when it is first subscribed
+    /// moqsplat-view only: JSON of per-frame tile priorities and orders, instead of Eq. 1
     #[arg(long, default_value = "")]
     pub priorities: String,
 
-    /// moqsplat-view with --priorities: how tiles are requested (user 2026-11-02; MoQ priority 0 = most urgent).
-    /// `rank` = every tile subscribed at once, priority = rank of q̂_k (stage 1 sweep 2026-10-31).
-    /// `share` = every tile subscribed, priority = rank of q̂_k x (weight of the tile's next object / tile weight).
-    /// `weight` = every tile subscribed, priority = rank of the weight of the tile's next object (no tile model).
-    /// `window` = VCUTS Algorithm 2: --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot
-    /// takes the unrequested tile with the highest q̂_k / tile bytes.
-    #[arg(long, default_value = "rank")]
-    pub delivery: String,
+    /// moqsplat-view with --priorities or --tile-model online: how tiles are requested
+    #[arg(long, value_enum, default_value = "rank")]
+    pub delivery: Delivery,
 
     /// moqsplat-view, --delivery window: tiles in flight (VCUTS T)
     #[arg(long, default_value_t = 4)]
     pub tiles_in_flight: usize,
 
-    /// moqsplat-view: most tracks subscribed and not yet complete at once (0 = no limit: every track in the first tick).
-    /// A complete track frees a slot; the next tracks go out in priority order.
+    /// moqsplat-view: most tracks subscribed and not complete at once (0 = no limit)
     #[arg(long, default_value_t = 0)]
     pub max_subscribed: usize,
 
-    /// moqsplat-view: ramp-up of the limit: start with --ramp-start tracks, add --ramp-step more every tick (0 = no ramp).
+    /// moqsplat-view: tracks allowed in the first tick when ramping up
     #[arg(long, default_value_t = 10)]
     pub ramp_start: usize,
+    /// moqsplat-view: tracks added to the limit every tick (0 = no ramp)
     #[arg(long, default_value_t = 0)]
     pub ramp_step: usize,
 
-    /// moqsplat-view: where q̂_k, tile priorities and orders come from. `file` = --priorities (precomputed offline);
-    /// `online` = the tile quality model on the client, from its own pose every tick (`<catalog dir>/tile_model_online.json`
-    /// from GS-MOQT data/export_tile_model.py; --priorities is then ignored), logged to `<save-frame-dir>/q_hat.csv`
-    #[arg(long, default_value = "file")]
-    pub tile_model: String,
+    /// moqsplat-view: source of tile quality, priorities and orders
+    #[arg(long, value_enum, default_value = "file")]
+    pub tile_model: TileModelSource,
+
+    /// moqsplat-view, vcuts-view: client bandwidth estimate from bytes received, sent to the relay and logged to bw_estimate.csv
+    #[arg(long, value_enum, default_value = "off")]
+    pub bw_estimator: BwEstimator,
+
+    /// moqsplat-view: rank tiles at the predicted pose this many seconds ahead; 0 = the true pose (not with --priorities)
+    #[arg(long, default_value_t = 0.0)]
+    pub predict_horizon_s: f64,
 }

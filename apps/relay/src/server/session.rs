@@ -360,6 +360,7 @@ impl Session {
       "wait_for_streams | connection id: {}",
       context.connection_id
     );
+    let mut pace_reported = false; // the first client bandwidth estimate is logged
     loop {
       let session_context = context.clone();
       if session_context
@@ -424,6 +425,20 @@ impl Session {
             }
           };
 
+          // client bandwidth estimate (client estimates.rs: "GSBW" + f64 bytes/s), not a MoQ datagram
+          if datagram_bytes.len() == 12 && datagram_bytes.starts_with(b"GSBW") {
+            let est = f64::from_le_bytes(datagram_bytes[4..12].try_into().unwrap());
+            if let Some(c) = context.get_client().await {
+              if let Some(rate) = c.pace_from_estimate(est) {
+                if !pace_reported {
+                  pace_reported = true;
+                  warn!("[pace] connection {}: first client estimate {:.1} Mbit/s, paced at {:.1} Mbit/s from now on",
+                    connection_id, est * 8e-6, rate * 8e-6);
+                }
+              }
+            }
+            continue;
+          }
           tokio::spawn(async move {
             debug!("Received datagram from client {}", connection_id);
 

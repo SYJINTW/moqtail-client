@@ -32,7 +32,7 @@ impl Decoder for DracoDecoder {
             anyhow::bail!("Draco 解碼失敗（可能是輸入資料損壞或格式不符）");
         }
 
-        // 把 C++ 配置的記憶體複製成 Rust 的 Vec<u8>，然後釋放原本的 buffer
+        // copy the C++-allocated buffer into a Vec<u8>, then free it
         let result = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
         unsafe { draco_free_buffer(out_ptr); }
 

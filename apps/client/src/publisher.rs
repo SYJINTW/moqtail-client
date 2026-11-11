@@ -72,7 +72,6 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
 
   let ns = Tuple::from_utf8_path(&config.namespace);
 
-  // Step 1: Announce namespace on its own request stream (kept open below).
   let _namespace_stream = publish_namespace(&connection, &ns).await?;
 
   let data_config = DataConfig {
@@ -182,7 +181,6 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
   Ok(())
 }
 
-// [YC] Start from here:
 pub async fn run(moq: MoqConnection, config: PublishConfig) -> Result<()> {
   // Keep `moq` alive for the whole function: its control stream carries only
   // SETUP now, but must stay open for the session's lifetime. The PUBLISH request

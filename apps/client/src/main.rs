@@ -20,9 +20,9 @@ mod stats;
 mod subscriber;
 mod scene_model;
 mod utils;
-mod scheduler; // 告訴編譯器把 scheduler.rs 納入編譯清單
-mod models; // 告訴編譯器把 model.rs 納入編譯清單
-mod mesh_renderer; // Mesh 的 wgpu 渲染後端
+mod scheduler;
+mod models;
+mod mesh_renderer;
 mod decoders;
 mod renderers;
 mod camera_math;
@@ -34,6 +34,7 @@ mod request_policy;
 mod viewer;
 mod moqsplat_view;
 mod tile_model;
+mod estimates;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -89,7 +90,6 @@ async fn main() -> Result<(), anyhow::Error> {
       };
       publisher::run_namespace(moq_conn, config).await
     }
-    // [YC] Main part
     Command::Subscribe => {
       let config = subscriber::SubscribeConfig {
         namespace: cli.namespace,
@@ -108,10 +108,10 @@ async fn main() -> Result<(), anyhow::Error> {
         joining_start: cli.joining_start,
         joining_type: cli.joining_type.into(),
         update_forward_after: cli.update_forward_after,
-        window: cli.window, // [YC] add
-        output_dir: cli.save_frame_dir, // [YC] add
-        is_guard: cli.is_guard, // [YC] add
-        use_fetch: cli.use_fetch, // [YC] add
+        window: cli.window,
+        output_dir: cli.save_frame_dir,
+        is_guard: cli.is_guard,
+        use_fetch: cli.use_fetch,
         fps: cli.fps,
         width: cli.width,
         height: cli.height,
@@ -129,6 +129,7 @@ async fn main() -> Result<(), anyhow::Error> {
         trace: std::env::var("MOQ_TRACE_PATH").expect("vcuts-view needs MOQ_TRACE_PATH"),
         fps: cli.fps,
         out_dir: cli.save_frame_dir,
+        bw_estimator: cli.bw_estimator,
       };
       viewer::run(moq_conn, config).await
     }
@@ -151,6 +152,8 @@ async fn main() -> Result<(), anyhow::Error> {
         ramp_start: cli.ramp_start,
         ramp_step: cli.ramp_step,
         tile_model: cli.tile_model,
+        bw_estimator: cli.bw_estimator,
+        predict_horizon_s: cli.predict_horizon_s,
       };
       moqsplat_view::run(moq_conn, config).await
     }

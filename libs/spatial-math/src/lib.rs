@@ -1,7 +1,6 @@
-//! 純幾何數學工具：旋轉矩陣 <-> 四元數的轉換。
-//! 不依賴任何特定 3D representation (mesh/3DGS/LMG)，任何需要處理相機或
-//! 旋轉的 crate 都可以依賴這個而不必拖進不相關的格式解析邏輯。
+//! Rotation matrix <-> quaternion conversion, independent of any 3D representation (mesh/3DGS/LMG).
 
+/// pytorch3d's `matrix_to_quaternion`, real part first, standardized.
 /// pytorch3d's `matrix_to_quaternion`, real part first, standardized.
 pub fn rot_to_quat(m: [[f32; 3]; 3]) -> [f32; 4] {
     let (m00, m01, m02) = (m[0][0], m[0][1], m[0][2]);

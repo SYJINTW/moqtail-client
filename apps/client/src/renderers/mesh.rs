@@ -18,9 +18,6 @@ use crate::scene_model::SceneChunk;
 use anyhow::Result;
 use tracing::error;
 
-// =========================================================
-// 實作 Mesh 包裝 (純 Rust wgpu，不經過 CUDA FFI)
-// =========================================================
 pub struct MeshRasterizer {
     renderer: MeshRenderer,
 }
@@ -35,7 +32,7 @@ impl MeshRasterizer {
 
 impl RendererBackend for MeshRasterizer {
     fn init(&mut self, _max_points: usize, _floats_per_point: usize) {
-        // wgpu 的 buffer 是在 upload() 收到實際頂點數時才配置，不需要預先挖 VRAM
+        // wgpu buffers are allocated in upload() once the vertex count is known
     }
     fn upload(&mut self, chunk: SceneChunk) {
         match chunk {
@@ -48,11 +45,10 @@ impl RendererBackend for MeshRasterizer {
         }
     }
     fn render(&self, _frame_index: i32, rgb_out: &mut [u8], depth_out: Option<&mut [f32]>, _width: i32, _height: i32, _view_matrix: &[f32; 16], full_proj_matrix: &[f32; 16], _cam_pos: &[f32; 3], _tan_fovx: f32, _tan_fovy: f32) {
-        // full_proj_matrix 已經是 view * proj，直接當成 shader 的 view_proj 使用
+        // full_proj_matrix is already view * proj, used as the shader view_proj
         self.renderer.render_into(full_proj_matrix, rgb_out, depth_out);
     }
     fn free(&mut self) {
-        // wgpu 的資源會隨著 MeshRenderer 被 drop 自動釋放
     }
     fn produces_depth(&self) -> bool { true }
 }

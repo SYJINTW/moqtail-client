@@ -44,7 +44,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{RwLock, Mutex as TokioMutex, watch};
 use tracing::{error, info, warn};
 
-// [YC] add
 use std::io::Write;
 use std::time::{Duration, Instant};
 use std::thread;
@@ -53,21 +52,16 @@ use tokio::sync::mpsc as tokio_mpsc;
 use std::sync::mpsc as std_mpsc;
 use serde_json;
 
-// Scheduler
-use crate::scheduler::my_custom_scheduler;
 use crate::camera_math::view_matrix_to_quat;
 use crate::viewport_predictor::ViewportSample;
 use crate::network_predictor::NetworkSample;
 
-use minifb::{Key, Window, WindowOptions}; // For player
+use minifb::{Key, Window, WindowOptions};
 
-// Decoder
 use crate::decoders::{Decoder, DecoderRegistry, parse_layer_payload};
 
-// NeRF trace loading
 use crate::nerf_trace::load_traces_from_nerf_json;
 
-// Renderer backends
 use crate::renderers::{RendererBackend, create_renderer};
 
 
@@ -95,15 +89,15 @@ pub struct SubscribeConfig {
   pub joining_start: u64,
   pub joining_type: FetchType,
   pub update_forward_after: u64,
-  pub window: bool, // [YC] add: view directly or save as images
-  pub output_dir: String, // [YC] add: output directory for saving images
-  pub is_guard: bool, // [YC] add: if the subscriber is a guard
-  pub use_fetch: bool, // [YC] add: if the subscriber uses FETCH
+  pub window: bool,
+  pub output_dir: String,
+  pub is_guard: bool,
+  pub use_fetch: bool,
   pub fps: u32,
   pub width: u32,
   pub height: u32,
   pub max_points: usize,
-  pub request_policy: String,
+  pub request_policy: crate::cli::RequestPolicyKind,
 }
 
 /// SUBSCRIBE_TRACKS for a namespace prefix: send the request on a bidi stream
@@ -185,29 +179,19 @@ pub async fn run_subscribe_tracks(
   Ok(())
 }
 
-// [YC]: Start from here: run() in subscriber.rs
 pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     info!("[YC] Start from here: run() in subscriber.rs");
 
-    // =========================================================
-    // Setup parameters
-    // =========================================================
     
-    // Scheduler parameters
     let window_size = 30;
     
-    // Rendering
     let target_fps = config.fps;
     let width = config.width;
     let height = config.height;
-    let max_total_points = config.max_points; // --max-points (default 50M); preallocated on the GPU
+    let max_total_points = config.max_points;
     let floats_per_point = 59;
 
-    // User Traces
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace1.json";
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/trace2.json";
     let trace_path = &std::env::var("MOQ_TRACE_PATH").unwrap_or("/home/syjintw/Desktop/dataset/traces/transform_train.json".into());
-    // let trace_path = "/home/syjintw/Desktop/dataset/traces/transform_train_repeat5.json";
     
     let trace_list = load_traces_from_nerf_json(trace_path, height as f32 / width as f32, target_fps)
         .unwrap_or_else(|e| panic!("無法解析 NeRF JSON 相機軌跡檔案！{}", e));
@@ -216,36 +200,29 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
 
     info!("[Client] 開始系統啟動...");
     
-    // =========================================================
-    // Network Connection
-    // =========================================================
-    // Connect to the MOQ server
     // Keep `moq` alive for the whole function: its control stream carries only
     // SETUP now, but must stay open for the session's lifetime. Subscriptions use
     // their own bidi request streams; objects arrive on uni streams.
-    let connection = moq.connection.clone(); // 建立連線
+    let connection = moq.connection.clone();
   
-    // =========================================================
-    // 初始化所有過橋通道 (Channels)
-    // =========================================================
-    // [通道 A] Scheduler -> Network Engine (下指令)
+    // tx_req: scheduler -> network
     let (tx_req, mut rx_req) = tokio_mpsc::channel::<NetworkCommand>(32);
-    // [通道 B] Network Worker -> Render Thread (傳送解析好的點雲或網格)
+    // tx_data: network -> render
     let (tx_data, rx_data) = std_mpsc::channel::<SceneChunk>();
-    // [通道 C] Render Thread -> Window/Save Thread：watch channel，永遠只存「最新畫面」
+    // frame_tx: render -> window/save threads; keeps only the latest frame
     let (frame_tx, frame_rx) = watch::channel::<Option<Arc<FrameData>>>(None);
     let frame_rx_window = frame_rx.clone();
     let frame_rx_save = frame_rx.clone();
     let render_done = Arc::new(AtomicBool::new(false));
     let render_done_window = render_done.clone();
     let render_done_save = render_done.clone();
-    // [通道 D] Render Thread -> Scheduler (傳送即時的相機視角 Trace，含旋轉)
+    // tx_trace: render -> scheduler (camera pose per frame)
     let (tx_trace, mut rx_trace) = tokio_mpsc::unbounded_channel::<ViewportSample>();
-    // [通道 D2] Network Worker -> Scheduler (傳送即時網路狀況樣本)
+    // tx_netstat: network -> scheduler (bandwidth samples)
     let (tx_netstat, rx_netstat) = tokio_mpsc::unbounded_channel::<NetworkSample>();
-    // [通道 E] Network Worker -> Log Thread
+    // tx_log: network -> download log
     let (tx_log, rx_log) = std_mpsc::channel::<DownloadLogEntry>();
-    // [通道 F] Render Thread -> Render Log Thread
+    // tx_render_log: render -> render log
     let (tx_render_log, rx_render_log) = std_mpsc::channel::<RenderLogEntry>();
     
     let output_dir = config.output_dir.clone() + "/raw"; 
@@ -253,18 +230,16 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         error!("無法建立輸出資料夾 {}: {:?}", output_dir, e);
     });
 
-    // Streaming log
     let log_path = format!("{}/download_log.csv", config.output_dir);
     thread::spawn(move || {
         let mut wtr = csv::Writer::from_path(&log_path).expect("無法建立 log 檔案");
         while let Ok(entry) = rx_log.recv() {
             let _ = wtr.serialize(&entry);
-            let _ = wtr.flush(); // 即時 flush，方便邊跑邊尾看
+            let _ = wtr.flush();
         }
         info!("[Log Worker] Log 執行緒安全下班！");
     });
 
-    // Rendering log
     let render_log_path = format!("{}/render_log.csv", config.output_dir);
     thread::spawn(move || {
         let mut wtr = csv::Writer::from_path(&render_log_path).expect("無法建立 render log 檔案");
@@ -275,15 +250,12 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         info!("[Render Log Worker] Log 執行緒安全下班！");
     });
 
-    // =========================================================
-    // 請求 Metadata (同步等待)
-    // =========================================================
     info!("[Client] 正在發送 SUBSCRIBE 請求: metadata");
     let (meta_alias, meta_stream) = subscribe_track(
         &connection,
         &config.namespace,
-        "metadata", // 請求檔案 1
-        0, // request_id
+        "metadata",
+        0,
         config.subscriber_priority,
         config.group_order,
         config.forward,
@@ -293,7 +265,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     
     info!("[Client] 成功收到 Metadata 字節 (大小: {} bytes)，準備解析...", meta_payload.len());
 
-    // 將 JSON 字節解析為 Rust 結構體
     let scene_metadata = match serde_json::from_slice::<SceneMetadata>(&meta_payload) {
       Ok(meta) => {
         info!("[Client] 成功解析 Metadata！場景: {}, 總 Tile 數: {}", meta.scene_id, meta.total_tiles);
@@ -301,7 +272,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
       }
       Err(e) => {
         error!("[Client] 解析 Metadata 失敗，JSON 格式可能不符: {:?}", e);
-        // 由於 Metadata 是整個系統的命脈，解析失敗應該直接中斷連線
         return Err(anyhow::anyhow!("Metadata parsing failed: {}", e));
       }
     };
@@ -339,8 +309,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     );
 
     // Client bandwidth estimate: bytes received on the connection per 500 ms, sampled only while some layer was
-    // outstanding at both ends of the window (an idle link would otherwise read as a slow one). Replaces the per-layer
-    // size / decode time, which read 10-40 Gbps because the dispatcher hands over the whole file at once.
+    // outstanding at both ends of the window (an idle link would otherwise read as a slow one).
     {
         let (rx_bytes, status, tx) = (rx_bytes.clone(), download_status.clone(), tx_netstat.clone());
         tokio::spawn(async move {
@@ -362,9 +331,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         });
     }
 
-    // =========================================================
-    // Thread 1: 啟動 Save Worker (獨立 OS Thread，避免存檔卡頓)
-    // =========================================================
     let output_thread_handle = if config.window {
         info!("[Client] 啟動 Window Player 模式...");
         thread::spawn(move || {
@@ -455,22 +421,17 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         })
     };
 
-    // 先把 Metadata 的資訊拷貝出來
     let rasterizer_type = scene_metadata.rasterizer.backend.clone();
     let rasterizer_params = serde_json::Value::Null;
     
-    // Scheduler 的視錐測試需要 FOV，這是相機的固定內部參數 (跟預測的 position/rotation 無關)，
-    // 從 trace_list 隨便拿一筆即可 (目前假設整段 trace 用同一組 FOV，跟 render loop 的假設一致)。
+    // The scheduler's frustum test needs the camera FOV; the whole trace shares one.
     let (tan_fovx, tan_fovy) = trace_list
         .first()
         .map(|t| (t.tan_fovx, t.tan_fovy))
         .unwrap_or((1.0, 1.0));
 
-    // =========================================================
-    // Thread 2: 啟動 Scheduler (要完 3 個 Chunk 後進入空轉)
-    // =========================================================
     let download_status_for_scheduler = download_status.clone();
-    let policy = crate::request_policy::from_name(&config.request_policy);
+    let policy = crate::request_policy::from_kind(config.request_policy);
     let initial_viewport = trace_list.first().map(|t| ViewportSample {
         position: t.cam_pos,
         rotation: view_matrix_to_quat(&t.view_matrix),
@@ -487,47 +448,34 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             Box::new(crate::network_predictor::MovingAverageNetworkPredictor::default()),
             tan_fovx,
             tan_fovy,
-            1.0, // budget_factor: 1.0 = 100% 預測頻寬，之後可調 0.9/1.1 做實驗
+            1.0, // budget_factor
             policy,
             initial_viewport,
         ).await;
-        
-        // Old baseline schedulers (for testing):
-        // my_custom_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
-        // crate::scheduler::dependency_gating_test_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
-        // crate::scheduler::base_first_in_order_scheduler(scene_metadata, rx_trace, tx_req, download_status_for_scheduler).await;
     });
 
-    // =========================================================
-    // Thread 3: 啟動 Render Thread (只管畫圖)
-    // =========================================================
     let render_thread_handle = thread::spawn(move || {
 
         let mut rgb_buffer = vec![0u8; (width * height * 3) as usize];
         
-        // 動態選擇渲染引擎！(工廠模式，實際的 match 邏輯在 renderers::create_renderer 裡)
         let mut renderer: Box<dyn RendererBackend> = match create_renderer(rasterizer_type, width as u32, height as u32) {
             Some(r) => r,
             None => return,
         };
 
-        // Mesh 後端會多輸出一張線性深度圖
         let mut depth_buffer = renderer
             .produces_depth()
             .then(|| vec![0f32; (width * height) as usize]);
 
-        // 透過 Trait 初始化 GPU，完全不需要寫 unsafe
         renderer.init(max_total_points, floats_per_point);
 
-        // --- 階段 1: 冷啟動等待 (信任 Scheduler 會發出請求) ---
         info!("[Render] 正在阻塞等待初始資料 (等待 Scheduler 觸發網路下載)...");
-        // 這裡會卡死，直到 Network 收到第一個 layer 並送過來
+        // Blocks until the first layer arrives.
         if let Ok(chunk) = rx_data.recv() {
             info!("[Render] 收到初始資料，上傳至 GPU ({})...", describe_chunk(&chunk));
             renderer.upload(chunk);
         }
 
-        // --- 階段 2: 30 FPS 即時渲染迴圈 ---
         info!("[Render] 進入 {} FPS 渲染迴圈...", target_fps);
         let session_start = Instant::now();
         let mut all_entries: Vec<RenderLogEntry> = Vec::new();
@@ -590,7 +538,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             );
             let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
 
-            // 直接覆寫最新畫面，不等任何消費端
+            // Overwrite the latest frame; never wait for consumers.
             let frame = Arc::new(FrameData {
                 rgb: rgb_buffer.clone(),
                 depth: depth_buffer.clone(),
@@ -618,13 +566,9 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     });
 
     
-    // =========================================================
-    // Thread 4: 主迴圈：Network Engine (專心處理網路請求與任務管理)
-    // =========================================================
     let mut request_counter = 1;
     let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     
-    // 只要 Scheduler 或 Render 發送指令過來，這裡就會觸發
     while let Some(command) = rx_req.recv().await {
         match command {
             NetworkCommand::Subscribe { track_name, priority, resolution, format } => {
@@ -667,21 +611,18 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                     st.insert((tile_id.clone(), layer_id), LayerStatus::Requested);
                 }
 
-                // 派一個 Worker 去處理網路下載
                 let handle = tokio::spawn(async move {
                     let t0 = Instant::now();
                     let wall_clock_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
                     
                     let fetch_result: Result<(Vec<u8>, Instant, Instant)> = if use_fetch {
-                        // ===== FETCH 路徑：跟下面 SUBSCRIBE 一樣透過 dispatcher 分派，
-                        // 不自己 accept_uni()，避免多個 track 同時走 FETCH 時互搶 stream =====
+                        // Go through the dispatcher, not accept_uni(): concurrent FETCHes would steal each other's streams.
                         match fetch_track(&conn_clone, &ns, &track_clone, req_id, &pending_fetches_clone, &fetch_routes_clone).await {
                             Ok((payload, t_first_byte)) => Ok((payload, t0, t_first_byte)),
                             Err(e) => Err(e),
                         }
                     } else {
-                        // ===== SUBSCRIBE 路徑：透過 dispatcher 分派，不自己 accept_uni() =====
                         match subscribe_track(&conn_clone, &ns, &track_clone, req_id, priority, order, forward).await {
                             Ok((layer_alias, stream)) => {
                                 let t1 = Instant::now();
@@ -705,7 +646,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                         }
                     };
 
-                    // ===== 步驟 2：不管走哪條路徑收到資料，後續解碼/log/送進 GPU pipeline 完全一樣 =====
                     match fetch_result {
                         Ok((payload, t1, t_first_byte)) => {
                             info!("[Network Worker] 下載成功，正在解析 {} ({} bytes)", track_clone, payload.len());
@@ -790,10 +730,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
                                         resolution,
                                     };
                                     send_or_defer(&tile_registry_clone, &tx_data_clone, tile_id.clone(), layer_id, dependency.clone(), payload).await;
-                                    // 這裡不直接標記 Ready：真正的 3DGS 是否 derive 成功，
-                                    // 要等 send_or_defer/check_pending 內部呼叫 derive_lmg_gaussians 才知道，
-                                    // 目前架構下那條路徑沒有回傳值可以回報到這裡，先標記 Downloading，
-                                    // 代表「metadata 已收到，等 base mesh 到位」。
+                                    // Not Ready yet: derive_lmg_gaussians runs later in send_or_defer/check_pending and reports nothing back here.
                                     let mut st = download_status_clone.lock().await;
                                     st.insert((tile_id.clone(), layer_id), LayerStatus::Downloading);
                                 }
@@ -825,7 +762,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
             }
             
             NetworkCommand::Drop { track_name } => {
-                // 取出正在執行的任務並強制中止，釋放寶貴的網路頻寬！
                 if let Some(handle) = active_tasks.remove(&track_name) {
                     info!("[Network Engine] 中止任務: {}", track_name);
                     handle.abort(); 
@@ -841,7 +777,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
         }
     }
 
-    // 等待殘餘的任務完成 (或被 abort 結束)
     for (_, handle) in active_tasks {
         let _ = handle.await;
     }
@@ -849,7 +784,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     info!("[Client] ⏳ 等待 Render Thread 完成渲染與 GPU 資源釋放...");
     let _ = render_thread_handle.join();
 
-    // 等待存檔執行緒把 Channel 裡的圖片都消化完才准關機
     info!("[Client] ⏳ 等待 Save Worker 將所有圖片存入硬碟...");
     let _ = output_thread_handle.join();
     
@@ -866,7 +800,7 @@ async fn run_guard(
     info!("[Guard] 啟動哨兵模式，準備訂閱全部 {} 個 track...", track_meta.len());
 
     let mut kept_streams: Vec<ControlStreamHandler> = Vec::new();
-    let mut request_id_counter: u64 = 100; // 跟一般 client 的 request_id 分開，避免衝突
+    let mut request_id_counter: u64 = 100;
 
     for (track_name, (tile_id, layer_id, _dep, _codec)) in track_meta.iter() {
         let req_id = request_id_counter;
@@ -874,16 +808,16 @@ async fn run_guard(
 
         match subscribe_track(
             &connection,
-            "mymoqtail", // 或用你原本的 config.namespace
+            "mymoqtail",
             track_name,
             req_id,
-            0,   // priority
+            0,  
             GroupOrder::Ascending,
-            true, // forward
+            true,
         ).await {
             Ok((_track_alias, stream)) => {
                 info!("[Guard] 已訂閱並保留 track={} (tile={} layer={})", track_name, tile_id, layer_id);
-                kept_streams.push(stream); // 關鍵：不 drop，塞進 Vec 保留住
+                kept_streams.push(stream); // held so the subscription stays open
             }
             Err(e) => {
                 error!("[Guard] 訂閱 track={} 失敗: {:?}", track_name, e);
@@ -898,9 +832,7 @@ async fn run_guard(
         kept_streams.len()
     );
 
-    // 關鍵新增：統一的 uni-stream 消費迴圈
-    // 所有 track 的 object 資料都是透過這條 connection 上陸續開啟的 uni-stream 送來的，
-    // 必須持續 accept 並讀取，否則會卡住 relay -> guard 的 flow control。
+    // Drain every uni-stream: unread data would stall the relay -> guard flow control.
     let pending_fetches = Arc::new(RwLock::new(BTreeMap::new()));
     let mut total_objects_drained: u64 = 0;
     let mut last_log_time = Instant::now();

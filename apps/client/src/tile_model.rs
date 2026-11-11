@@ -1,14 +1,12 @@
-//! Tile quality model on the client (`moqsplat-view --tile-model online`, GS-MOQT todo item 16a): q̂_k for every tile
-//! from the client's own pose, the same numbers the offline priorities file held (GS-MOQT `data/make_tile_orders.py`,
-//! `data/client_tile_model.py`), computed every priority-loop tick instead of read from `priorities/u<p>.json`.
+//! Tile quality model on the client (`moqsplat-view --tile-model online`): q̂_k for every tile from the client's own
+//! pose, as `data/client_tile_model.py` computes it offline.
 //!
-//! Inputs (all on the client): the trace pose of the current frame, the catalog (tile centroids, per-track tile weight,
-//! axis directions) and `<dataset>/tile_model_online.json` written by GS-MOQT `data/export_tile_model.py` (LightGBM
-//! text dump, tile boxes and counts, per-tile statistics). Model = the scale-free client tile model of every scene
-//! (equal-count tiles; ClientTileModel.q_hat): v_k (edge/visibility.py tiles_in_view), cos_cam_tile, f_lNs, f_ld,
-//! f_s0-2, f_lWs, f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0.
+//! Inputs (all on the client): the pose, the catalog (tile centroids, per-track tile weight, axis directions) and
+//! `<dataset>/tile_model_online.json` from `data/export_tile_model.py` (LightGBM text dump, tile boxes and counts,
+//! per-tile statistics). Features: v_k (edge/visibility.py tiles_in_view), cos_cam_tile, f_lNs, f_ld, f_s0-2, f_lWs,
+//! f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0.
 //! Tile weight = catalog `weight_key` of the track taken (the order nearest to the tile -> camera direction).
-//! Camera as Scene.camera (VCUTS MiniCam from a NeRF c2w); float32 where the Python side computes in float32.
+//! float32 where the Python side computes in float32.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -131,7 +129,7 @@ struct Spec {
   height: u32,
 }
 
-/// The trace as the Python side reads it (float64), so poses and the field of view match the offline priorities.
+/// The trace as the Python side reads it (float64).
 #[derive(Deserialize)]
 struct Trace {
   camera_angle_x: f64,
@@ -143,8 +141,8 @@ struct TraceFrame {
   transform_matrix: [[f64; 4]; 4],
 }
 
-/// VCUTS MiniCam built as GS-MOQT edge/scheduler.py Scene.camera does (float32 world-view transform, row-vector
-/// convention: p_view = [p, 1] · wv; camera looks along +z).
+/// Camera as edge/scheduler.py Scene.camera builds it (float32 world-view transform, row-vector convention:
+/// p_view = [p, 1] · wv; camera looks along +z).
 struct Cam {
   wv: [[f32; 4]; 4],
   center: [f32; 3],
@@ -183,7 +181,7 @@ fn inv4(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
 
 impl Cam {
   fn new(c2w_nerf: &[[f64; 4]; 4], fov_x: f64, w: u32, h: u32) -> Self {
-    // client_tile_model / make_tile_orders pass the pose as float32
+    // the Python side passes the pose as float32
     let mut c2w = [[0.0f64; 4]; 4];
     for i in 0..4 {
       for j in 0..4 {
@@ -232,7 +230,6 @@ pub struct TileModel {
   mx: Vec<[f32; 3]>,
   centre: Vec<[f32; 3]>,
   trace: Trace,
-  /// catalog: tile centroids (direction choice), per-track tile weight, orders per tile, axis directions
   centroid: Vec<[f64; 3]>,
   track_weight: Vec<f64>,
   n_layers: usize,
@@ -300,7 +297,7 @@ impl TileModel {
     Ok(TileModel { spec, stat, gbdt, mn, mx, centre, trace, centroid, track_weight, n_layers, axes })
   }
 
-  /// edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
+  /// As edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
   /// right, top, bottom); no far plane.
   fn in_view(&self, cam: &Cam) -> Vec<bool> {
     let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
@@ -323,7 +320,11 @@ impl TileModel {
 
   /// The tile plan at trace frame `f` (clamped to the trace).
   pub fn plan(&self, f: usize) -> Plan {
-    let fr = &self.trace.frames[f.min(self.trace.frames.len() - 1)].transform_matrix;
+    self.plan_at(&self.trace.frames[f.min(self.trace.frames.len() - 1)].transform_matrix)
+  }
+
+  /// The tile plan at camera-to-world pose `fr` (trace row order).
+  pub fn plan_at(&self, fr: &[[f64; 4]; 4]) -> Plan {
     let nt = self.mn.len();
     let pos = [fr[0][3], fr[1][3], fr[2][3]];
     let dir: Vec<usize> = (0..nt)
@@ -347,7 +348,7 @@ impl TileModel {
     let cam = Cam::new(fr, self.trace.camera_angle_x, self.spec.width, self.spec.height);
     let w: Vec<f64> = (0..nt).map(|g| self.track_weight[g * self.n_layers + dir[g]]).collect();
     let q = self.q_client(&cam, &w);
-    // rank 0 = highest q̂ (stable: ties by tile index), priority round-half-even(255 · rank / (T − 1)) as numpy
+    // rank 0 = highest q̂; priority = round-half-even(255 · rank / (T − 1)), as numpy rounds
     let mut order: Vec<usize> = (0..nt).collect();
     order.sort_by(|&a, &b| q[b].partial_cmp(&q[a]).unwrap_or(std::cmp::Ordering::Equal));
     let mut prio = vec![0u8; nt];
@@ -424,8 +425,7 @@ mod tests {
   use super::{Gbdt, TileModel, round_half_even};
   use std::io::Write;
 
-  /// Offline dump of every trace frame's plan, in the q_hat.csv format, for the comparison with the Python q̂
-  /// (GS-MOQT output/checks/2026-11-10_rust_tile_model/compare_q_hat.py):
+  /// Dump every trace frame's plan in the q_hat.csv format, to compare with the Python q̂:
   /// TILE_MODEL_DUMP=<spec>,<catalog>,<trace>,<out.csv> cargo test -p client dump_plans -- --ignored
   #[test]
   #[ignore]

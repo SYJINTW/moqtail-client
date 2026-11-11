@@ -57,6 +57,20 @@ pub enum DeliveryMode {
   Datagram,
 }
 
+/// How and in which order the publisher sends requested tracks (publish-namespace only).
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SendPolicyKind {
+  /// Every requested track at the same time, --publisher-priority on all (unchanged testbed)
+  #[value(name = "all_at_once")]
+  AllAtOnce,
+  /// At most 4 tracks in transit; the waiting track with the most urgent subscriber priority goes next
+  #[value(name = "in_order")]
+  InOrder,
+  /// in_order, and among equal subscriber priority, base layers before enhancement layers
+  #[value(name = "base_first")]
+  BaseFirst,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Transport {
   /// WebTransport over HTTP/3 (derives an https:// URI from the moqt:// URL)
@@ -181,9 +195,8 @@ pub struct Cli {
   #[arg(long, default_value_t = 128)]
   pub publisher_priority: u8,
 
-  /// Send policy (publish-namespace only): how and in which order to send requested tracks. `all_at_once` = the testbed's unchanged behaviour: every requested track sent at the same time, --publisher-priority on all. `in_order` = at most 4 tracks in transit at a time, the waiting track with the most urgent subscriber priority (from the client) goes next. `base_first` = `in_order`, and among equal subscriber priority, base layers before enhancement layers. See send_policy.rs.
-  #[arg(long, default_value = "all_at_once")]
-  pub send_policy: String,
+  #[arg(long, value_enum, default_value = "all_at_once")]
+  pub send_policy: SendPolicyKind,
 
   /// Group order for the track (subscribe only)
   #[arg(long, value_enum, default_value = "ascending")]
@@ -261,4 +274,15 @@ pub struct Cli {
   /// Edge only: fetch every tile from the origin before accepting subscribers
   #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
   pub prefetch_all: bool,
+
+  /// Edge only: the selector ranks at the viewport predictor's pose (libs/predictors: linear regression over the last
+  /// 0.5 s of the viewer's poses) this many seconds after now, when the batch has arrived (config viewport.server_horizon_s);
+  /// 0 = the viewer's latest reported pose. Errors in <log-dir>/pose_error_<sid>.csv.
+  #[arg(long, default_value_t = 0.0)]
+  pub predict_horizon_s: f64,
+
+  /// Edge only: forward the client bandwidth estimate from each pose object to the selector (requests 104 B instead of
+  /// 96; the selector must run with --client-bw)
+  #[arg(long, default_value_t = false)]
+  pub client_bw: bool,
 }

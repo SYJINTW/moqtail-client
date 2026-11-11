@@ -128,7 +128,7 @@ fn read_u32(buf: &[u8], off: usize, ty: &str) -> u32 {
     }
 }
 
-/// 直接從記憶體 bytes 解析 mesh，不碰磁碟。
+/// Parses a mesh from memory, no disk access.
 pub fn parse_mesh_bytes(raw: &[u8]) -> Result<Mesh, String> {
     let marker = b"end_header\n";
     let hdr_end = raw
@@ -247,7 +247,7 @@ pub fn parse_mesh_bytes(raw: &[u8]) -> Result<Mesh, String> {
     Ok(Mesh { vertices, faces })
 }
 
-/// 從檔案路徑讀取並解析 mesh（保留原本行為，內部改呼叫 parse_mesh_bytes）。
+/// Reads and parses a mesh from a file, via parse_mesh_bytes.
 pub fn read_mesh(path: &Path) -> Result<Mesh, String> {
     let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
     let mut raw = Vec::new();

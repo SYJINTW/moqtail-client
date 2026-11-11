@@ -40,9 +40,7 @@ type ObjectParseResult =
 // Timeout for header and subsequent objects. 600 s, not 15: under a bandwidth cap the relay sends by priority, so a
 // low-priority stream is announced (a later stream id opens it) long before its first byte arrives.
 const DATA_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
-// Read size of a data stream. Every read re-parses a copy of the unparsed bytes, so a 1024-Gaussian object (242 kB)
-// read 1500 B at a time cost ~80x its size in copies. Edge tile fetch on Rubble (404 tiles, ~200 MB/s, 2026-11-10):
-// relay ~650 % and edge 400-650 % CPU, UDP receive drops, and the relay-edge connection hit its 7 s idle timeout.
+// Read size of a data stream. Every read re-parses a copy of the unparsed bytes, so small reads copy a large object many times over.
 const READ_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -433,18 +431,15 @@ impl RecvDataStream {
             match read_result {
               Ok(Some(n)) => {
                 if n > 0 {
-                  // debug!("RecvDataStream::read Read {} bytes", n);
                   recv_bytes.put_slice(&recv_buf[..n]);
                   timeout_at = Instant::now() + DATA_STREAM_TIMEOUT;
                 } else {
                   // Spurious read, loop again
-                  // debug!("RecvDataStream::read Read 0 bytes, spurious read");
                 }
               }
               Ok(None) => {
                 // If the stream is closed and no more data is available, break or return error
                 // otherwise, handle the remaining bytes in the next iteration
-                // debug!("RecvDataStream::read Read None (EOF or stream closed)");
                 is_closed.store(true, Ordering::Relaxed);
               }
               Err(e) => {
@@ -1149,8 +1144,8 @@ mod tests {
 
   // The reader queues the last object, closes the stream and notifies; if that happens while the consumer is between
   // its queue check and its wait, the wake-up must not be lost (notify_waiters stores no permit). No read task here:
-  // the test plays the reader, many times. It lands in the gap only rarely: the code before the fix failed once in
-  // 620 000 rounds (2026-11-10), so a pass is weak evidence; a failure is a real lost wake-up.
+  // the test plays the reader, many times. It lands in the gap only rarely, so a pass is weak evidence;
+  // a failure is a real lost wake-up.
   #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
   async fn test_close_between_check_and_wait_is_not_lost() {
     let (_send, recv) = setup_stream_pair().await;

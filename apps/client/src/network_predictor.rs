@@ -1,4 +1,4 @@
-//! 網路狀況預測器：吃一段歷史樣本，吐出對「現在」的頻寬/RTT 預測。
+//! Network predictor: takes a history of samples, returns the current bandwidth/RTT prediction.
 
 #[derive(Debug, Clone, Copy)]
 pub struct NetworkSample {
@@ -17,7 +17,7 @@ pub trait NetworkPredictor: Send + Sync {
     fn predict(&self, history: &[NetworkSample]) -> NetworkCondition;
 }
 
-/// Baseline：最近 window_size 筆的移動平均。
+/// Baseline: moving average over the last `window_size` samples.
 pub struct MovingAverageNetworkPredictor {
     pub window_size: usize,
 }
@@ -31,7 +31,7 @@ impl Default for MovingAverageNetworkPredictor {
 impl NetworkPredictor for MovingAverageNetworkPredictor {
     fn predict(&self, history: &[NetworkSample]) -> NetworkCondition {
         if history.is_empty() {
-            // 冷啟動時沒有任何歷史資料的保守預設值，避免 budget 算成 0 或爆量請求。
+            // Conservative default with no history, so the budget is neither 0 nor a burst of requests.
             return NetworkCondition { throughput_mbps: 1.0, rtt_ms: 100.0 };
         }
         let n = self.window_size.min(history.len());
@@ -64,7 +64,7 @@ mod tests {
             NetworkSample { timestamp_ms: 100.0, throughput_mbps: 10.0, rtt_ms: 20.0 },
             NetworkSample { timestamp_ms: 200.0, throughput_mbps: 20.0, rtt_ms: 30.0 },
         ];
-        // window_size=2 應該只平均最後兩筆 (10.0, 20.0)，忽略最早的 100.0
+        // window_size=2 averages only the last two (10.0, 20.0), ignoring the earliest 100.0
         let cond = p.predict(&history);
         assert!((cond.throughput_mbps - 15.0).abs() < 1e-6, "got {}", cond.throughput_mbps);
         assert!((cond.rtt_ms - 25.0).abs() < 1e-6, "got {}", cond.rtt_ms);

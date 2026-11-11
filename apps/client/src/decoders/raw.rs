@@ -1,7 +1,7 @@
 use super::Decoder;
 use anyhow::Result;
 
-/// 資料本來就沒壓縮，原封不動傳回去。
+/// Data is not compressed; returned unchanged.
 pub struct RawDecoder;
 
 impl Decoder for RawDecoder {

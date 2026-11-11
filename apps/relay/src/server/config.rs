@@ -105,6 +105,12 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub write_kbps_exempt_first: u64,
 
+  /// Pace each subscriber connection (not the first --write-kbps-exempt-first) at this factor x the bandwidth estimate
+  /// its client reports in a datagram (client --bw-estimator, `estimates.rs`); unpaced (or at --write-kbps-limit if
+  /// set) until the first report. 0 = off.
+  #[arg(long, default_value_t = 0.0)]
+  pub pace_from_client: f64,
+
   /// URI advertised to clients in GOAWAY so they can migrate to another relay.
   /// Empty reuses the current URI. Future admin API overrides this at runtime.
   #[arg(long)]
@@ -139,6 +145,8 @@ pub struct AppConfig {
   /// 0 = unlimited. Non-zero caps relay writes to this many kbps per subscriber connection.
   pub write_kbps_limit: u64,
   pub write_kbps_exempt_first: u64,
+  /// >0: pace at this factor x the client's reported bandwidth estimate
+  pub pace_from_client: f64,
   /// Default GOAWAY redirect URI; the runtime value lives on `Server`.
   pub redirect_uri: Option<String>,
   pub max_upstream_fetch_gaps: u64,
@@ -170,6 +178,7 @@ impl AppConfig {
         max_publish_streams: cli.max_publish_streams,
         write_kbps_limit: cli.write_kbps_limit,
         write_kbps_exempt_first: cli.write_kbps_exempt_first,
+        pace_from_client: cli.pace_from_client,
         redirect_uri: cli.redirect_uri,
         max_upstream_fetch_gaps: cli.max_upstream_fetch_gaps,
         upstream_fetch_timeout: Duration::from_secs(cli.upstream_fetch_timeout_secs),
@@ -293,6 +302,7 @@ mod tests {
       max_publish_streams: 0,
       write_kbps_limit: 0,
       write_kbps_exempt_first: 0,
+      pace_from_client: 0.0,
       redirect_uri: None,
       max_upstream_fetch_gaps: 10,
       upstream_fetch_timeout: Duration::from_secs(10),

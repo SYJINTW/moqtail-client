@@ -93,27 +93,24 @@ impl ReceptionStats {
   }
 }
 
-// =========================================================
-// Download / Render Log — 每個 layer 下載一筆、每個 frame 渲染一筆，
-// 供 subscriber 在跑完之後彙整、輸出 CSV/摘要。
-// =========================================================
+// Download and render logs: one row per layer downloaded, one per frame rendered.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DownloadLogEntry {
-  pub timestamp_ms: u128,      // wall clock (epoch ms)，方便對到其他系統的 log
+  pub timestamp_ms: u128,      // wall clock (epoch ms)
   pub track_name: String,
   pub tile_id: String,
   pub layer_id: u32,
-  pub relay_url: String,       // 你連線用的 relay 位址
-  pub codec: String,               // 這個 layer 用的 codec
-  pub subscribe_rtt_ms: f64,   // 送出 SUBSCRIBE -> 收到 SubscribeOk
-  pub ttfb_ms: f64,            // SubscribeOk -> 收到第一個 object (Time to First Byte)
-  pub download_ms: f64,        // 第一個 object -> 收完整份
-  pub decode_ms: f64,              // 解碼耗時
-  pub total_ms: f64,           // 從頭到尾
-  pub compressed_bytes: usize,     // 壓縮後大小（原本的 size_bytes 改名更清楚）
-  pub decompressed_bytes: usize,   // 解壓縮後大小
+  pub relay_url: String,
+  pub codec: String,
+  pub subscribe_rtt_ms: f64,   // SUBSCRIBE sent -> SubscribeOk
+  pub ttfb_ms: f64,            // SubscribeOk -> first object (TTFB)
+  pub download_ms: f64,        // first object -> complete
+  pub decode_ms: f64,
+  pub total_ms: f64,
+  pub compressed_bytes: usize,
+  pub decompressed_bytes: usize,
   pub throughput_mbps: f64,
-  pub cache_hit_guess: bool,        // 用 TTFB 猜的，非權威，見下方說明
+  pub cache_hit_guess: bool,        // guessed from TTFB, not authoritative
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -155,7 +152,7 @@ pub fn print_render_summary(entries: &[RenderLogEntry], total_elapsed: Duration,
   info!("========================================");
 }
 
-/// 把渲染出的 depth buffer 轉成灰階 PNG 存檔，方便肉眼檢查景深是否正確。
+/// Save the depth buffer as a grayscale PNG for visual inspection.
 pub fn save_depth_preview(output_dir: &str, frame_index: usize, depth: &[f32], width: usize, height: usize) {
   let (mut near, mut far) = (f32::MAX, f32::MIN);
   for &d in depth.iter().filter(|d| **d > 0.0 && d.is_finite()) {
@@ -168,9 +165,9 @@ pub fn save_depth_preview(output_dir: &str, frame_index: usize, depth: &[f32], w
     .iter()
     .map(|&d| {
       if d <= 0.0 || !d.is_finite() {
-        0 // 背景
+        0 // background
       } else {
-        // 越近越亮，方便肉眼判斷前後關係
+        // nearer is brighter
         (255.0 * (1.0 - (d - near) / span)).clamp(1.0, 255.0) as u8
       }
     })

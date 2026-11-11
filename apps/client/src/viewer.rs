@@ -1,9 +1,9 @@
-//! VCUTS viewer (`-c vcuts-view`): one subscriber of the VCUTS edge (`moqtail-server -c edge`). No rendering:
-//! it publishes its pose from a trace and logs which Gaussians arrived when; quality is rendered offline
-//! (`GS-MOQT/edge/eval_quality.py`).
+//! Pose reporter (`-c vcuts-view`): one subscriber of the server's edge sender. No rendering: it publishes its pose
+//! from a trace and logs which Gaussians arrived when.
 //!
 //! - publishes namespace `pose/<sid>`; on the relay's SUBSCRIBE for track `pose` it sends one object per trace frame
-//!   at `--fps`: t f64, frame u32, c2w 16 x f32 (trace row order), fov_x f32, bytes_rx u64 (88 B)
+//!   at `--fps`: t f64, frame u32, c2w 16 x f32 (trace row order), fov_x f32, bytes_rx u64, client bandwidth estimate
+//!   f64 bytes/s (0 = none) (96 B)
 //! - subscribes `edge`/`<sid>`; every object is a batch: count u32, count x u32 flat positions, count x rows
 //! - writes `<out>/arrivals.bin` (per batch: t_us u64, count u32, count x u32) and `<out>/arrivals.csv`
 
@@ -36,10 +36,12 @@ pub struct ViewConfig {
   pub trace: String,
   pub fps: u32,
   pub out_dir: String,
+  pub bw_estimator: crate::cli::BwEstimator,
 }
 
 pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
   std::fs::create_dir_all(&cfg.out_dir)?;
+  let bw_kind = cfg.bw_estimator.kind();
   let trace: NeRfDatasetJson = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.trace)?))?;
   let conn = moq.connection.clone();
 
@@ -56,7 +58,7 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
   let c = conn.clone();
   tokio::spawn(async move {
     let mut alias_tx = Some(alias_tx);
-    let mut kept = Vec::new(); // keep request streams open while the edge holds the subscription
+    let mut kept = Vec::new(); // request streams stay open while the edge holds the subscription
     while let Ok((send, recv)) = c.accept_bi().await {
       let mut rs = ControlStreamHandler::new(send, recv);
       if let Ok(ControlMessage::Subscribe(m)) = rs.next_message().await {
@@ -85,6 +87,7 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
   );
   let (send, recv) = conn.open_bi().await?;
   let mut deliver_rs = ControlStreamHandler::new(send, recv);
+  let t_sub = Instant::now();
   deliver_rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
   match deliver_rs.next_message().await {
     Ok(ControlMessage::SubscribeOk(m)) => info!("[view] edge/{} subscribed (track_alias={})", cfg.sid, m.track_alias),
@@ -93,6 +96,11 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
 
   // 3. receive batches
   let t0 = Instant::now();
+  // SUBSCRIBE send time on the arrivals.csv clock (negative: before t0)
+  std::fs::write(
+    format!("{}/subscribes.csv", cfg.out_dir),
+    format!("t_s,request_id,track_alias,track\n{:.6},1,0,edge/{}\n", -t0.duration_since(t_sub).as_secs_f64(), cfg.sid),
+  )?;
   let bytes_rx = Arc::new(AtomicU64::new(0));
   let bin = Arc::new(Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{}/arrivals.bin", cfg.out_dir))?)));
   let csv = Arc::new(Mutex::new(std::fs::File::create(format!("{}/arrivals.csv", cfg.out_dir))?));
@@ -141,6 +149,11 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
     }
   });
 
+  let bw_est = match bw_kind {
+    Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(conn.clone(), bytes_rx.clone(), k, &cfg.out_dir, t0)?),
+    None => None,
+  };
+
   // 4. pose: one object per trace frame at --fps, on one long-lived stream
   let alias = tokio::time::timeout(Duration::from_secs(10), alias_rx).await??;
   let stream = conn.open_uni().await?;
@@ -149,7 +162,7 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
   let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / cfg.fps as f64));
   for (i, f) in trace.frames.iter().enumerate() {
     tick.tick().await;
-    let mut p = Vec::with_capacity(88);
+    let mut p = Vec::with_capacity(96);
     p.extend_from_slice(&(i as f64 / cfg.fps as f64).to_le_bytes());
     p.extend_from_slice(&(i as u32).to_le_bytes());
     for row in f.transform_matrix {
@@ -159,6 +172,7 @@ pub async fn run(moq: MoqConnection, cfg: ViewConfig) -> Result<()> {
     }
     p.extend_from_slice(&trace.camera_angle_x.to_le_bytes());
     p.extend_from_slice(&bytes_rx.load(Ordering::Relaxed).to_le_bytes());
+    p.extend_from_slice(&bw_est.as_ref().map_or(0.0, |e| f64::from_bits(e.load(Ordering::Relaxed))).to_le_bytes());
     let obj = SubgroupObject { object_id: i as u64, properties: Some(vec![]), object_status: None, payload: Some(Bytes::from(p)) };
     h.send_object(&Object::try_from_subgroup(obj, alias, 0, Some(0), Some(128))?, None).await?;
     h.flush().await?;
