@@ -102,6 +102,8 @@ pub enum Delivery {
   Weight,
   /// --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot takes the best quality per byte
   Window,
+  /// LTS-like: whole tiles in view, by rank, as many as one 500 ms window's budget (--known-mbps) holds
+  Whole,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
@@ -352,4 +354,16 @@ pub struct Cli {
     /// moqsplat-view: rank tiles at the predicted pose this many seconds ahead; 0 = the true pose (not with --priorities)
     #[arg(long, default_value_t = 0.0)]
     pub predict_horizon_s: f64,
+
+    /// moqsplat-view: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
+    #[arg(long, default_value_t = 0.0)]
+    pub buffer_mb: f64,
+
+    /// moqsplat-view with --buffer-mb: which track is evicted first when full (buffer.rs)
+    #[arg(long, value_enum, default_value = "lru")]
+    pub buffer_policy: crate::buffer::Policy,
+
+    /// moqsplat-view --delivery whole: link rate in Mbit/s the whole-tile request budget assumes
+    #[arg(long, default_value_t = 0.0)]
+    pub known_mbps: f64,
 }

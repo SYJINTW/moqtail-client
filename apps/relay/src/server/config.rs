@@ -303,8 +303,7 @@ mod tests {
       cache_size: 1000,
       log_folder: "/tmp".to_string(),
       cache_expiration_type: CacheExpirationType::Ttl,
-      // cache_expiration_minutes: 30,
-      cache_expiration_minutes: 1, // was 0.05: a float on a u64 field, did not compile
+      cache_expiration_minutes: 1,
       enable_object_logging: false,
       enable_token_logging: false,
       token_log_path: "/tmp/moqtail_relay_tokens.csv".to_string(),
@@ -318,6 +317,8 @@ mod tests {
       redirect_uri: None,
       max_upstream_fetch_gaps: 10,
       upstream_fetch_timeout: Duration::from_secs(10),
+      extra_ports: vec![],
+      cache_stats_dir: None,
     }
   }
 

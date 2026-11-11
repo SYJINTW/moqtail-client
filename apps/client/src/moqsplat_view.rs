@@ -9,11 +9,14 @@
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
 //! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv` to `--save-frame-dir`
+//! - `--buffer-mb`: buffer limit and replacement (buffer.rs); `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
+use crate::buffer::ClientBuffer;
 use crate::cli::{BwEstimator, Delivery, TileModelSource};
 use crate::connection::MoqConnection;
 use crate::nerf_trace::NeRfDatasetJson;
 use crate::tile_model::{Plan, TileModel};
+use crate::whole_tile::WholeTile;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -21,6 +24,7 @@ use moqtail::model::control::constant::GroupOrder;
 use moqtail::model::control::control_message::ControlMessage;
 use moqtail::model::control::request_update::RequestUpdate;
 use moqtail::model::control::subscribe::Subscribe;
+use moqtail::model::error::StreamResetCode;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::RecvDataStream;
@@ -53,6 +57,9 @@ pub struct MoqsplatConfig {
   pub tile_model: TileModelSource,
   pub bw_estimator: BwEstimator,
   pub predict_horizon_s: f64,
+  pub buffer_mb: f64,
+  pub buffer_policy: crate::buffer::Policy,
+  pub known_mbps: f64,
 }
 
 /// Per-frame tile priorities and the layer (one order of the tile) to take (`data/make_tile_orders.py`).
@@ -164,7 +171,7 @@ fn delivery_priorities(
         out[i] = Some(128);
       }
     }
-    Delivery::Rank => unreachable!("rank needs no delivery priorities"),
+    Delivery::Rank | Delivery::Whole => unreachable!("{mode:?} has no per-track delivery priorities"),
   }
   out
 }
@@ -190,23 +197,34 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   let t0 = Instant::now();
   let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
   let mut pose_src = crate::estimates::PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_horizon_s }, &cfg.out_dir)?;
+  let cat_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg.catalog)?)?;
+  let buf: Option<Arc<std::sync::Mutex<ClientBuffer>>> = if cfg.buffer_mb > 0.0 && !cfg.guard {
+    if cfg.trace.is_none() {
+      anyhow::bail!("--buffer-mb needs MOQ_TRACE_PATH");
+    }
+    let limit = (cfg.buffer_mb * 1e6 / cat.row_bytes as f64) as u64;
+    Some(Arc::new(std::sync::Mutex::new(ClientBuffer::new(&cat_json, limit, cfg.buffer_policy, Some(&cfg.out_dir))?)))
+  } else {
+    None
+  };
+  let mut whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json, cfg.known_mbps)?) } else { None };
 
   // receive: every object of every track
   let got: Arc<RwLock<HashMap<u64, u64>>> = Arc::new(RwLock::new(HashMap::new()));
   let total = Arc::new(AtomicU64::new(0));
   let csv = Arc::new(Mutex::new(std::io::BufWriter::new(std::fs::File::create(format!("{}/arrivals.csv", cfg.out_dir))?)));
-  writeln!(csv.lock().await, "t_s,track_alias,object,bytes,rows")?;
+  writeln!(csv.lock().await, "t_s,track_alias,object,bytes,rows{}", if buf.is_some() { ",kept" } else { "" })?;
   // send time of each answered SUBSCRIBE, on the arrivals.csv clock
   let subs_csv = Arc::new(std::sync::Mutex::new(std::fs::File::create(format!("{}/subscribes.csv", cfg.out_dir))?));
   writeln!(subs_csv.lock().unwrap(), "t_s,request_id,track_alias,track")?;
   let track_of: Arc<RwLock<HashMap<u64, usize>>> = Arc::new(RwLock::new(HashMap::new()));
-  let (c, got_c, total_c, csv_c, track_of_c, cat_c) =
-    (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), cat.clone());
+  let (c, got_c, total_c, csv_c, track_of_c, cat_c, buf_c) =
+    (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), cat.clone(), buf.clone());
   tokio::spawn(async move {
     let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = c.accept_uni().await {
       let (got, total, csv, pending) = (got_c.clone(), total_c.clone(), csv_c.clone(), pending.clone());
-      let (track_of, cat) = (track_of_c.clone(), cat_c.clone());
+      let (track_of, cat, buf) = (track_of_c.clone(), cat_c.clone(), buf_c.clone());
       tokio::spawn(async move {
         let h = RecvDataStream::new(stream, pending);
         let mut handler = &h;
@@ -215,14 +233,26 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           let Some(obj) = obj else { break };
           handler = next;
           let Some(p) = obj.payload else { continue };
-          let t = t0.elapsed().as_secs_f64();
+          let mut t = t0.elapsed().as_secs_f64();
           *got.write().await.entry(obj.track_alias).or_insert(0) += p.len() as u64;
           total.fetch_add(p.len() as u64, Ordering::Relaxed);
-          let rows = match track_of.read().await.get(&obj.track_alias) {
-            Some(&i) => cat.rows_in_object(i, obj.location.object, p.len() as u64).to_string(),
+          let track = track_of.read().await.get(&obj.track_alias).copied();
+          let rows = match track {
+            Some(i) => cat.rows_in_object(i, obj.location.object, p.len() as u64).to_string(),
             None => String::new(),
           };
-          let _ = writeln!(csv.lock().await, "{:.6},{},{},{},{}", t, obj.track_alias, obj.location.object, p.len(), rows);
+          // buffer: kept or dropped, timed inside its lock so the log orders arrivals and evictions as they happened
+          let kept = match (&buf, track) {
+            (Some(b), Some(i)) => {
+              let mut b = b.lock().unwrap();
+              t = t0.elapsed().as_secs_f64();
+              Some(b.on_object(t, i, obj.location.object, rows.parse().unwrap_or(0), p.len() as u64))
+            }
+            (Some(_), None) => Some(true),
+            _ => None,
+          };
+          let kept = kept.map(|k| format!(",{}", k as u8)).unwrap_or_default();
+          let _ = writeln!(csv.lock().await, "{:.6},{},{},{},{}{}", t, obj.track_alias, obj.location.object, p.len(), rows, kept);
         }
       });
     }
@@ -279,7 +309,23 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     tick.tick().await;
     ticks += 1;
     let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
-    let got_now = got.read().await.clone();
+    let mut got_now = got.read().await.clone();
+    if let Some(b) = &buf {
+      // buffer: evict, then a track's received count = bytes held now; an evicted track is unsubscribed (its request
+      // task resets the stream) and counts as never requested, so its direction is picked again
+      let evictable: Vec<bool> = subs.iter().map(Option::is_some).collect();
+      let mut b = b.lock().unwrap();
+      for i in b.tick(t0.elapsed().as_secs_f64(), frame, trace.as_ref().unwrap(), cfg.fps, &evictable)? {
+        subs[i] = None;
+        asked[i] = false;
+        chosen[i / cat.n_layers] = None;
+      }
+      for (i, s) in subs.iter().enumerate() {
+        if let Some(s) = s {
+          got_now.insert(s.1, b.bytes_held(i));
+        }
+      }
+    }
     let pose_now = match &trace {
       Some(t) => Some(pose_src.at(&t.frames, cfg.fps, frame)?),
       None => None,
@@ -308,7 +354,10 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           (0..cat.groups.len()).map(|g| g * cat.n_layers + chosen[g].unwrap_or(p.dir[g])).collect();
         let got_i: Vec<u64> =
           (0..n).map(|i| subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
-        Some(delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &size, &track, &got_i, &asked))
+        Some(match (&mut whole, &trace) {
+          (Some(w), Some(t)) => w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &size, &got_i),
+          _ => delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &size, &track, &got_i, &asked),
+        })
       }
       _ => None,
     };
@@ -323,6 +372,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
           }
           let _ = tokio::time::timeout(Duration::from_secs(2), rs.next_message()).await;
         }
+        rs.reset_and_stop(StreamResetCode::Cancelled.to_u64()); // sender dropped (evicted, or the run ended): UNSUBSCRIBE
       });
       subs[i] = Some((req, alias, prio, utx)); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
     }
@@ -339,6 +389,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
         .count();
       cap.saturating_sub(open)
     };
+    let evictable: Vec<bool> = if buf.is_some() { subs.iter().map(Option::is_some).collect() } else { vec![] };
     let mut order: Vec<usize> = (0..n).collect();
     if let Some(p) = &plan {
       order.sort_by_key(|&i| p.prio[i / cat.n_layers]); // most urgent SUBSCRIBE first
@@ -368,7 +419,13 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
         None if slots == 0 => {
           chosen[g] = None; // over the limit: the direction is picked when it goes out
         }
+        None if buf.as_ref().is_some_and(|b| !b.lock().unwrap().admit(i, &evictable)) => {
+          chosen[g] = None; // buffer full and this track would be the next victim
+        }
         None => {
+          if let Some(b) = &buf {
+            b.lock().unwrap().on_subscribe(i);
+          }
           if slots != usize::MAX {
             slots -= 1; // slots > 0 here
           }

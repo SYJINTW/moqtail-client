@@ -222,6 +222,33 @@ impl Cam {
   }
 }
 
+/// edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
+/// right, top, bottom); no far plane.
+fn boxes_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], cam: &Cam) -> Vec<bool> {
+  let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
+  (0..mn.len())
+    .map(|k| {
+      let (a, b) = (mn[k], mx[k]);
+      let mut all = [true; 5];
+      for i in 0..8 {
+        let c = [if i & 4 != 0 { b[0] } else { a[0] }, if i & 2 != 0 { b[1] } else { a[1] }, if i & 1 != 0 { b[2] } else { a[2] }];
+        let [x, y, z] = cam.view(c);
+        let side = [z < 0.01, x > z * tx, -x > z * tx, y > z * ty, -y > z * ty];
+        for s in 0..5 {
+          all[s] &= side[s];
+        }
+      }
+      !all.iter().any(|&o| o)
+    })
+    .collect()
+}
+
+/// Tiles (boxes `mn`..`mx`) in view at a NeRF camera-to-world pose (`camera_angle_x` = fov_x, image `w` x `h`).
+/// Also the client buffer's and the whole-tile request's visibility test (buffer.rs, whole_tile.rs).
+pub fn tiles_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], c2w: &[[f64; 4]; 4], fov_x: f64, w: u32, h: u32) -> Vec<bool> {
+  boxes_in_view(mn, mx, &Cam::new(c2w, fov_x, w, h))
+}
+
 pub struct TileModel {
   spec: Spec,
   stat: HashMap<String, Vec<f64>>,
@@ -300,22 +327,7 @@ impl TileModel {
   /// As edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
   /// right, top, bottom); no far plane.
   fn in_view(&self, cam: &Cam) -> Vec<bool> {
-    let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
-    (0..self.mn.len())
-      .map(|k| {
-        let (a, b) = (self.mn[k], self.mx[k]);
-        let mut all = [true; 5];
-        for i in 0..8 {
-          let c = [if i & 4 != 0 { b[0] } else { a[0] }, if i & 2 != 0 { b[1] } else { a[1] }, if i & 1 != 0 { b[2] } else { a[2] }];
-          let [x, y, z] = cam.view(c);
-          let side = [z < 0.01, x > z * tx, -x > z * tx, y > z * ty, -y > z * ty];
-          for s in 0..5 {
-            all[s] &= side[s];
-          }
-        }
-        !all.iter().any(|&o| o)
-      })
-      .collect()
+    boxes_in_view(&self.mn, &self.mx, cam)
   }
 
   /// The tile plan at trace frame `f` (clamped to the trace).
