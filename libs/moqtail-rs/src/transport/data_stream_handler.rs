@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, BytesMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep_until};
@@ -33,6 +33,9 @@ use crate::model::data::subgroup_object::SubgroupObject;
 use crate::model::error::ParseError;
 use crate::transport::connection::{TransportReadError, TransportRecvStream, TransportSendStream};
 use tracing::{debug, error, info, trace};
+
+/// Bytes every data stream of this process has read from QUIC so far (before parsing), for the client's link log.
+pub static STREAM_BYTES_READ: AtomicU64 = AtomicU64::new(0);
 
 type ObjectParseResult =
   Result<(Option<u64>, Option<FetchObjectContext>, Option<Object>), ParseError>;
@@ -431,6 +434,7 @@ impl RecvDataStream {
             match read_result {
               Ok(Some(n)) => {
                 if n > 0 {
+                  STREAM_BYTES_READ.fetch_add(n as u64, Ordering::Relaxed);
                   recv_bytes.put_slice(&recv_buf[..n]);
                   timeout_at = Instant::now() + DATA_STREAM_TIMEOUT;
                 } else {

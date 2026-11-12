@@ -743,6 +743,8 @@ impl Session {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    crate::server::rate_track::connection_closed(context.connection.stable_id());
+
     info!(
       "handle_connection_close | connection closed ({})",
       context.connection_id

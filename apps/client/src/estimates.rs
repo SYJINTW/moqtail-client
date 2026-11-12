@@ -91,3 +91,30 @@ impl PoseSource {
     Ok(p)
   }
 }
+
+/// The poses the buffer values tiles at: the current trace pose and the viewport predictor's poses ¼, ½, ¾ and 1 x
+/// `horizon_s` ahead, from the frames seen so far.
+pub struct FuturePoses {
+  horizon_s: f64,
+  pred: PosePredictor,
+  next: usize,
+}
+
+impl FuturePoses {
+  pub fn new(horizon_s: f64) -> Self {
+    Self { horizon_s, pred: PosePredictor::new(), next: 0 }
+  }
+
+  pub fn at(&mut self, frames: &[NeRfFrameJson], fps: u32, frame: usize) -> Vec<C2w> {
+    while self.next <= frame {
+      self.pred.push(self.next as f64 / fps as f64, &frames[self.next].transform_matrix);
+      self.next += 1;
+    }
+    let (now, t) = (frames[frame].transform_matrix, frame as f64 / fps as f64);
+    let mut poses = vec![now];
+    for k in 1..=4 {
+      poses.push(self.pred.predict(t + self.horizon_s * k as f64 / 4.0).unwrap_or(now));
+    }
+    poses
+  }
+}

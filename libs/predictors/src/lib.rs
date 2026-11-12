@@ -3,3 +3,4 @@
 
 pub mod bandwidth;
 pub mod viewport;
+pub mod link_rate;

@@ -8,11 +8,16 @@
 //! - Score per track, the lowest is evicted first (`--buffer-policy`):
 //!   `lru`: last tick its tile was in view (ties: oldest last arrival);
 //!   `lfu`: number of ticks its tile was in view (ties: lru);
-//!   `predictive`: its tile is in view now or at a pose predicted 0.25, 0.5, 0.75 or 1 s ahead (linear regression per
-//!   pose component over the last 0.5 s of the client's own poses, L3GS §3.4; todo Decisions 2026-11-10), then
-//!   nearest to the predicted positions first.
+//!   `visibility` (old name `predictive`): its tile is in view now or at a pose predicted 0.25, 0.5, 0.75 or 1 x the
+//!   horizon ahead (linear regression per pose component over the last 0.5 s of the client's own poses, L3GS §3.4;
+//!   todo Decisions 2026-11-10), then nearest to the predicted positions first;
+//!   `quality`: the tile quality model's q̂ of its tile, the maximum over the current pose and the viewport
+//!   predictor's poses 0.25, 0.5, 0.75, 1 x the horizon ahead (computed by the request loop, `tick`'s `q_future`),
+//!   divided by the Gaussians held on the track: the least predicted quality per byte freed goes first.
 //! - Admission: while the buffer is full, a track not held is subscribed only if it scores above the lowest track
-//!   held (else it would be the next victim).
+//!   held (else it would be the next victim). `quality` adds hysteresis: full = 95 % of the limit (eviction keeps the
+//!   buffer just under the limit), a candidate must beat the victim's score by 25 %, scored per Gaussian of its whole
+//!   track, and a track evicted less than the horizon ago is not subscribed again.
 //! - Each tick evicts down to the limit minus what arrived during the last tick, so the next tick's arrivals fit.
 //!   Arrivals between ticks can still pass the limit: logged as `over_limit` in buffer.csv, warned once.
 //! - Objects of a track that is not subscribed now (evicted, still in flight) are dropped; an object already held is
@@ -34,21 +39,29 @@ pub enum Policy {
   Lru,
   /// Tile in view on the fewest ticks goes first
   Lfu,
-  /// Tile not in view now nor within 1 s of the extrapolated path goes first, farthest first
-  Predictive,
+  /// Tile not in view now nor within the horizon of the extrapolated path goes first, farthest first
+  #[value(alias = "predictive")]
+  Visibility,
+  /// Least predicted tile quality (q̂ at the poses of the next horizon) per Gaussian held goes first
+  Quality,
 }
 
-/// Seconds ahead the predictive policy looks, and the pose history it fits on.
-const AHEAD_S: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
+/// Fractions of the horizon the visibility policy looks at, and the pose history it fits on.
+const AHEAD: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
 const HISTORY_S: f64 = 0.5;
 /// The in-view test assumes a square image (fov_y = fov_x), as GS-MOQT config/gsmoqt.yaml render 1600 x 1600.
 const SQUARE: u32 = 1600;
+/// Quality policy hysteresis: share of the limit that counts as full, score margin a candidate must beat. A track
+/// evicted stays out for the horizon.
+const FULL_SHARE: f64 = 0.95;
+const MARGIN: f64 = 1.25;
 
 type Mat = [[f64; 4]; 4];
 
 pub struct ClientBuffer {
   pub limit: u64,
   policy: Policy,
+  horizon_s: f64,
   row_bytes: u64,
   n_layers: usize,
   mn: Vec<[f32; 3]>,
@@ -58,15 +71,20 @@ pub struct ClientBuffer {
   active: Vec<bool>,
   held: Vec<HashMap<u64, (u64, u64)>>,
   rows: Vec<u64>,
+  track_rows: Vec<u64>,
   bytes: Vec<u64>,
   last_arrival: Vec<f64>,
   evictions: Vec<u32>,
+  evicted_at: Vec<f64>,
+  now: f64,
   total: u64,
-  /// per tile: last tick in view, ticks in view, predictive: in view soon, distance to the predicted positions
+  /// per tile: last tick in view, ticks in view, visibility: in view soon, distance to the predicted positions
   last_used: Vec<f64>,
   uses: Vec<u64>,
   soon: Vec<bool>,
   dist: Vec<f64>,
+  /// quality: q̂ of the tile, maximum over the poses of the next horizon
+  q_future: Vec<f64>,
   /// since the last tick: Gaussians kept, objects dropped, re-requests
   tick_rows: u64,
   dropped: u64,
@@ -77,7 +95,7 @@ pub struct ClientBuffer {
 
 impl ClientBuffer {
   /// `limit` in Gaussians; tile boxes (`tile_min_corners`, `tile_max_corners`) from the dataset catalog.
-  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, out_dir: Option<&str>) -> Result<Self> {
+  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, horizon_s: f64, out_dir: Option<&str>) -> Result<Self> {
     let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
       let v: Vec<[f64; 3]> = serde_json::from_value(catalog[k].clone())
         .with_context(|| format!("--buffer-mb needs tile boxes: catalog has no {k}"))?;
@@ -101,9 +119,12 @@ impl ClientBuffer {
       None => None,
     };
     let nt = mn.len();
+    let offsets: Vec<u64> = serde_json::from_value(catalog["index_offsets"].clone()).context("catalog index_offsets")?;
+    let track_rows = offsets.windows(2).map(|w| w[1] - w[0]).collect();
     Ok(ClientBuffer {
       limit,
       policy,
+      horizon_s,
       row_bytes: catalog["row_bytes"].as_u64().context("catalog row_bytes")?,
       n_layers,
       mn,
@@ -112,14 +133,18 @@ impl ClientBuffer {
       active: vec![false; n],
       held: vec![HashMap::new(); n],
       rows: vec![0; n],
+      track_rows,
       bytes: vec![0; n],
       last_arrival: vec![f64::NEG_INFINITY; n],
       evictions: vec![0; n],
+      evicted_at: vec![f64::NEG_INFINITY; n],
+      now: 0.0,
       total: 0,
       last_used: vec![f64::NEG_INFINITY; nt],
       uses: vec![0; nt],
       soon: vec![false; nt],
       dist: vec![f64::INFINITY; nt],
+      q_future: vec![0.0; nt],
       tick_rows: 0,
       dropped: 0,
       rerequests: 0,
@@ -166,7 +191,11 @@ impl ClientBuffer {
     match self.policy {
       Policy::Lru => (self.last_used[g], self.last_arrival[i]),
       Policy::Lfu => (self.uses[g] as f64, self.last_used[g]),
-      Policy::Predictive => (if self.soon[g] { 1.0 } else { 0.0 }, -self.dist[g]),
+      Policy::Visibility => (if self.soon[g] { 1.0 } else { 0.0 }, -self.dist[g]),
+      Policy::Quality => {
+        let rows = if self.rows[i] > 0 { self.rows[i] } else { self.track_rows[i] };
+        (self.q_future[g] / rows.max(1) as f64, -(self.rows[i] as f64))
+      }
     }
   }
 
@@ -179,18 +208,29 @@ impl ClientBuffer {
   /// May track i (not held) be subscribed now? Always while the buffer has room; when full only if it scores above
   /// the lowest track held.
   pub fn admit(&self, i: usize, evictable: &[bool]) -> bool {
-    if self.total < self.limit {
+    let quality = self.policy == Policy::Quality;
+    if quality && self.now - self.evicted_at[i] < self.horizon_s {
+      return false;
+    }
+    let full = if quality { self.total as f64 >= FULL_SHARE * self.limit as f64 } else { self.total >= self.limit };
+    if !full {
       return true;
     }
     match self.victim(evictable) {
+      Some(v) if quality => self.score(i).0 > MARGIN * self.score(v).0,
       Some(v) => self.score(i) > self.score(v),
       None => true,
     }
   }
 
   /// Once per request-loop tick at time t (s) and trace frame `frame`: update the tile use counts from the pose,
-  /// evict, log. `evictable[i]` = track i may be evicted (its subscription is set up). Returns the evicted tracks.
-  pub fn tick(&mut self, t: f64, frame: usize, trace: &NeRfDatasetJson, fps: u32, evictable: &[bool]) -> Result<Vec<usize>> {
+  /// evict, log. `evictable[i]` = track i may be evicted (its subscription is set up). `q_future` = per tile q̂,
+  /// maximum over the poses of the next horizon (quality policy). Returns the evicted tracks.
+  pub fn tick(&mut self, t: f64, frame: usize, trace: &NeRfDatasetJson, fps: u32, evictable: &[bool], q_future: Option<&[f64]>) -> Result<Vec<usize>> {
+    self.now = t;
+    if let Some(q) = q_future {
+      self.q_future.copy_from_slice(q);
+    }
     let f = frame.min(trace.frames.len() - 1);
     let fov = trace.camera_angle_x as f64;
     let pose = to_f64(&trace.frames[f].transform_matrix);
@@ -201,11 +241,11 @@ impl ClientBuffer {
         self.uses[g] += 1;
       }
     }
-    if self.policy == Policy::Predictive {
+    if self.policy == Policy::Visibility {
       // the client's own past poses only: frames in the last HISTORY_S up to the current one
       let first = f.saturating_sub((HISTORY_S * fps as f64).round() as usize);
       let hist: Vec<(f64, Mat)> = (first..=f).map(|k| (k as f64 / fps as f64, to_f64(&trace.frames[k].transform_matrix))).collect();
-      let preds: Vec<Mat> = AHEAD_S.iter().map(|&h| predict_pose(&hist, f as f64 / fps as f64 + h)).collect();
+      let preds: Vec<Mat> = AHEAD.iter().map(|&h| predict_pose(&hist, f as f64 / fps as f64 + h * self.horizon_s)).collect();
       self.soon = now.clone();
       for p in &preds {
         for (g, v) in tiles_in_view(&self.mn, &self.mx, p, fov, SQUARE, SQUARE).into_iter().enumerate() {
@@ -236,6 +276,7 @@ impl ClientBuffer {
       self.held[i].clear();
       self.active[i] = false;
       self.evictions[i] += 1;
+      self.evicted_at[i] = t;
       out.push(i);
     }
     if let Some((b, e)) = &mut self.log {
@@ -318,8 +359,9 @@ mod tests {
       "track_names": ["a", "b", "c"], "n_layers": 1, "row_bytes": 236,
       "tile_min_corners": [[-1.0, -1.0, -6.0], [-1.0, -1.0, 4.0], [20.0, -1.0, -6.0]],
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, 6.0], [22.0, 1.0, -4.0]],
+      "index_offsets": [0, 100, 200, 300],
     });
-    ClientBuffer::new(&cat, limit, policy, None).unwrap()
+    ClientBuffer::new(&cat, limit, policy, 1.0, None).unwrap()
   }
 
   fn pose(x: f32, z: f32) -> [[f32; 4]; 4] {
@@ -360,7 +402,7 @@ mod tests {
     fill(&mut b, 0.1, 2, 1); // off to the side: never in view, later arrival
     fill(&mut b, 0.2, 0, 1); // ahead
     // 30 held, 30 arrived during this tick: evict to 25 - 30 → 0, in score order
-    assert_eq!(b.tick(0.3, 0, &tr, 15, &ALL).unwrap(), vec![1, 2, 0]);
+    assert_eq!(b.tick(0.3, 0, &tr, 15, &ALL, None).unwrap(), vec![1, 2, 0]);
   }
 
   #[test]
@@ -370,7 +412,7 @@ mod tests {
     fill(&mut b, 0.0, 1, 1);
     fill(&mut b, 0.1, 2, 1);
     fill(&mut b, 0.2, 0, 1);
-    b.tick(0.3, 0, &tr, 15, &ALL).unwrap(); // headroom 30 → target 0: all evicted
+    b.tick(0.3, 0, &tr, 15, &ALL, None).unwrap(); // headroom 30 → target 0: all evicted
     assert_eq!(b.held_gaussians(), 0);
     // second round: steady state, nothing arrived during the tick before
     fill(&mut b, 0.4, 1, 2);
@@ -378,7 +420,7 @@ mod tests {
     fill(&mut b, 0.6, 0, 1);
     b.tick_rows = 0;
     // 40 held, limit 30: tile 1 (never in view, oldest arrival) goes
-    assert_eq!(b.tick(0.7, 0, &tr, 15, &ALL).unwrap(), vec![1]);
+    assert_eq!(b.tick(0.7, 0, &tr, 15, &ALL, None).unwrap(), vec![1]);
     assert_eq!(b.held_gaussians(), 20);
     b.on_subscribe(1);
     assert_eq!(b.rerequests, 1);
@@ -392,27 +434,27 @@ mod tests {
     fill(&mut b, 0.0, 0, 1);
     fill(&mut b, 0.0, 2, 1);
     b.tick_rows = 0;
-    b.tick(0.1, 0, &tr, 15, &ALL).unwrap();
+    b.tick(0.1, 0, &tr, 15, &ALL, None).unwrap();
     for k in 0..3 {
-      b.tick(0.2 + k as f64 * 0.1, 1, &tr, 15, &ALL).unwrap();
+      b.tick(0.2 + k as f64 * 0.1, 1, &tr, 15, &ALL, None).unwrap();
     }
     fill(&mut b, 0.6, 1, 1); // 30 > 20
     b.tick_rows = 0;
     // uses: tile 0 = 3, tile 2 = 1, tile 1 = 0 → 1 goes; then 30 - 10 = 20 ≤ 20 stops
-    assert_eq!(b.tick(0.7, 1, &tr, 15, &ALL).unwrap(), vec![1]);
+    assert_eq!(b.tick(0.7, 1, &tr, 15, &ALL, None).unwrap(), vec![1]);
     fill(&mut b, 0.8, 1, 2); // 40: tile 1 (0 uses, 20) alone brings it to 20
     b.tick_rows = 0;
-    assert_eq!(b.tick(0.9, 1, &tr, 15, &ALL).unwrap(), vec![1]);
+    assert_eq!(b.tick(0.9, 1, &tr, 15, &ALL, None).unwrap(), vec![1]);
     fill(&mut b, 1.0, 1, 1); // 30: tile 1 again
     fill(&mut b, 1.0, 1, 0);
     b.tick_rows = 0;
     b.limit = 10;
-    assert_eq!(b.tick(1.1, 1, &tr, 15, &ALL).unwrap(), vec![1, 2]); // then tile 2 (1 use) before tile 0 (5 uses)
+    assert_eq!(b.tick(1.1, 1, &tr, 15, &ALL, None).unwrap(), vec![1, 2]); // then tile 2 (1 use) before tile 0 (5 uses)
   }
 
   #[test]
-  fn predictive_keeps_the_tile_ahead_of_the_motion() {
-    let mut b = buffer(Policy::Predictive, 20);
+  fn visibility_keeps_the_tile_ahead_of_the_motion() {
+    let mut b = buffer(Policy::Visibility, 20);
     // camera moving +x at 30 units/s looking along -z, now at the origin: tile 2 (x = 21) comes into view within 1 s
     let frames: Vec<_> = (0..8).map(|k| pose(2.0 * (k as f32 - 7.0), 0.)).collect();
     let tr = trace(frames);
@@ -421,7 +463,7 @@ mod tests {
     fill(&mut b, 0.0, 2, 1);
     b.tick_rows = 0;
     // tile 1 (behind, never soon) goes; tiles 0 (in view now) and 2 (in view ~1 s ahead) stay
-    assert_eq!(b.tick(0.5, 7, &tr, 15, &ALL).unwrap(), vec![1]);
+    assert_eq!(b.tick(0.5, 7, &tr, 15, &ALL, None).unwrap(), vec![1]);
     assert!(b.soon[0] && b.soon[2] && !b.soon[1]);
   }
 
@@ -432,14 +474,42 @@ mod tests {
     fill(&mut b, 0.0, 1, 1);
     fill(&mut b, 0.0, 2, 1);
     b.tick_rows = 0;
-    b.tick(0.1, 0, &tr, 15, &ALL).unwrap(); // full, nothing evicted (20 ≤ 20)
+    b.tick(0.1, 0, &tr, 15, &ALL, None).unwrap(); // full, nothing evicted (20 ≤ 20)
     assert!(b.admit(0, &ALL)); // tile 0 in view now: beats the lowest held
     let mut c = buffer(Policy::Lru, 20);
     fill(&mut c, 0.0, 0, 1);
     fill(&mut c, 0.0, 2, 1);
     c.tick_rows = 0;
-    c.tick(0.1, 0, &tr, 15, &ALL).unwrap();
+    c.tick(0.1, 0, &tr, 15, &ALL, None).unwrap();
     assert!(!c.admit(1, &ALL)); // tile 1 never in view: would be the next victim
+  }
+
+  #[test]
+  fn quality_evicts_least_value_per_gaussian_with_cooldown() {
+    let mut b = buffer(Policy::Quality, 25);
+    let tr = trace(vec![pose(0., 0.)]);
+    fill(&mut b, 0.0, 0, 1);
+    fill(&mut b, 0.0, 1, 1);
+    fill(&mut b, 0.0, 2, 2); // 40 held: q 0.0 / 10, 5.0 / 10, 1.0 / 20
+    b.tick_rows = 0;
+    assert_eq!(b.tick(0.5, 0, &tr, 15, &ALL, Some(&[0.0, 5.0, 1.0])).unwrap(), vec![0, 2]);
+    assert!(!b.admit(0, &ALL)); // evicted 0 s ago: stays out for the horizon (1 s)
+    b.tick(1.6, 0, &tr, 15, &ALL, Some(&[0.0, 5.0, 1.0])).unwrap();
+    assert!(b.admit(0, &ALL)); // 10 of 25 held: not full
+  }
+
+  #[test]
+  fn quality_admission_needs_a_margin_when_full() {
+    let mut b = buffer(Policy::Quality, 20);
+    let tr = trace(vec![pose(0., 0.)]);
+    fill(&mut b, 0.0, 0, 1);
+    fill(&mut b, 0.0, 1, 1); // 20 held = full
+    b.tick_rows = 0;
+    // victim: track 0 at 1.0 / 10 = 0.1 per Gaussian; candidate 2 (100 Gaussians in all): 20 / 100 = 0.2 > 0.125
+    b.tick(0.1, 0, &tr, 15, &ALL, Some(&[1.0, 3.0, 20.0])).unwrap();
+    assert!(b.admit(2, &ALL));
+    b.tick(0.2, 0, &tr, 15, &ALL, Some(&[1.0, 3.0, 11.0])).unwrap(); // 0.11 < 0.125
+    assert!(!b.admit(2, &ALL));
   }
 
   #[test]
@@ -448,7 +518,7 @@ mod tests {
     let tr = trace(vec![pose(0., 0.)]);
     fill(&mut b, 0.0, 1, 1);
     b.tick_rows = 0;
-    assert!(b.tick(0.1, 0, &tr, 15, &[true, false, true]).unwrap().is_empty());
+    assert!(b.tick(0.1, 0, &tr, 15, &[true, false, true], None).unwrap().is_empty());
   }
 
   #[test]

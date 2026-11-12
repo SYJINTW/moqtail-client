@@ -8,7 +8,7 @@
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
-//! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv`, `client.json` (resolved delivery mode, buffer, known rate; read by the scorers) to `--save-frame-dir`
+//! - writes `arrivals.csv`, `subscribes.csv`, `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `client.json` (resolved delivery mode, buffer, known rate, start time in epoch ms; read by the scorers) to `--save-frame-dir`
 //! - `--buffer-mb`: buffer limit and replacement (buffer.rs); `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
 use crate::buffer::ClientBuffer;
@@ -59,6 +59,7 @@ pub struct MoqsplatConfig {
   pub predict_horizon_s: f64,
   pub buffer_mb: f64,
   pub buffer_policy: crate::buffer::Policy,
+  pub buffer_horizon_s: f64,
   pub known_mbps: f64,
 }
 
@@ -188,6 +189,34 @@ fn priority(c2w: &[[f32; 4]; 4], centroid: &[f64; 3], w_d: f64, w_a: f64, d_max:
   (255.0 * (1.0 - dp / (w_d + w_a))).round().clamp(0.0, 255.0) as u8
 }
 
+/// `link_log.csv` every 50 ms: bytes QUIC received from the network, bytes the streams read from QUIC, bytes in completed
+/// objects (cumulative), congestion window, RTT, lost packets: where received data waits (socket, QUIC, parser) when the
+/// completed-object rate dips.
+fn spawn_link_log(conn: Arc<moqtail::transport::connection::TransportConnection>, total: Arc<AtomicU64>, out_dir: &str, t0: Instant) -> Result<()> {
+  let mut log = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/link_log.csv"))?);
+  writeln!(log, "t_s,udp_rx_bytes,stream_read_bytes,object_bytes,cwnd,rtt_ms,lost_packets")?;
+  tokio::spawn(async move {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+      tick.tick().await;
+      let Some(s) = conn.quic_stats() else { return };
+      let _ = writeln!(
+        log,
+        "{:.3},{},{},{},{},{:.2},{}",
+        t0.elapsed().as_secs_f64(),
+        s.udp_rx.bytes,
+        moqtail::transport::data_stream_handler::STREAM_BYTES_READ.load(Ordering::Relaxed),
+        total.load(Ordering::Relaxed),
+        s.path.cwnd,
+        s.path.rtt.as_secs_f64() * 1e3,
+        s.path.lost_packets
+      );
+      let _ = log.flush();
+    }
+  });
+  Ok(())
+}
+
 pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   std::fs::create_dir_all(&cfg.out_dir)?;
   let cat: Catalog = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.catalog)?))?;
@@ -195,6 +224,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   let size: Vec<u64> = (0..n).map(|i| cat.track_bytes(i)).collect();
   let conn = moq.connection.clone();
   let t0 = Instant::now();
+  let t0_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
   let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
   let mut pose_src = crate::estimates::PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_horizon_s }, &cfg.out_dir)?;
   let cat_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg.catalog)?)?;
@@ -203,7 +233,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       anyhow::bail!("--buffer-mb needs MOQ_TRACE_PATH");
     }
     let limit = (cfg.buffer_mb * 1e6 / cat.row_bytes as f64) as u64;
-    Some(Arc::new(std::sync::Mutex::new(ClientBuffer::new(&cat_json, limit, cfg.buffer_policy, Some(&cfg.out_dir))?)))
+    Some(Arc::new(std::sync::Mutex::new(ClientBuffer::new(&cat_json, limit, cfg.buffer_policy, cfg.buffer_horizon_s, Some(&cfg.out_dir))?)))
   } else {
     None
   };
@@ -213,8 +243,11 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     serde_json::json!({
       "delivery": cfg.delivery.to_possible_value().unwrap().get_name(),
       "buffer_mb": cfg.buffer_mb,
+      "buffer_policy": cfg.buffer_policy.to_possible_value().unwrap().get_name(),
+      "buffer_horizon_s": cfg.buffer_horizon_s,
       "known_mbps": cfg.known_mbps,
       "guard": cfg.guard,
+      "t0_epoch_ms": t0_epoch_ms,
     })
     .to_string(),
   )?;
@@ -230,7 +263,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   writeln!(subs_csv.lock().unwrap(), "t_s,request_id,track_alias,track")?;
   let track_of: Arc<RwLock<HashMap<u64, usize>>> = Arc::new(RwLock::new(HashMap::new()));
   let (c, got_c, total_c, csv_c, track_of_c, cat_c, buf_c) =
-    (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), cat.clone(), buf.clone());
+    (conn.clone(), got.clone(), total.clone(), csv.clone(), track_of.clone(), Arc::new(cat.clone()), buf.clone());
   tokio::spawn(async move {
     let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = c.accept_uni().await {
@@ -269,6 +302,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     }
   });
 
+  spawn_link_log(conn.clone(), total.clone(), &cfg.out_dir, t0)?;
   if let Some(k) = bw_kind {
     crate::estimates::spawn_bandwidth_reporter(total.clone(), k, &cfg.out_dir, t0)?;
   }
@@ -312,6 +346,18 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     }
     None => None,
   };
+  let mut prio_csv = if cfg.guard {
+    None
+  } else {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{}/priorities.csv", cfg.out_dir))?);
+    writeln!(f, "t_s,track,priority")?;
+    Some(f)
+  };
+  let mut future = (buf.is_some() && cfg.buffer_policy == crate::buffer::Policy::Quality)
+    .then(|| crate::estimates::FuturePoses::new(cfg.buffer_horizon_s));
+  if future.is_some() && online.is_none() {
+    anyhow::bail!("--buffer-policy quality needs --tile-model online");
+  }
   let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, fixed once subscribed
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
   let mut updates = 0u64;
@@ -319,14 +365,27 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   loop {
     tick.tick().await;
     ticks += 1;
-    let frame = ((t0.elapsed().as_secs_f64() * cfg.fps as f64) as usize).min(n_frames - 1);
+    let t_tick = t0.elapsed().as_secs_f64();
+    let frame = ((t_tick * cfg.fps as f64) as usize).min(n_frames - 1);
     let mut got_now = got.read().await.clone();
     if let Some(b) = &buf {
       // buffer: evict, then a track's received count = bytes held now; an evicted track is unsubscribed (its request
       // task resets the stream) and counts as never requested, so its direction is picked again
       let evictable: Vec<bool> = subs.iter().map(Option::is_some).collect();
+      let q_future: Option<Vec<f64>> = match (&mut future, &online) {
+        (Some(f), Some(m)) => {
+          let mut q = vec![0.0f64; cat.groups.len()];
+          for p in f.at(&trace.as_ref().unwrap().frames, cfg.fps, frame) {
+            for (qg, v) in q.iter_mut().zip(m.plan_at(&p.map(|r| r.map(|v| v as f64))).q) {
+              *qg = qg.max(v);
+            }
+          }
+          Some(q)
+        }
+        _ => None,
+      };
       let mut b = b.lock().unwrap();
-      for i in b.tick(t0.elapsed().as_secs_f64(), frame, trace.as_ref().unwrap(), cfg.fps, &evictable)? {
+      for i in b.tick(t_tick, frame, trace.as_ref().unwrap(), cfg.fps, &evictable, q_future.as_deref())? {
         subs[i] = None;
         asked[i] = false;
         chosen[i / cat.n_layers] = None;
@@ -444,6 +503,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
             slots -= 1; // slots > 0 here
           }
           asked[i] = true;
+          if let Some(w) = &mut prio_csv {
+            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
+          }
           let req = next_req;
           next_req += 1;
           // from the first object: the relay serves a late joiner the cached track
@@ -490,12 +552,17 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
         }
         Some((req, alias, old, utx)) => {
           // changed priority on a track still downloading: REQUEST_UPDATE
-          if prio != *old && got_now.get(&*alias).copied().unwrap_or(0) < size[i] {
-            let up = RequestUpdate::new(next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
-            next_req += 1;
-            let _ = utx.send(up);
-            *old = prio;
-            updates += 1;
+          if got_now.get(&*alias).copied().unwrap_or(0) < size[i] {
+            if prio != *old {
+              let up = RequestUpdate::new(next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
+              next_req += 1;
+              let _ = utx.send(up);
+              *old = prio;
+              updates += 1;
+            }
+            if let Some(w) = &mut prio_csv {
+              writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], *old)?;
+            }
           }
         }
       }
@@ -513,6 +580,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
   }
   csv.lock().await.flush()?;
   if let Some(w) = &mut q_csv {
+    w.flush()?;
+  }
+  if let Some(w) = &mut prio_csv {
     w.flush()?;
   }
   info!(

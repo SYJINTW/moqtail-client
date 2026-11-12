@@ -446,7 +446,7 @@ impl MOQTClient {
 
     if let Some(s) = send_stream {
       let mut stream = s.lock().await;
-      match stream.write_all(&object).await {
+      match stream.write_all_bytes(object.clone()).await {
         Ok(..) => {
           if let Some(e) = self.stream_log.lock().unwrap().get_mut(stream_id.get_stream_id().as_str()) {
             e.1 += object.len() as u64;

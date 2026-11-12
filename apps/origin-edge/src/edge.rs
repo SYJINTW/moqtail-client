@@ -7,6 +7,7 @@
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
 //! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, then the rows: count x row
 //! bytes (codec raw) or one SPZ blob of the batch's Gaussians (codec spz; self-contained, positions stay raw).
+//! The relay's QUIC rate toward the viewer (`--bw-source relay`): track `rate/<sid>`, objects of `predictors::link_rate::LinkRate`.
 //! Pose track objects (`client -c vcuts-view`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
 //! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate). `--predict-horizon-s`: the selector gets
 //! the viewport predictor's pose (libs/predictors, fed every pose object) instead of the latest one.
@@ -29,6 +30,7 @@ use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
+use predictors::link_rate::LinkRate;
 use predictors::viewport::{ErrorLog, PosePredictor};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -69,7 +71,7 @@ pub struct EdgeConfig {
   pub log_dir: String,
   pub prefetch_all: bool,
   pub predict_horizon_s: f64,
-  pub client_bw: bool,
+  pub bw_source: crate::cli::BwSource,
 }
 
 const PUB_PRIO: u8 = 128;
@@ -257,7 +259,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   // scheduler handshake: tile offsets
   let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
-  probe.write_all(&request_size(cfg.client_bw).to_le_bytes()).await?;
+  probe.write_all(&request_size(cfg.bw_source).to_le_bytes()).await?;
   let n_tiles = probe.read_u32_le().await? as usize;
   let mut offsets = vec![0u64; n_tiles + 1];
   for o in offsets.iter_mut() {
@@ -350,9 +352,34 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
 const VIEWER_GONE: Duration = Duration::from_secs(3);
 
-/// Bytes of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW); sent on connect so the selector can check it runs with the same --client-bw.
-fn request_size(client_bw: bool) -> u32 {
-  if client_bw { 104 } else { 96 }
+/// Bytes of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW); sent on connect so the selector can check it runs with the same --bw-in-request.
+fn request_size(bw_source: crate::cli::BwSource) -> u32 {
+  if bw_source == crate::cli::BwSource::None { 96 } else { 104 }
+}
+
+/// Subscribes to the relay's `rate/<sid>` track (relay `rate_track.rs`): the latest sample is on the returned channel,
+/// every sample is logged to `<log_dir>/link_rate_<sid>.csv` with the time it arrived here. The returned stream handler
+/// keeps the subscription open.
+async fn subscribe_link_rate(
+  conn: &Arc<TransportConnection>,
+  routes: &Routes,
+  request_id: u64,
+  sid: &str,
+  log_dir: &str,
+  t0: Instant,
+) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
+  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id).await?;
+  let mut log = std::fs::File::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
+  writeln!(log, "t_edge_s,t_relay_s,bytes_per_s,rtt_s,cwnd")?;
+  let (tx, watch) = watch::channel(None);
+  tokio::spawn(async move {
+    while let Some(p) = rx.recv().await {
+      let Some(r) = LinkRate::decode(&p) else { continue };
+      let _ = writeln!(log, "{:.4},{:.4},{:.0},{:.5},{}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd);
+      let _ = tx.send(Some(r));
+    }
+  });
+  Ok((rs, watch))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,6 +398,15 @@ async fn session(
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
   let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
   let (pose_tx, pose_w) = watch::channel::<Option<Pose>>(None);
+  let _link_rate_rs;
+  let link_rate_w = if cfg.bw_source == crate::cli::BwSource::Relay {
+    let id = request_ids.fetch_add(1, Ordering::Relaxed);
+    let (rs, w) = subscribe_link_rate(conn, routes, id, sid, &cfg.log_dir, t0).await?;
+    _link_rate_rs = rs;
+    Some(w)
+  } else {
+    None
+  };
   // viewport predictor fed with every pose; its predictions scored once the pose of their target time arrives
   let predict = cfg.predict_horizon_s > 0.0;
   let pred = Arc::new(std::sync::Mutex::new((PosePredictor::new(), ErrorLog::new())));
@@ -402,13 +438,15 @@ async fn session(
   });
 
   let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
-  sched.write_all(&request_size(cfg.client_bw).to_le_bytes()).await?;
+  sched.write_all(&request_size(cfg.bw_source).to_le_bytes()).await?;
   let n_tiles = sched.read_u32_le().await? as usize;
   let mut skip = vec![0u8; (n_tiles + 1) * 8];
   sched.read_exact(&mut skip).await?;
 
   let mut log = std::fs::File::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
   writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes")?;
+  // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
+  let mut pos_log = std::fs::File::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut group: u64 = 0;
@@ -437,7 +475,7 @@ async fn session(
         c2w = std::array::from_fn(|k| p[k / 4][k % 4]);
       }
     }
-    let mut req = Vec::with_capacity(request_size(cfg.client_bw) as usize);
+    let mut req = Vec::with_capacity(request_size(cfg.bw_source) as usize);
     req.extend_from_slice(&sid_num.to_le_bytes());
     req.extend_from_slice(&pose.t.to_le_bytes());
     req.extend_from_slice(&pose.bytes_rx.to_le_bytes());
@@ -446,8 +484,13 @@ async fn session(
     }
     req.extend_from_slice(&pose.fov_x.to_le_bytes());
     req.extend_from_slice(&last_coded_bytes.to_le_bytes());
-    if cfg.client_bw {
-      req.extend_from_slice(&pose.bw_est.to_le_bytes());
+    match cfg.bw_source {
+      crate::cli::BwSource::None => {}
+      crate::cli::BwSource::Client => req.extend_from_slice(&pose.bw_est.to_le_bytes()),
+      crate::cli::BwSource::Relay => {
+        let bytes_per_s = link_rate_w.as_ref().and_then(|w| *w.borrow()).map_or(0.0, |r| r.bytes_per_s);
+        req.extend_from_slice(&bytes_per_s.to_le_bytes());
+      }
     }
     sched.write_all(&req).await?;
     last_coded_bytes = 0; // reported once
@@ -548,6 +591,13 @@ async fn session(
     if matches!(cfg.codec, Codec::Spz { .. }) {
       last_coded_bytes = bytes as u64;
     }
+    let mut rec = Vec::with_capacity(12 + 4 * pos.len());
+    rec.extend_from_slice(&group.to_le_bytes());
+    rec.extend_from_slice(&(pos.len() as u32).to_le_bytes());
+    for p in &pos {
+      rec.extend_from_slice(&p.to_le_bytes());
+    }
+    pos_log.write_all(&rec)?;
     writeln!(
       log,
       "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{}",

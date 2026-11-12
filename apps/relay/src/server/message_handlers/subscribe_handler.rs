@@ -275,6 +275,11 @@ async fn handle_subscribe_message(
     return Ok(());
   }
 
+  crate::server::rate_track::note_viewer(&track_namespace, &sub.track_name, &client);
+  if crate::server::rate_track::is_rate_request(&track_namespace) {
+    return crate::server::rate_track::serve(client, stream_handler, sub, context).await;
+  }
+
   // find who is the publisher
   // first we try with the full track name
   // if not found, we try with the announced track namespace

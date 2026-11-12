@@ -220,13 +220,13 @@ mod tests {
     fn subscriber_priority_dominates() {
         // visible enhancement layer (sub 0) beats invisible base layer (sub 2)
         assert!(BaseFirst.plan("tile_0_0_0_2", Some(0)).stream_priority > BaseFirst.plan("tile_1_0_0_0", Some(2)).stream_priority);
-        let m = from_name("in_order", 128);
+        let m = from_kind(SendPolicyKind::InOrder, 128);
         assert!(m.plan("tile_0_0_0_1", Some(0)).stream_priority > m.plan("tile_0_0_0_0", Some(2)).stream_priority);
     }
 
     #[test]
     fn all_at_once_keeps_cli_priority() {
-        let s = from_name("all_at_once", 128);
+        let s = from_kind(SendPolicyKind::AllAtOnce, 128);
         assert_eq!(s.plan("tile_0_0_0_1", Some(0)).publisher_priority, 128);
         assert!(s.plan("metadata", None).stream_priority.is_none());
     }

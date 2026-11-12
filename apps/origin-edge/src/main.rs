@@ -119,7 +119,7 @@ async fn main() -> Result<(), anyhow::Error> {
         log_dir: cli.log_dir,
         prefetch_all: cli.prefetch_all,
         predict_horizon_s: cli.predict_horizon_s,
-        client_bw: cli.client_bw,
+        bw_source: cli.bw_source,
       };
       edge::run(moq_conn, config).await
     }

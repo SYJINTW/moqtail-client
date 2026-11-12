@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::{error, info};
 use wtransport::Identity;
+use crate::server::rate_probe::RateProbe;
 use wtransport::quinn::congestion::BbrConfig;
 use wtransport::quinn::{self, TransportConfig};
 
@@ -221,7 +222,7 @@ impl AppConfig {
   /// added by `build_default_tls_config`) and the MOQT versions (raw QUIC), and the
   /// accept loop in `Server::start` demultiplexes by the negotiated protocol before
   /// handing the connection to either path. See `Server::start` for the demux.
-  pub async fn build_quic_endpoint(&self, port: u16) -> Result<quinn::Endpoint> {
+  pub async fn build_quic_endpoint(&self, port: u16) -> Result<(quinn::Endpoint, quinn::ServerConfig)> {
     let identity = match Identity::load_pemfiles(&self.cert_file, &self.key_file).await {
       Ok(identity) => identity,
       Err(e) => {
@@ -242,7 +243,25 @@ impl AppConfig {
 
     let quic_crypto_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)?;
 
-    // set up BBR congestion control
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto_config));
+    server_config.transport_config(Arc::new(self.transport_config(Arc::new(RateProbe::default()))?));
+
+    let socket = bind_dual_stack_udp_socket(port)?;
+    let runtime = quinn::default_runtime()
+      .ok_or_else(|| anyhow::anyhow!("no async runtime found for QUIC endpoint"))?;
+    let endpoint = quinn::Endpoint::new(
+      quinn::EndpointConfig::default(),
+      Some(server_config.clone()),
+      socket,
+      runtime,
+    )?;
+
+    Ok((endpoint, server_config))
+  }
+
+  /// QUIC settings of one connection: congestion control (the oracle writes its rate to `probe`), send buffer, stream
+  /// limits. Each connection gets its own (`Server::accept_incoming`), so the relay can read the rate of one viewer's oracle.
+  pub fn transport_config(&self, probe: Arc<RateProbe>) -> Result<TransportConfig> {
     let mut transport_config = TransportConfig::default();
     match self.cc {
       CongestionControl::Bbr => transport_config.congestion_controller_factory(Arc::new(BbrConfig::default())),
@@ -255,6 +274,7 @@ impl AppConfig {
         transport_config.congestion_controller_factory(Arc::new(crate::server::oracle_cc::OracleFactory {
           rate,
           bbr_first: self.bbr_first_connections,
+          probe,
         }))
       }
     };
@@ -266,21 +286,7 @@ impl AppConfig {
     if self.send_window_mb > 0 {
       transport_config.send_window(self.send_window_mb << 20);
     }
-
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto_config));
-    server_config.transport_config(Arc::new(transport_config));
-
-    let socket = bind_dual_stack_udp_socket(port)?;
-    let runtime = quinn::default_runtime()
-      .ok_or_else(|| anyhow::anyhow!("no async runtime found for QUIC endpoint"))?;
-    let endpoint = quinn::Endpoint::new(
-      quinn::EndpointConfig::default(),
-      Some(server_config),
-      socket,
-      runtime,
-    )?;
-
-    Ok(endpoint)
+    Ok(transport_config)
   }
 
   /// The concurrent request-stream limit applied to the QUIC endpoint via

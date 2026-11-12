@@ -158,6 +158,7 @@ async fn main() -> Result<(), anyhow::Error> {
         predict_horizon_s: cli.predict_horizon_s,
         buffer_mb: cli.buffer_mb,
         buffer_policy: cli.buffer_policy,
+        buffer_horizon_s: cli.buffer_horizon_s,
         known_mbps: cli.known_mbps,
       };
       moqsplat_view::run(moq_conn, config).await

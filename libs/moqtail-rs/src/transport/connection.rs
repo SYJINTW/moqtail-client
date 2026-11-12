@@ -165,6 +165,15 @@ impl TransportSendStream {
     }
   }
 
+  /// Like `write_all`, but raw QUIC queues the buffer itself instead of copying it: the copy of `write_all` runs inside
+  /// quinn's connection lock, which every stream write, priority change and packet of that connection also takes.
+  pub async fn write_all_bytes(&mut self, buf: bytes::Bytes) -> Result<(), TransportWriteError> {
+    match self {
+      Self::WebTransport(s) => s.write_all(&buf).await.map_err(Into::into),
+      Self::Quic(s) => s.write_chunk(buf).await.map_err(Into::into),
+    }
+  }
+
   pub async fn finish(&mut self) -> Result<(), TransportWriteError> {
     match self {
       Self::WebTransport(s) => s.finish().await.map_err(Into::into),
@@ -263,6 +272,14 @@ impl TransportConnection {
     match self {
       Self::WebTransport(c) => c.stable_id(),
       Self::Quic(c) => c.stable_id(),
+    }
+  }
+
+  /// QUIC counters of a raw-QUIC connection; None for WebTransport.
+  pub fn quic_stats(&self) -> Option<quinn::ConnectionStats> {
+    match self {
+      Self::Quic(c) => Some(c.stats()),
+      Self::WebTransport(_) => None,
     }
   }
 
@@ -479,6 +496,26 @@ mod tests {
       read += n;
     }
     assert_eq!(&buf, b"hello");
+  }
+
+  #[tokio::test]
+  async fn write_all_bytes_delivers_the_buffer_on_both_backends() {
+    for (client, server) in [
+      webtransport_pair().await.expect("webtransport_pair"),
+      quic_pair().await.expect("quic_pair"),
+    ] {
+      let (mut send, _recv) = client.open_bi().await.expect("open_bi");
+      let payload: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+      send.write_all_bytes(bytes::Bytes::from(payload.clone())).await.expect("write_all_bytes");
+      let (_s, mut recv) = server.accept_bi().await.expect("accept_bi");
+      let mut got = Vec::new();
+      let mut buf = vec![0u8; 65536];
+      while got.len() < payload.len() {
+        let n = recv.read(&mut buf).await.expect("read").expect("stream open");
+        got.extend_from_slice(&buf[..n]);
+      }
+      assert_eq!(got, payload);
+    }
   }
 
   #[tokio::test]

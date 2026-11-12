@@ -2224,6 +2224,7 @@ dependencies = [
  "moka",
  "moqtail",
  "once_cell",
+ "predictors",
  "quinn-proto",
  "serde_json",
  "socket2",

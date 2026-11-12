@@ -281,8 +281,17 @@ pub struct Cli {
   #[arg(long, default_value_t = 0.0)]
   pub predict_horizon_s: f64,
 
-  /// Edge only: forward the client bandwidth estimate from each pose object to the selector (requests 104 B instead of
-  /// 96; the selector must run with --client-bw)
-  #[arg(long, default_value_t = false)]
-  pub client_bw: bool,
+  /// Edge only: where the selector's per-tick bandwidth comes from. none = the selector decides itself (its
+  /// --known-mbps, or the receive rate it measures); client = the estimate in each pose object (client
+  /// --bw-estimator); relay = the relay's QUIC rate toward the viewer, subscribed on `rate/<sid>`. With client or relay
+  /// the requests are 104 B instead of 96 and the selector must run with --bw-in-request.
+  #[arg(long, value_enum, default_value = "none")]
+  pub bw_source: BwSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BwSource {
+  None,
+  Client,
+  Relay,
 }
