@@ -1291,6 +1291,7 @@ impl Connection {
         stats.path.rtt = self.path.rtt.get();
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
+        stats.path.delivery_rate = self.path.congestion.metrics().delivery_rate;
         stats.path.current_mtu = self.path.mtud.current_mtu();
 
         stats

@@ -31,6 +31,7 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
 use predictors::link_rate::LinkRate;
+use wtransport::quinn::congestion::{BbrConfig, ControllerFactory};
 use predictors::viewport::{ErrorLog, PosePredictor};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -357,6 +358,18 @@ fn request_size(bw_source: crate::cli::BwSource) -> u32 {
   if bw_source == crate::cli::BwSource::None { 96 } else { 104 }
 }
 
+/// QUIC's initial rate (BBR's initial window over the initial RTT) while no rate has arrived (0): the first tick's budget.
+fn known_or_initial(bytes_per_s: f64) -> f64 {
+  if bytes_per_s > 0.0 {
+    return bytes_per_s;
+  }
+  static INITIAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+  *INITIAL.get_or_init(|| {
+    let window = Arc::new(BbrConfig::default()).build(Instant::now(), 1200).initial_window();
+    predictors::link_rate::initial_bytes_per_s(window)
+  })
+}
+
 /// Subscribes to the relay's `rate/<sid>` track (relay `rate_track.rs`): the latest sample is on the returned channel,
 /// every sample is logged to `<log_dir>/link_rate_<sid>.csv` with the time it arrived here. The returned stream handler
 /// keeps the subscription open.
@@ -370,12 +383,12 @@ async fn subscribe_link_rate(
 ) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
   let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id).await?;
   let mut log = std::fs::File::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
-  writeln!(log, "t_edge_s,t_relay_s,bytes_per_s,rtt_s,cwnd")?;
+  writeln!(log, "t_edge_s,t_relay_s,bytes_per_s,rtt_s,cwnd,source")?;
   let (tx, watch) = watch::channel(None);
   tokio::spawn(async move {
     while let Some(p) = rx.recv().await {
       let Some(r) = LinkRate::decode(&p) else { continue };
-      let _ = writeln!(log, "{:.4},{:.4},{:.0},{:.5},{}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd);
+      let _ = writeln!(log, "{:.4},{:.4},{:.0},{:.5},{},{:?}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd, r.source);
       let _ = tx.send(Some(r));
     }
   });
@@ -486,10 +499,10 @@ async fn session(
     req.extend_from_slice(&last_coded_bytes.to_le_bytes());
     match cfg.bw_source {
       crate::cli::BwSource::None => {}
-      crate::cli::BwSource::Client => req.extend_from_slice(&pose.bw_est.to_le_bytes()),
+      crate::cli::BwSource::Client => req.extend_from_slice(&known_or_initial(pose.bw_est).to_le_bytes()),
       crate::cli::BwSource::Relay => {
         let bytes_per_s = link_rate_w.as_ref().and_then(|w| *w.borrow()).map_or(0.0, |r| r.bytes_per_s);
-        req.extend_from_slice(&bytes_per_s.to_le_bytes());
+        req.extend_from_slice(&known_or_initial(bytes_per_s).to_le_bytes());
       }
     }
     sched.write_all(&req).await?;

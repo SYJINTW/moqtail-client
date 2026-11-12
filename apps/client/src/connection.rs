@@ -37,6 +37,8 @@ const CLIENT_SUPPORTED_VERSIONS: &str = "moqt-18";
 
 pub struct MoqConnection {
   pub connection: Arc<TransportConnection>,
+  /// This client's UDP port: the relay names the connection by its peer address (`--cache-stats-dir`, `cache_sent.csv`)
+  pub local_port: Option<u16>,
   // Held for the session's lifetime so the control stream is not closed (which
   // would be a protocol violation). Requests use their own bidi streams, so it is
   // otherwise unused after SETUP.
@@ -63,7 +65,7 @@ impl MoqConnection {
       );
     }
 
-    let connection = match transport {
+    let (connection, local_port) = match transport {
       Transport::Quic => {
         // Native QUIC has no HTTP CONNECT to carry the authority/path, so
         // CLIENT_SETUP carries them instead. Sending AUTHORITY over WebTransport
@@ -139,6 +141,7 @@ impl MoqConnection {
 
     Ok(MoqConnection {
       connection,
+      local_port,
       control_stream,
     })
   }
@@ -150,7 +153,7 @@ impl MoqConnection {
     server: &str,
     no_cert_validation: bool,
     stream_window_mb: u64,
-  ) -> Result<TransportConnection> {
+  ) -> Result<(TransportConnection, Option<u16>)> {
     let c = ClientConfig::builder().with_bind_default();
 
     let tls_config = if no_cert_validation {
@@ -186,13 +189,14 @@ impl MoqConnection {
       .build();
 
     let connection = endpoint.connect(options).await?;
-    Ok(TransportConnection::WebTransport(connection))
+    let local_port = endpoint.local_addr().ok().map(|a| a.port());
+    Ok((TransportConnection::WebTransport(connection), local_port))
   }
 
   /// Connects over raw QUIC (`moqt://authority[/path]`). ALPN here is
   /// the MOQT version string itself (no `h3`) -- that's what the relay's ALPN demux
   /// uses to route the connection to the raw-QUIC path instead of WebTransport.
-  async fn connect_quic(authority: &str, no_cert_validation: bool, stream_window_mb: u64) -> Result<TransportConnection> {
+  async fn connect_quic(authority: &str, no_cert_validation: bool, stream_window_mb: u64) -> Result<(TransportConnection, Option<u16>)> {
     let (host, port) = match authority.rsplit_once(':') {
       Some((host, port)) => (
         host,
@@ -240,7 +244,7 @@ impl MoqConnection {
     let connection = endpoint
       .connect_with(client_config, remote_addr, host)?
       .await?;
-    Ok(TransportConnection::Quic(connection))
+    Ok((TransportConnection::Quic(connection), endpoint.local_addr().ok().map(|a| a.port())))
   }
 }
 

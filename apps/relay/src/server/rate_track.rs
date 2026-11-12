@@ -2,10 +2,9 @@
 //!
 //! A viewer announces itself by SUBSCRIBE `edge/<sid>`; the edge sender then subscribes to `rate/<sid>` on the same
 //! relay. The relay answers that itself (it is the track's publisher): one object of `predictors::link_rate::LinkRate`
-//! every `SAMPLE_INTERVAL`, group 0, one subgroup. The rate is what the viewer connection's congestion controller sends
-//! at: the oracle's rate (`rate_probe.rs`), or for BBR its congestion window over the smoothed RTT (`Connection::stats()`;
-//! quinn's BBR bandwidth estimate overshoots the link by 20 to 90 % and does not fall when the link does,
-//! `output/checks/2026-11-11_server_budget_quic_rate/`). Only raw-QUIC viewers have a probe.
+//! every `SAMPLE_INTERVAL`, group 0, one subgroup, none before BBR's first delivery-rate sample (`PathStats::delivery_rate` is `None` until then).
+//! The rate is what the viewer connection's congestion controller sends at: the oracle's rate (`rate_probe.rs`), or BBR's own bandwidth estimate (`PathStats::delivery_rate` of the vendored quinn-proto); the object says which
+//! (`RateSource`). Only raw-QUIC viewers have a probe.
 use crate::server::client::MOQTClient;
 use crate::server::rate_probe;
 use crate::server::session_context::{PendingRequest, SessionContext};
@@ -24,18 +23,18 @@ use moqtail::model::error::{RequestErrorCode, TerminationCode};
 use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SubscribeRequest};
-use predictors::link_rate::LinkRate;
+use predictors::link_rate::{LinkRate, RateSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
 
 /// Namespace a viewer SUBSCRIBEs its data in (`edge/<sid>`, the server's namespace).
 const VIEWER_NAMESPACE: &str = "edge";
 pub const RATE_NAMESPACE: &str = "rate";
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const PUBLISHER_PRIORITY: u8 = 128;
-const MIN_RTT_S: f64 = 1e-4;
 
 /// Viewer connections by the id they subscribe with.
 fn viewers() -> &'static Mutex<HashMap<String, Arc<TransportConnection>>> {
@@ -130,18 +129,23 @@ async fn sample(
   let header = SubgroupHeader::new_with_explicit_id(alias, 0, 0, Some(PUBLISHER_PRIORITY), true, true, true);
   let t0 = Instant::now();
   let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
-  for object_id in 0u64.. {
+  let mut object_id = 0u64;
+  loop {
     tick.tick().await;
     let track = track_arc.read().await;
     if viewer.close_reason().is_some() || (object_id > 0 && track.subscriber_count().await == 0) {
       break;
     }
-    let path = viewer.stats().path;
-    let bytes_per_s = match probe.bytes_per_s() {
-      0 => path.cwnd as f64 / path.rtt.as_secs_f64().max(MIN_RTT_S),
-      oracle => oracle as f64,
+    let stats = viewer.stats();
+    let path = stats.path;
+    let (bytes_per_s, source) = match probe.bytes_per_s() {
+      0 => match path.delivery_rate {
+        Some(bits) if bits > 0 => (bits as f64 / 8.0, RateSource::BbrDeliveryRate),
+        _ => continue,
+      },
+      oracle => (oracle as f64, RateSource::Oracle),
     };
-    let payload = LinkRate { t_s: t0.elapsed().as_secs_f64(), bytes_per_s, rtt_s: path.rtt.as_secs_f64(), cwnd: path.cwnd };
+    let payload = LinkRate { t_s: t0.elapsed().as_secs_f64(), bytes_per_s, rtt_s: path.rtt.as_secs_f64(), cwnd: path.cwnd, source };
     let object = SubgroupObject { object_id, properties: Some(vec![]), object_status: None, payload: Some(Bytes::copy_from_slice(&payload.encode())) };
     let Ok(object) = Object::try_from_subgroup(object, alias, 0, Some(0), Some(PUBLISHER_PRIORITY)) else { break };
     let header_info = (object_id == 0).then(|| HeaderInfo::Subgroup { header: header.clone() });
@@ -149,6 +153,7 @@ async fn sample(
       warn!("[rate] {:?}: {:?}", full_track_name, e);
       break;
     }
+    object_id += 1;
   }
   let _ = track_arc.read().await.stream_closed(&stream_id).await;
   context.track_manager.remove_track(&full_track_name).await;

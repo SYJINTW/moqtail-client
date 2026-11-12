@@ -71,6 +71,7 @@ pub trait Controller: Send + Sync {
             congestion_window: self.window(),
             ssthresh: None,
             pacing_rate: None,
+            delivery_rate: None,
         }
     }
 
@@ -94,6 +95,8 @@ pub struct ControllerMetrics {
     pub ssthresh: Option<u64>,
     /// Pacing rate (bits/s)
     pub pacing_rate: Option<u64>,
+    /// Bandwidth estimate of the controller (bits/s): BBR's max_bw; `None` before the first sample and for controllers without one
+    pub delivery_rate: Option<u64>,
 }
 
 /// Constructs controllers on demand

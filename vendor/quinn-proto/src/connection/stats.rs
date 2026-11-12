@@ -140,6 +140,8 @@ pub struct PathStats {
     pub min_rtt: Duration,
     /// Current congestion window of the connection
     pub cwnd: u64,
+    /// The congestion controller's own bandwidth estimate in bit/s (BBR: max_bw); `None` when the controller has none yet
+    pub delivery_rate: Option<u64>,
     /// Congestion events on the connection
     pub congestion_events: u64,
     /// The amount of packets lost on this path

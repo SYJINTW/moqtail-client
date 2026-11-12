@@ -248,6 +248,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       "known_mbps": cfg.known_mbps,
       "guard": cfg.guard,
       "t0_epoch_ms": t0_epoch_ms,
+      "local_port": moq.local_port,
     })
     .to_string(),
   )?;
@@ -353,9 +354,9 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
     writeln!(f, "t_s,track,priority")?;
     Some(f)
   };
-  let mut future = (buf.is_some() && cfg.buffer_policy == crate::buffer::Policy::Quality)
+  let mut future = (buf.is_some() && matches!(cfg.buffer_policy, crate::buffer::Policy::Quality | crate::buffer::Policy::Visibility))
     .then(|| crate::estimates::FuturePoses::new(cfg.buffer_horizon_s));
-  if future.is_some() && online.is_none() {
+  if cfg.buffer_policy == crate::buffer::Policy::Quality && buf.is_some() && online.is_none() {
     anyhow::bail!("--buffer-policy quality needs --tile-model online");
   }
   let mut chosen: Vec<Option<usize>> = vec![None; cat.groups.len()]; // layer taken per tile, fixed once subscribed
@@ -372,10 +373,14 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       // buffer: evict, then a track's received count = bytes held now; an evicted track is unsubscribed (its request
       // task resets the stream) and counts as never requested, so its direction is picked again
       let evictable: Vec<bool> = subs.iter().map(Option::is_some).collect();
-      let q_future: Option<Vec<f64>> = match (&mut future, &online) {
-        (Some(f), Some(m)) => {
+      let future_poses = match &mut future {
+        Some(f) => f.at(&trace.as_ref().unwrap().frames, cfg.fps, frame),
+        None => vec![],
+      };
+      let q_future: Option<Vec<f64>> = match (cfg.buffer_policy, &online) {
+        (crate::buffer::Policy::Quality, Some(m)) => {
           let mut q = vec![0.0f64; cat.groups.len()];
-          for p in f.at(&trace.as_ref().unwrap().frames, cfg.fps, frame) {
+          for p in &future_poses {
             for (qg, v) in q.iter_mut().zip(m.plan_at(&p.map(|r| r.map(|v| v as f64))).q) {
               *qg = qg.max(v);
             }
@@ -385,7 +390,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
         _ => None,
       };
       let mut b = b.lock().unwrap();
-      for i in b.tick(t_tick, frame, trace.as_ref().unwrap(), cfg.fps, &evictable, q_future.as_deref())? {
+      for i in b.tick(t_tick, frame, trace.as_ref().unwrap(), &evictable, &future_poses, q_future.as_deref())? {
         subs[i] = None;
         asked[i] = false;
         chosen[i / cat.n_layers] = None;
@@ -568,6 +573,7 @@ pub async fn run(moq: MoqConnection, cfg: MoqsplatConfig) -> Result<()> {
       }
     }
     tracks_csv.flush()?;
+    csv.lock().await.flush()?; // the live viewer (edge/live_viewer.py) reads arrivals.csv while it grows
     let done = trace.is_some() && t0.elapsed().as_secs_f64() * cfg.fps as f64 >= n_frames as f64;
     if cfg.guard {
       let all = (0..n).all(|i| subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= size[i]));

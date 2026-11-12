@@ -496,6 +496,7 @@ impl Controller for Bbr {
             congestion_window: self.window(),
             ssthresh: None,
             pacing_rate: Some(self.pacing_rate * 8),
+            delivery_rate: Some(self.max_bandwidth.get_estimate() * 8).filter(|&r| r > 0),
         }
     }
 
