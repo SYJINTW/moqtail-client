@@ -472,11 +472,15 @@ impl DeliveryPolicy for ClientRanked {
       writeln!(self.tracks_csv, "{},{},{},{}", i, cat.track_names[i], alias, self.size[i])?;
       let (utx, mut urx) = mpsc::unbounded_channel::<RequestUpdate>();
       tokio::spawn(async move {
-        while let Some(up) = urx.recv().await {
+        // only the newest priority matters, and the next update does not wait for the relay's REQUEST_OK (unread replies
+        // cost a few bytes of stream credit each)
+        while let Some(mut up) = urx.recv().await {
+          while let Ok(newer) = urx.try_recv() {
+            up = newer;
+          }
           if rs.send(&ControlMessage::RequestUpdate(Box::new(up))).await.is_err() {
             break;
           }
-          let _ = tokio::time::timeout(Duration::from_secs(2), rs.next_message()).await;
         }
         rs.reset_and_stop(StreamResetCode::Cancelled.to_u64()); // sender dropped (evicted, or the run ended): UNSUBSCRIBE
       });
