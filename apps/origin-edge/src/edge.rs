@@ -238,7 +238,9 @@ struct Pose {
 
 /// What the pose objects carry besides the pose: the latest pose, whether the client's buffer is full, and every tile it
 /// evicted since the last tick (accumulated over all pose objects, handed to the selector once). One lock, so the pose
-/// read and the evictions taken at a tick belong together.
+/// read and the evictions taken at a tick belong together. Pose objects come in frame order (the client sends them on one
+/// stream), which the client buffer's drop rule needs: a batch stamped with a frame is planned after the selector read
+/// every report up to that frame.
 #[derive(Default)]
 struct PoseState {
   pose: Option<Pose>,

@@ -82,6 +82,10 @@ impl Prepared {
   pub fn tile_offsets(&self) -> Arc<Vec<u64>> {
     self.tile_offsets.clone()
   }
+
+  pub fn buffer(&self) -> Option<&Arc<Mutex<ClientBuffer>>> {
+    self.buffer.as_ref()
+  }
 }
 
 /// The buffer's report for the server (batch policies): whether it is full and the tiles evicted since the last report.
@@ -241,7 +245,8 @@ fn spawn_receive_loop(
           let Some(units) = decoder.decode(&obj) else { continue };
           received.fetch_add(units.counted_bytes(), Ordering::Relaxed);
           let mut t_us = t0.elapsed().as_micros() as u64;
-          // timed inside the buffer's lock, so the logs order arrivals and evictions as they happened
+          // timed inside the buffer's lock, so arrival and eviction times are consistent (rows of parallel streams may still be
+          // written out of time order)
           let kept = match &buffer {
             Some(b) => {
               let mut b = b.lock().unwrap();
@@ -290,14 +295,21 @@ pub fn prepare(cfg: CoreConfig) -> Result<Prepared> {
 /// The buffer's eviction step of a loop turn. Batch policies: the evicted tiles wait for the next report, and the rows
 /// of those tiles that arrive meanwhile are dropped. The policy hears which tracks went.
 fn evict<P: DeliveryPolicy>(
-  policy: &mut P, buffer: &mut ClientBuffer, t: f64, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w], buffer_policy: Policy,
-  batches: bool,
+  policy: &mut P, buffer: &std::sync::Mutex<ClientBuffer>, t0: Instant, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w],
+  buffer_policy: Policy, batches: bool,
 ) -> Result<()> {
+  // before the lock: every receive task waits on it, and the tile quality model takes milliseconds
   let q = if buffer_policy == Policy::Quality { policy.tile_quality(poses) } else { None };
-  let evicted = buffer.tick(t, frame, trace, &policy.evictable(), poses, q.as_deref())?;
-  if batches {
-    buffer.hold_until_reported(&evicted);
-  }
+  let evictable = policy.evictable();
+  let evicted = {
+    let mut b = buffer.lock().unwrap();
+    // timed inside the lock, so evictions.csv and arrivals.csv times are consistent with what the buffer held
+    let evicted = b.tick(t0.elapsed().as_secs_f64(), frame, trace, &evictable, poses, q.as_deref())?;
+    if batches {
+      b.hold_until_reported(&evicted);
+    }
+    evicted
+  };
   policy.evicted(&evicted);
   Ok(())
 }
@@ -355,9 +367,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     ctx.frame = ((ctx.t_tick * cfg.fps as f64) as usize).min(ctx.n_frames() - 1);
     if let (Some(b), Some(trace)) = (&ctx.buffer, &ctx.trace) {
       let poses = future.as_mut().map_or(vec![], |f| f.at(&trace.frames, cfg.fps, ctx.frame));
-      let mut b = b.lock().unwrap();
-      // timed inside the lock, so evictions.csv orders against arrivals.csv as they happened
-      evict(&mut policy, &mut b, t0.elapsed().as_secs_f64(), ctx.frame, trace, &poses, cfg.buffer_policy, decoder.batches())?;
+      evict(&mut policy, b, t0, ctx.frame, trace, &poses, cfg.buffer_policy, decoder.batches())?;
     }
     let flow = policy.tick(&mut ctx).await?;
     log.lock().await.flush();
@@ -409,29 +419,29 @@ mod tests {
 
   #[test]
   fn evictions_reach_the_policy() {
-    let mut b = two_tile_buffer(5);
-    keep(&mut b, 0.0, &batch(0, vec![0, 0, 0, 1, 1, 1, 1]));
+    let b = std::sync::Mutex::new(two_tile_buffer(5));
+    keep(&mut b.lock().unwrap(), 0.0, &batch(0, vec![0, 0, 0, 1, 1, 1, 1]));
     let mut stub = Stub { evicted: vec![] };
-    evict(&mut stub, &mut b, 0.1, 0, &trace(), &[], Policy::Lru, false).unwrap();
+    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], Policy::Lru, false).unwrap();
     assert!(!stub.evicted.is_empty());
   }
 
   #[test]
   fn batch_policy_evictions_wait_for_the_report() {
-    let mut b = two_tile_buffer(8);
-    keep(&mut b, 0.0, &batch(0, vec![0, 0, 0, 0, 1, 1]));
+    let b = std::sync::Mutex::new(two_tile_buffer(8));
+    keep(&mut b.lock().unwrap(), 0.0, &batch(0, vec![0, 0, 0, 0, 1, 1]));
     let mut stub = Stub { evicted: vec![] };
-    evict(&mut stub, &mut b, 0.1, 0, &trace(), &[], Policy::Lru, true).unwrap();
+    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], Policy::Lru, true).unwrap();
     assert_eq!(stub.evicted, vec![0]);
     let tile = 0;
     // rows of the evicted tile arriving before the report are dropped, the other tile's are kept
-    let Kept::Batch(k) = keep(&mut b, 0.2, &batch(0, vec![tile, 1 - tile])) else { panic!() };
+    let Kept::Batch(k) = keep(&mut b.lock().unwrap(), 0.2, &batch(0, vec![tile, 1 - tile])) else { panic!() };
     assert_eq!(k, vec![false, true]);
-    let (_, report) = b.take_report(3);
+    let (_, report) = b.lock().unwrap().take_report(3);
     assert_eq!(report, vec![tile as u32]);
-    let Kept::Batch(k) = keep(&mut b, 0.3, &batch(2, vec![tile])) else { panic!() }; // planned before the report
+    let Kept::Batch(k) = keep(&mut b.lock().unwrap(), 0.3, &batch(2, vec![tile])) else { panic!() }; // planned before the report
     assert_eq!(k, vec![false]);
-    let Kept::Batch(k) = keep(&mut b, 0.3, &batch(3, vec![tile])) else { panic!() };
+    let Kept::Batch(k) = keep(&mut b.lock().unwrap(), 0.3, &batch(3, vec![tile])) else { panic!() };
     assert_eq!(k, vec![true]);
   }
 

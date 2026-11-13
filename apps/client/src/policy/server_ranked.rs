@@ -11,7 +11,6 @@
 //!   core's `BufferReport`; the core drops rows of a tile in batches planned before the server read its eviction
 //! - tells the core its one SUBSCRIBE for `subscribes.csv` (t_s negative = before the arrivals clock starts)
 
-use crate::buffer::Policy;
 use crate::client_core::{BufferReport, Ctx, Decoder, DeliveryPolicy, Flow};
 use crate::arrivals::Units;
 use crate::nerf_trace::NeRfDatasetJson;
@@ -83,6 +82,12 @@ impl Decoder for BatchDecoder {
     let tiles = if self.offsets.is_empty() {
       vec![]
     } else {
+      let total = *self.offsets.last().unwrap();
+      if let Some(&q) = positions.iter().find(|&&q| q as u64 >= total) {
+        // a receive task's panic goes unseen and the run only looks short: stop the client
+        tracing::error!("server sent position {q}, the --catalog has {total} Gaussians: client and server read different datasets");
+        std::process::exit(2);
+      }
       positions.iter().map(|&q| self.offsets.partition_point(|&o| o <= q as u64) - 1).collect()
     };
     Some(Units::Batch {
@@ -188,12 +193,6 @@ impl DeliveryPolicy for ServerRanked {
   }
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
-    if let Some(b) = &ctx.buffer {
-      if ctx.buffer_policy == Policy::Quality {
-        anyhow::bail!("--buffer-policy quality needs the tile quality model on the client: not built for vcuts-view");
-      }
-      anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "vcuts-view buffer: one layer per tile");
-    }
     // SUBSCRIBE send time on the arrivals.csv clock (negative: before t0)
     ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("edge/{}", self.sid));
     let alias = tokio::time::timeout(Duration::from_secs(10), self.pose_alias.take().unwrap()).await??;

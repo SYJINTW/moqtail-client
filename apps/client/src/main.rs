@@ -134,6 +134,13 @@ async fn main() -> Result<(), anyhow::Error> {
       );
       let prepared = client_core::prepare(client_core::CoreConfig::from_cli(&cli))?;
       anyhow::ensure!(prepared.cfg().trace.is_some(), "vcuts-view needs MOQ_TRACE_PATH");
+      if let Some(b) = prepared.buffer() {
+        anyhow::ensure!(
+          prepared.cfg().buffer_policy != buffer::Policy::Quality,
+          "--buffer-policy quality needs the tile quality model on the client: not built for vcuts-view"
+        );
+        anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "vcuts-view buffer: one layer per tile");
+      }
       let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets()).await?;
       client_core::run(moq_conn, prepared, policy).await
     }

@@ -8,8 +8,8 @@
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
-//! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `q_hat.csv`,
-//!   `client.json` (resolved delivery mode, buffer, known rate, start time in epoch ms; read by the scorers) to `--save-frame-dir`
+//! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `q_hat.csv`
+//!   to `--save-frame-dir`, and its `client.json` keys (delivery mode, known rate; the core writes the file)
 //! - an evicted track is unsubscribed and may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
 use crate::arrivals::Units;
