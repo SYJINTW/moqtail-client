@@ -18,6 +18,7 @@ mod client_manager;
 mod config;
 mod oracle_cc;
 mod rate_probe;
+mod conn_log;
 mod rate_track;
 mod errors;
 mod message_handlers;

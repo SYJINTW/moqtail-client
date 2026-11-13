@@ -13,7 +13,7 @@
 //! Pose track objects (`client -c vcuts-view`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
 //! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate), then the client buffer report: full u32,
 //! n u32, n x u32 tiles evicted since the previous pose object (`parse_report`; every one is forwarded to the selector,
-//! `PoseState`). `--predict-horizon-s`: the selector gets
+//! `PoseState`). `--predict-base-s`: the selector gets
 //! the viewport predictor's pose (libs/predictors, fed every pose object) instead of the latest one.
 //! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
 
@@ -75,7 +75,7 @@ pub struct EdgeConfig {
   pub codec: Codec,
   pub log_dir: String,
   pub prefetch_all: bool,
-  pub predict_horizon_s: f64,
+  pub predict_base_s: f64,
   pub bw_source: crate::cli::BwSource,
 }
 
@@ -458,16 +458,25 @@ async fn session(
   let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
   let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
-  let link_rate_w = if cfg.bw_source == crate::cli::BwSource::Relay {
+  // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay) and for the prediction horizon
+  let predict = cfg.predict_base_s > 0.0;
+  let link_rate_w = if cfg.bw_source == crate::cli::BwSource::Relay || predict {
     let id = request_ids.fetch_add(1, Ordering::Relaxed);
-    let (rs, w) = subscribe_link_rate(conn, routes, id, sid, &cfg.log_dir, t0).await?;
-    _link_rate_rs = rs;
-    Some(w)
+    match subscribe_link_rate(conn, routes, id, sid, &cfg.log_dir, t0).await {
+      Ok((rs, w)) => {
+        _link_rate_rs = rs;
+        Some(w)
+      }
+      Err(e) if cfg.bw_source != crate::cli::BwSource::Relay => {
+        warn!("[edge] no rate track from the relay, prediction horizon without relay-viewer RTT: {:?}", e);
+        None
+      }
+      Err(e) => return Err(e),
+    }
   } else {
     None
   };
   // viewport predictor fed with every pose; its predictions scored once the pose of their target time arrives
-  let predict = cfg.predict_horizon_s > 0.0;
   let pred = Arc::new(std::sync::Mutex::new((PosePredictor::new(), ErrorLog::new())));
   let mut err_log = if predict {
     let mut f = std::fs::File::create(format!("{}/pose_error_{}.csv", cfg.log_dir, sid))?;
@@ -504,6 +513,13 @@ async fn session(
     }
   });
 
+  let mut horizon_log = if predict {
+    let mut f = std::fs::File::create(format!("{}/predict_horizon_{}.csv", cfg.log_dir, sid))?;
+    writeln!(f, "t_made,tick_s,rtt_server_relay_s,rtt_relay_viewer_s,horizon_s")?;
+    Some(f)
+  } else {
+    None
+  };
   let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
   sched.write_all(&handshake(cfg.bw_source)).await?;
   let n_tiles = sched.read_u32_le().await? as usize;
@@ -511,7 +527,7 @@ async fn session(
   sched.read_exact(&mut skip).await?;
 
   let mut log = std::fs::File::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
-  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes")?;
+  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes")?;
   // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
   let mut pos_log = std::fs::File::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
   // the first tick fires when the first pose is here: a tick without a pose would delay the first Gaussians by a whole tick
@@ -519,6 +535,8 @@ async fn session(
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut group: u64 = 0;
+  let backlog = WriteBacklog::new(MAX_TICKS_QUEUED);
+  let (write_err_tx, mut write_err_rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Error>();
   let mut last_pose = (f64::NAN, Instant::now()); // (client time of the latest pose, when it arrived)
   let mut last_coded_bytes: u64 = 0; // payload bytes of the previous tick's batches, told to the selector (codec spz only; 0 = raw)
   loop {
@@ -539,9 +557,17 @@ async fn session(
     let ts = Instant::now();
     let mut c2w = pose.c2w;
     if predict {
-      // the viewer's time now (client clock of its latest pose + time since it arrived), plus the horizon
+      // the viewer's time now (client clock of its latest pose + time since it arrived), plus the time a batch planned now
+      // needs to reach it: the tick, the server-relay round trip (this connection's QUIC) and the relay-viewer round trip
+      // (the relay's, from its rate track)
       let now_c = pose.t + pose.rx_at.elapsed().as_secs_f64();
-      let target = now_c + cfg.predict_horizon_s;
+      let rtt_server_relay = conn.rtt().as_secs_f64();
+      let rtt_relay_viewer = link_rate_w.as_ref().and_then(|w| *w.borrow()).map_or(0.0, |r| r.rtt_s);
+      let horizon = cfg.predict_base_s + rtt_server_relay + rtt_relay_viewer;
+      if let Some(f) = &mut horizon_log {
+        let _ = writeln!(f, "{:.4},{:.4},{:.5},{:.5},{:.5}", now_c, cfg.predict_base_s, rtt_server_relay, rtt_relay_viewer, horizon);
+      }
+      let target = now_c + horizon;
       let mut g = pred.lock().unwrap();
       if let Some(p) = g.0.predict(target) {
         g.1.predicted(now_c, target, p);
@@ -642,31 +668,24 @@ async fn session(
     }
     let tile_wait_ms = tw.elapsed().as_secs_f64() * 1e3;
 
-    // one group per tick; subgroup s gets batches s, s+T, s+2T, ... (round-robin in send order)
-    let tw = Instant::now();
-    let n_streams = cfg.streams.min(batches.len());
-    let mut writers = Vec::with_capacity(n_streams);
-    for s in 0..n_streams {
-      let mine: Vec<Bytes> = batches.iter().skip(s).step_by(n_streams).cloned().collect();
-      let conn = conn.clone();
-      writers.push(tokio::spawn(async move {
-        let stream = conn.open_uni().await?;
-        let header = SubgroupHeader::new_with_explicit_id(alias, group, s as u64, Some(PUB_PRIO), true, true, true);
-        let mut h = SendDataStream::new(Arc::new(Mutex::new(stream)), HeaderInfo::Subgroup { header }).await?;
-        for (o, payload) in mine.into_iter().enumerate() {
-          let obj = SubgroupObject { object_id: o as u64, properties: Some(vec![]), object_status: None, payload: Some(payload) };
-          let object = Object::try_from_subgroup(obj, alias, group, Some(s as u64), Some(PUB_PRIO))?;
-          h.send_object(&object, (o as u64).checked_sub(1)).await?; // delta-coded against the previous id
-        }
-        h.flush().await?;
-        h.finish().await?;
-        Ok::<(), anyhow::Error>(())
-      }));
-    }
-    for w in writers {
-      w.await??;
-    }
+    // one group per tick; subgroup s gets batches s, s+T, s+2T, ... (round-robin in send order). The writes run in
+    // their own task so the next tick starts on time; only a full backlog makes the tick wait.
     let bytes: usize = batches.iter().map(|b| b.len()).sum();
+    if let Ok(e) = write_err_rx.try_recv() {
+      return Err(e);
+    }
+    let tw = Instant::now();
+    let slot = backlog.reserve(bytes as u64).await;
+    let write_ms = tw.elapsed().as_secs_f64() * 1e3;
+    let queued_bytes = backlog.queued_bytes();
+    let n_streams = cfg.streams.min(batches.len());
+    let (conn_w, err_tx) = (conn.clone(), write_err_tx.clone());
+    tokio::spawn(async move {
+      if let Err(e) = write_group(conn_w, alias, group, n_streams, batches).await {
+        let _ = err_tx.send(e);
+      }
+      drop(slot);
+    });
     if matches!(cfg.codec, Codec::Spz { .. }) {
       last_coded_bytes = bytes as u64;
     }
@@ -679,18 +698,85 @@ async fn session(
     pos_log.write_all(&rec)?;
     writeln!(
       log,
-      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{}",
+      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{}",
       t0.elapsed().as_secs_f64(),
       group,
       pose.t,
       sched_ms,
       tile_wait_ms,
-      tw.elapsed().as_secs_f64() * 1e3,
+      write_ms,
       n,
-      bytes
+      bytes,
+      queued_bytes
     )?;
     group += 1;
   }
+}
+
+/// Ticks whose batches may be queued for writing at once; the tick that would exceed it waits (a slow link back-pressures
+/// the decisions, a long one does not).
+const MAX_TICKS_QUEUED: usize = 3;
+
+/// Bounds the ticks still being written (permits) and counts their bytes.
+struct WriteBacklog {
+  permits: Arc<tokio::sync::Semaphore>,
+  bytes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// One tick's claim on the backlog; dropping it (the write finished) frees the permit and the bytes.
+struct WriteSlot {
+  _permit: tokio::sync::OwnedSemaphorePermit,
+  bytes: Arc<std::sync::atomic::AtomicU64>,
+  n: u64,
+}
+
+impl Drop for WriteSlot {
+  fn drop(&mut self) {
+    self.bytes.fetch_sub(self.n, std::sync::atomic::Ordering::Relaxed);
+  }
+}
+
+impl WriteBacklog {
+  fn new(max_ticks: usize) -> Self {
+    Self { permits: Arc::new(tokio::sync::Semaphore::new(max_ticks)), bytes: Arc::default() }
+  }
+
+  /// Waits while `max_ticks` ticks are still being written.
+  async fn reserve(&self, n: u64) -> WriteSlot {
+    let permit = self.permits.clone().acquire_owned().await.expect("semaphore never closed");
+    self.bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    WriteSlot { _permit: permit, bytes: self.bytes.clone(), n }
+  }
+
+  fn queued_bytes(&self) -> u64 {
+    self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+  }
+}
+
+/// Sends one tick's batches as one group on `n_streams` subgroups, batch i on subgroup i % n_streams.
+async fn write_group(conn: Arc<TransportConnection>, alias: u64, group: u64, n_streams: usize, batches: Vec<Bytes>) -> Result<()> {
+  let mut writers = Vec::with_capacity(n_streams);
+  for s in 0..n_streams {
+    let mine: Vec<Bytes> = batches.iter().skip(s).step_by(n_streams).cloned().collect();
+    let conn = conn.clone();
+    writers.push(tokio::spawn(async move {
+      let stream = conn.open_uni().await?;
+      let header = SubgroupHeader::new_with_explicit_id(alias, group, s as u64, Some(PUB_PRIO), true, true, true);
+      let mut h = SendDataStream::new(Arc::new(Mutex::new(stream)), HeaderInfo::Subgroup { header }).await?;
+      for (o, payload) in mine.into_iter().enumerate() {
+        let obj = SubgroupObject { object_id: o as u64, properties: Some(vec![]), object_status: None, payload: Some(payload) };
+        let object = Object::try_from_subgroup(obj, alias, group, Some(s as u64), Some(PUB_PRIO))?;
+        h.send_object(&object, (o as u64).checked_sub(1)).await?; // delta-coded against the previous id
+      }
+      h.flush().await?;
+      h.finish().await?;
+      Ok::<(), anyhow::Error>(())
+    }));
+  }
+  for w in writers {
+    w.await??;
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -724,5 +810,18 @@ mod tests {
     p.truncate(p.len() - 1);
     assert_eq!(parse_report(&p), None);
     assert_eq!(parse_report(&pose_object(0, Some((0, &[])))), Some((false, vec![])));
+  }
+
+  #[tokio::test]
+  async fn backlog_waits_when_full_and_counts_bytes() {
+    let b = WriteBacklog::new(2);
+    let s1 = b.reserve(10).await;
+    let _s2 = b.reserve(5).await;
+    assert_eq!(b.queued_bytes(), 15);
+    assert!(tokio::time::timeout(Duration::from_millis(50), b.reserve(1)).await.is_err());
+    drop(s1);
+    assert_eq!(b.queued_bytes(), 5);
+    let _s3 = tokio::time::timeout(Duration::from_millis(50), b.reserve(7)).await.unwrap();
+    assert_eq!(b.queued_bytes(), 12);
   }
 }

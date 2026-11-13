@@ -129,19 +129,26 @@ async fn main() -> Result<(), anyhow::Error> {
     Command::VcutsView => {
       anyhow::ensure!(!cli.guard, "vcuts-view has no --guard");
       anyhow::ensure!(
-        cli.predict_horizon_s == 0.0,
-        "vcuts-view has no --predict-horizon-s: the server predicts (origin-edge --predict-horizon-s)"
+        cli.predict_base_s == 0.0,
+        "vcuts-view has no --predict-base-s: the server predicts (origin-edge --predict-base-s)"
       );
       let prepared = client_core::prepare(client_core::CoreConfig::from_cli(&cli))?;
       anyhow::ensure!(prepared.cfg().trace.is_some(), "vcuts-view needs MOQ_TRACE_PATH");
+      let mut quality = None;
       if let Some(b) = prepared.buffer() {
-        anyhow::ensure!(
-          prepared.cfg().buffer_policy != buffer::Policy::Quality,
-          "--buffer-policy quality needs the tile quality model on the client: not built for vcuts-view"
-        );
         anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "vcuts-view buffer: one layer per tile");
+        if prepared.cfg().buffer_policy == buffer::Policy::Quality {
+          let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("vcuts-view --buffer-policy quality needs --tile-quality-dir"))?;
+          let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog);
+          let trace = prepared.cfg().trace.as_deref().expect("checked above");
+          let model = tile_model::TileModel::load(&spec, &catalog, trace)?;
+          let tiles = prepared.tile_offsets().len() - 1;
+          anyhow::ensure!(model.n_tiles() == tiles, "--tile-quality-dir has {} tiles, --catalog {tiles}", model.n_tiles());
+          policy::client_ranked::ensure_same_tile_boxes(&cli.catalog, &catalog)?;
+          quality = Some(model);
+        }
       }
-      let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets()).await?;
+      let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets(), quality).await?;
       client_core::run(moq_conn, prepared, policy).await
     }
     Command::MoqsplatView => {
@@ -159,6 +166,10 @@ async fn main() -> Result<(), anyhow::Error> {
         ramp_start: cli.ramp_start,
         ramp_step: cli.ramp_step,
         tile_model: cli.tile_model,
+        buffer_policy: core.buffer_policy,
+        tile_quality_dir: cli.tile_quality_dir,
+        width: cli.width,
+        height: cli.height,
         known_mbps: cli.known_mbps,
         trace: core.trace.clone(),
         guard: cli.guard,

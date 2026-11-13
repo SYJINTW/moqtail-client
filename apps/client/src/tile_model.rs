@@ -330,6 +330,21 @@ impl TileModel {
     boxes_in_view(&self.mn, &self.mx, cam)
   }
 
+  pub fn n_tiles(&self) -> usize {
+    self.mn.len()
+  }
+
+  /// q̂ per tile: the largest over the poses (the buffer's valuation of a tile).
+  pub fn max_quality(&self, poses: &[predictors::viewport::C2w]) -> Vec<f64> {
+    let mut q = vec![0.0f64; self.n_tiles()];
+    for p in poses {
+      for (m, v) in q.iter_mut().zip(self.plan_at(&p.map(|r| r.map(|v| v as f64))).q) {
+        *m = m.max(v);
+      }
+    }
+    q
+  }
+
   /// The tile plan at trace frame `f` (clamped to the trace).
   pub fn plan(&self, f: usize) -> Plan {
     self.plan_at(&self.trace.frames[f.min(self.trace.frames.len() - 1)].transform_matrix)
@@ -360,14 +375,10 @@ impl TileModel {
     let cam = Cam::new(fr, self.trace.camera_angle_x, self.spec.width, self.spec.height);
     let w: Vec<f64> = (0..nt).map(|g| self.track_weight[g * self.n_layers + dir[g]]).collect();
     let q = self.q_client(&cam, &w);
-    // rank 0 = highest q̂; priority = round-half-even(255 · rank / (T − 1)), as numpy rounds
+    // rank 0 = highest q̂
     let mut order: Vec<usize> = (0..nt).collect();
     order.sort_by(|&a, &b| q[b].partial_cmp(&q[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let mut prio = vec![0u8; nt];
-    let m = (nt.max(2) - 1) as f64;
-    for (r, &g) in order.iter().enumerate() {
-      prio[g] = round_half_even(255.0 * r as f64 / m) as u8;
-    }
+    let prio = priority_of_rank(&order);
     Plan { q, prio, dir }
   }
 
@@ -427,6 +438,81 @@ impl TileModel {
   }
 }
 
+/// edge/utility_calculation.py `INVISIBLE_PRIORITY_EPS`, `DISTANCE_EPS`.
+const INVISIBLE_PRIORITY: f32 = 1e-2;
+const DISTANCE_EPS: f32 = 1e-3;
+
+/// Tile-based baseline ranking (`--tile-model visibility-distance`), as the selector's `vd_lod_tile_order`
+/// (`edge/scheduler.py`): tiles in view (corner boxes) by (1 or 0.01 out of view) / (distance to the box centre + 1e-3)
+/// per tile byte, stable; then those in view by the enlarged boxes in that order, then the others nearest first.
+/// Reads only the dataset's catalog.json. float32 where the Python side computes in float32.
+pub struct VisibilityDistance {
+  mn: Vec<[f32; 3]>,
+  mx: Vec<[f32; 3]>,
+  emn: Vec<[f32; 3]>,
+  emx: Vec<[f32; 3]>,
+  centre: Vec<[f32; 3]>,
+  tile_bytes: Vec<f32>,
+  /// image size of the in-view test: the client's --width x --height
+  width: u32,
+  height: u32,
+}
+
+impl VisibilityDistance {
+  pub fn from_catalog(cat: &serde_json::Value, width: u32, height: u32) -> Result<Self> {
+    let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
+      let v: Vec<[f64; 3]> = serde_json::from_value(cat[k].clone()).with_context(|| format!("catalog {k}"))?;
+      Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
+    };
+    let (mn, mx, emn, emx) = (boxes("tile_min_corners")?, boxes("tile_max_corners")?, boxes("tile_min_enlarged")?, boxes("tile_max_enlarged")?);
+    let n: Vec<f64> = serde_json::from_value(cat["tile_n"].clone()).context("catalog tile_n")?;
+    let row_bytes = cat["row_bytes"].as_f64().context("catalog row_bytes")?;
+    if [mx.len(), emn.len(), emx.len(), n.len()].iter().any(|&l| l != mn.len()) {
+      bail!("catalog: tile boxes and tile_n differ in length");
+    }
+    let centre = mn.iter().zip(&mx).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]).collect();
+    let tile_bytes = n.iter().map(|&c| if c > 0.0 { (c * row_bytes) as f32 } else { 1.0 }).collect();
+    Ok(Self { mn, mx, emn, emx, centre, tile_bytes, width, height })
+  }
+
+  /// The plan at camera-to-world pose `fr`; `q` = the score per tile byte, one order per tile.
+  pub fn plan_at(&self, fr: &[[f64; 4]; 4], fov_x: f64) -> Plan {
+    let (score, order) = self.rank(fr, fov_x);
+    Plan { q: score.iter().map(|&s| s as f64).collect(), prio: priority_of_rank(&order), dir: vec![0; order.len()] }
+  }
+
+  /// Score per tile byte and the tiles in send order.
+  fn rank(&self, fr: &[[f64; 4]; 4], fov_x: f64) -> (Vec<f32>, Vec<usize>) {
+    let cam = Cam::new(fr, fov_x, self.width, self.height);
+    let seen = boxes_in_view(&self.mn, &self.mx, &cam);
+    let seen_enlarged = boxes_in_view(&self.emn, &self.emx, &cam);
+    let nt = self.mn.len();
+    let dist: Vec<f32> = self
+      .centre
+      .iter()
+      .map(|t| ((t[0] - cam.center[0]).powi(2) + (t[1] - cam.center[1]).powi(2) + (t[2] - cam.center[2]).powi(2)).sqrt())
+      .collect();
+    let score: Vec<f32> = (0..nt).map(|k| (if seen[k] { 1.0 } else { INVISIBLE_PRIORITY }) / (dist[k] + DISTANCE_EPS) / self.tile_bytes[k]).collect();
+    let mut by_score: Vec<usize> = (0..nt).collect();
+    by_score.sort_by(|&a, &b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut nearest: Vec<usize> = (0..nt).collect();
+    nearest.sort_by(|&a, &b| dist[a].partial_cmp(&dist[b]).unwrap_or(std::cmp::Ordering::Equal));
+    let order: Vec<usize> =
+      by_score.iter().copied().filter(|&k| seen_enlarged[k]).chain(nearest.iter().copied().filter(|&k| !seen_enlarged[k])).collect();
+    (score, order)
+  }
+}
+
+/// MoQ priority per tile from the tiles in rank order (best first): round-half-even(255 · rank / (T − 1)), as numpy rounds.
+fn priority_of_rank(order: &[usize]) -> Vec<u8> {
+  let mut prio = vec![0u8; order.len()];
+  let m = (order.len().max(2) - 1) as f64;
+  for (r, &g) in order.iter().enumerate() {
+    prio[g] = round_half_even(255.0 * r as f64 / m) as u8;
+  }
+  prio
+}
+
 fn round_half_even(x: f64) -> f64 {
   let r = x.round();
   if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r - x.signum() } else { r }
@@ -434,7 +520,7 @@ fn round_half_even(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-  use super::{Gbdt, TileModel, round_half_even};
+  use super::{Gbdt, TileModel, VisibilityDistance, round_half_even};
   use std::io::Write;
 
   /// Dump every trace frame's plan in the q_hat.csv format, to compare with the Python q̂:
@@ -451,6 +537,19 @@ mod tests {
       for g in 0..p.q.len() {
         writeln!(w, "0,{},{},{:e},{},{}", f, g, p.q[g], p.prio[g], p.dir[g]).unwrap();
       }
+    }
+  }
+
+  /// testdata/vd_ranking_small_city.json: the selector's vd_lod_tile_order at six poses (data/export_vd_ranking_fixture.py).
+  #[test]
+  fn visibility_distance_order_equals_the_selectors() {
+    let fx: serde_json::Value = serde_json::from_str(include_str!("../testdata/vd_ranking_small_city.json")).unwrap();
+    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600).unwrap();
+    let fov = fx["fov_x"].as_f64().unwrap();
+    for (pose, want) in fx["poses"].as_array().unwrap().iter().zip(fx["orders"].as_array().unwrap()) {
+      let pose: [[f64; 4]; 4] = serde_json::from_value(pose.clone()).unwrap();
+      let want: Vec<usize> = serde_json::from_value(want.clone()).unwrap();
+      assert_eq!(vd.rank(&pose, fov).1, want);
     }
   }
 

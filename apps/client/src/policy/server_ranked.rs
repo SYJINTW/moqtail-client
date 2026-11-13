@@ -14,6 +14,8 @@
 use crate::client_core::{BufferReport, Ctx, Decoder, DeliveryPolicy, Flow};
 use crate::arrivals::Units;
 use crate::nerf_trace::NeRfDatasetJson;
+use crate::tile_model::TileModel;
+use predictors::viewport::C2w;
 use anyhow::Result;
 use bytes::Bytes;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -106,6 +108,8 @@ impl Decoder for BatchDecoder {
 pub struct ServerRanked {
   sid: u32,
   offsets: Arc<Vec<u64>>,
+  /// tile quality model for `--buffer-policy quality`
+  quality: Option<TileModel>,
   t_subscribe: Instant,
   pose_alias: Option<oneshot::Receiver<u64>>,
   pose_task: Option<tokio::task::JoinHandle<Result<()>>>,
@@ -115,8 +119,8 @@ pub struct ServerRanked {
 
 impl ServerRanked {
   /// Publishes `pose/<sid>`, subscribes `edge/<sid>`; the pose objects start with `start`. `offsets`: the tile offsets of
-  /// the core's catalog read (`Prepared::tile_offsets`, empty without a buffer).
-  pub async fn connect(conn: &Arc<TransportConnection>, sid: u32, offsets: Arc<Vec<u64>>) -> Result<Self> {
+  /// the core's catalog read (`Prepared::tile_offsets`, empty without a buffer); `quality`: the tile quality model.
+  pub async fn connect(conn: &Arc<TransportConnection>, sid: u32, offsets: Arc<Vec<u64>>, quality: Option<TileModel>) -> Result<Self> {
     let ns = PublishNamespace::new(0, Tuple::from_utf8_path(&format!("pose/{sid}")), &[]);
     let (send, recv) = conn.open_bi().await?;
     let mut ns_stream = ControlStreamHandler::new(send, recv);
@@ -163,7 +167,7 @@ impl ServerRanked {
       Ok(ControlMessage::SubscribeOk(m)) => info!("[view] edge/{} subscribed (track_alias={})", sid, m.track_alias),
       other => anyhow::bail!("SUBSCRIBE edge/{}: {:?}", sid, other),
     }
-    Ok(Self { sid, offsets, t_subscribe, pose_alias: Some(alias_rx), pose_task: None, _delivery_request: delivery_request })
+    Ok(Self { sid, offsets, quality, t_subscribe, pose_alias: Some(alias_rx), pose_task: None, _delivery_request: delivery_request })
   }
 }
 
@@ -204,6 +208,10 @@ impl DeliveryPolicy for ServerRanked {
 
   fn evictable(&self) -> Vec<bool> {
     vec![true; self.offsets.len().saturating_sub(1)]
+  }
+
+  fn tile_quality(&self, poses: &[C2w]) -> Option<Vec<f64>> {
+    Some(self.quality.as_ref()?.max_quality(poses))
   }
 
   fn evicted(&mut self, _tiles: &[usize]) {}

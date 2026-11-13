@@ -1,0 +1,46 @@
+//! `--conn-log`: one CSV row per raw-QUIC connection every 50 ms, the congestion controller's view of the link.
+use crate::server::config::AppConfig;
+use moqtail::transport::connection::TransportConnection;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+static HEADER_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,bbr_pacing_rate_bps,bandwidth_estimate_bps,quinn_pacer_rate_bps,udp_tx_bytes,lost_packets,congestion_events\n";
+
+pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, connection: TransportConnection, closed: Arc<AtomicBool>) {
+  let Some(path) = cfg.conn_log.clone() else { return };
+  tokio::spawn(async move {
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    if !HEADER_WRITTEN.swap(true, Ordering::SeqCst) {
+      let _ = file.write_all(HEADER.as_bytes());
+    }
+    let peer = connection.remote_address();
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+      tick.tick().await;
+      let Some(stats) = connection.quic_stats() else { return };
+      let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+      let p = stats.path;
+      let opt = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
+      let row = format!(
+        "{ms},{connection_id},{local_port},{peer},{:.3},{},{},{},{},{},{},{}\n",
+        p.rtt.as_secs_f64() * 1e3,
+        p.cwnd,
+        opt(p.pacing_rate),
+        opt(p.delivery_rate),
+        // quinn's pacer sends at 1.25 x cwnd / RTT, whatever the controller's own pacing rate is
+        (p.cwnd as f64 * 8.0 * 1.25 / p.rtt.as_secs_f64().max(1e-6)) as u64,
+        stats.udp_tx.bytes,
+        p.lost_packets,
+        p.congestion_events
+      );
+      let _ = file.write_all(row.as_bytes());
+      if closed.load(Ordering::Relaxed) {
+        return;
+      }
+    }
+  });
+}

@@ -44,6 +44,16 @@ pub struct MoqConnection {
   pub control_stream: ControlStreamHandler,
 }
 
+/// Flow-control and send windows for a server-relay path with a long round trip: 1 Gbit/s x 130 ms is a 16 MB
+/// bandwidth-delay product; the windows are far above it so neither side's credit ever limits the rate (the QUIC
+/// defaults, about 1.25 MB per stream and 10 MB per connection, cap a 130 ms path near 80 Mbit/s per stream).
+/// Same values as the relay's receive side (`apps/relay/src/server/config.rs`).
+fn set_long_path_windows(config: &mut TransportConfig) {
+  config.stream_receive_window(quinn::VarInt::from_u32(64 << 20));
+  config.receive_window(quinn::VarInt::from_u32(512 << 20));
+  config.send_window(512 << 20);
+}
+
 impl MoqConnection {
   pub async fn establish(
     server: &str,
@@ -171,6 +181,7 @@ impl MoqConnection {
     // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all
     // tiles at once (Campus 565, Rubble 404) can stop past 100 streams, the QUIC default. Same limit as the client.
     transport_config.max_concurrent_uni_streams(10_000u32.into());
+    set_long_path_windows(&mut transport_config);
 
     let config = c
       .with_custom_tls_and_transport(tls_config, transport_config)
@@ -236,6 +247,7 @@ impl MoqConnection {
     // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all
     // tiles at once (Campus 565, Rubble 404) can stop past 100 streams, the QUIC default. Same limit as the client.
     transport_config.max_concurrent_uni_streams(10_000u32.into());
+    set_long_path_windows(&mut transport_config);
     transport_config.keep_alive_interval(Some(Duration::from_secs(3)));
     transport_config.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
 

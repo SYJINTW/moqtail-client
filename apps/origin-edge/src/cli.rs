@@ -276,10 +276,12 @@ pub struct Cli {
   pub prefetch_all: bool,
 
   /// Edge only: the selector ranks at the viewport predictor's pose (libs/predictors: linear regression over the last
-  /// 0.5 s of the viewer's poses) this many seconds after now, when the batch has arrived (config viewport.server_horizon_s);
-  /// 0 = the viewer's latest reported pose. Errors in <log-dir>/pose_error_<sid>.csv.
+  /// 0.5 s of the viewer's poses) this many seconds after now (the tick; config
+  /// server.tick_s) plus the server-relay round trip (QUIC of the edge's connection) plus the relay-viewer round trip (the relay's
+  /// smoothed RTT on its rate/<sid> track), i.e. when the batch has arrived; 0 = the viewer's latest reported pose. Errors in
+  /// <log-dir>/pose_error_<sid>.csv, the horizon used per tick in <log-dir>/predict_horizon_<sid>.csv.
   #[arg(long, default_value_t = 0.0)]
-  pub predict_horizon_s: f64,
+  pub predict_base_s: f64,
 
   /// Edge only: where the selector's per-tick bandwidth comes from. none = the selector's --known-mbps; client = the estimate in each pose object (client
   /// --bw-estimator); relay = the relay's QUIC rate toward the viewer, subscribed on `rate/<sid>`. With client or relay

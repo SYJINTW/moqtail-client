@@ -163,6 +163,7 @@ impl Session {
       context.connection.remote_address()
     );
     crate::server::cache_stats::connection(context.connection_id, port, context.connection.remote_address());
+    crate::server::conn_log::spawn(server_config, context.connection_id, port, context.connection.clone(), context.is_connection_closed.clone());
 
     tokio::spawn(Self::handle_connection_close(context.clone()));
     tokio::spawn(Self::accept_control_stream(context.clone()));

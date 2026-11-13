@@ -15,7 +15,7 @@
 use crate::arrivals::Units;
 use crate::cli::{Delivery, TileModelSource};
 use crate::client_core::{Ctx, Decoder, DeliveryPolicy, Flow};
-use crate::tile_model::{Plan, TileModel};
+use crate::tile_model::{Plan, TileModel, VisibilityDistance};
 use crate::whole_tile::WholeTile;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
@@ -50,7 +50,11 @@ pub struct ClientRankedConfig {
   pub ramp_start: usize,
   pub ramp_step: usize,
   pub tile_model: TileModelSource,
+  pub buffer_policy: crate::buffer::Policy,
+  pub tile_quality_dir: Option<String>,
   pub known_mbps: f64,
+  pub width: u32,
+  pub height: u32,
   pub trace: Option<String>,
   pub guard: bool,
 }
@@ -209,6 +213,42 @@ type Sub = (u64, u64, u8, mpsc::UnboundedSender<RequestUpdate>);
 /// must not wait.
 type SubReply = (usize, u64, u8, Result<(u64, ControlStreamHandler)>);
 
+/// Whether two folders (a `--tile-quality-dir` and the folder of `--catalog`) are the same one.
+fn same_folder(dir: &str, catalog: &str) -> bool {
+  let parent = std::path::Path::new(catalog).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+  match (std::fs::canonicalize(dir), std::fs::canonicalize(parent)) {
+    (Ok(a), Ok(b)) => a == b,
+    _ => false,
+  }
+}
+
+/// The tile quality model scores the same tiles the delivery catalog names: min and max corners equal, tile for tile.
+pub fn ensure_same_tile_boxes(delivery_catalog: &str, quality_catalog: &str) -> Result<()> {
+  let corners = |path: &str| -> Result<(serde_json::Value, serde_json::Value)> {
+    let cat: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    match (cat.get("tile_min_corners"), cat.get("tile_max_corners")) {
+      (Some(a), Some(b)) => Ok((a.clone(), b.clone())),
+      _ => anyhow::bail!("{path}: no tile_min_corners / tile_max_corners"),
+    }
+  };
+  anyhow::ensure!(
+    corners(delivery_catalog)? == corners(quality_catalog)?,
+    "--tile-quality-dir catalog {quality_catalog} has different tile boxes than --catalog {delivery_catalog}"
+  );
+  Ok(())
+}
+
+/// The tile quality model's spec and catalog files: in `dir`, else the delivery catalog and the spec beside it.
+pub fn tile_quality_files(dir: Option<&str>, catalog: &str) -> (String, String) {
+  match dir {
+    Some(d) => {
+      let d = std::path::Path::new(d);
+      (d.join("tile_model_online.json").to_string_lossy().into(), d.join("catalog.json").to_string_lossy().into())
+    }
+    None => (std::path::Path::new(catalog).with_file_name("tile_model_online.json").to_string_lossy().into(), catalog.into()),
+  }
+}
+
 pub struct ClientRanked {
   cfg: ClientRankedConfig,
   cat: Arc<Catalog>,
@@ -219,7 +259,12 @@ pub struct ClientRanked {
   q_csv: Option<std::io::BufWriter<std::fs::File>>,
   prio_csv: Option<std::io::BufWriter<std::fs::File>>,
   whole: Option<WholeTile>,
-  online: Option<TileModel>,
+  /// tile quality model of the `--catalog` folder: ranks with `--tile-model online`
+  online: Option<Arc<TileModel>>,
+  /// tile quality model that scores tiles for `--buffer-policy quality` (`--tile-quality-dir`, else the ranking one)
+  quality: Option<Arc<TileModel>>,
+  /// ranks with `--tile-model visibility-distance`
+  visibility_distance: Option<VisibilityDistance>,
   pri: Option<Priorities>,
   subs: Vec<Option<Sub>>,
   /// SUBSCRIBE sent
@@ -239,28 +284,48 @@ impl ClientRanked {
     let n = cat.track_names.len();
     let size = (0..n).map(|i| cat.track_bytes(i)).collect();
     let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json, cfg.known_mbps)?) } else { None };
+    let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
+    let (spec, catalog) = tile_quality_files(None, &cfg.catalog);
     let online = match cfg.tile_model {
-      TileModelSource::Online if !cfg.guard => {
-        let spec = std::path::Path::new(&cfg.catalog).with_file_name("tile_model_online.json");
-        let trace_path = cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("--tile-model online needs MOQ_TRACE_PATH"))?;
-        Some(TileModel::load(&spec.to_string_lossy(), &cfg.catalog, trace_path)?)
-      }
-      TileModelSource::Online | TileModelSource::File => None,
+      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, &catalog, trace_for("--tile-model online")?)?)),
+      _ => None,
     };
-    let pri = if cfg.priorities.is_empty() || cfg.guard || online.is_some() {
+    let quality = match (cfg.buffer_policy, cfg.guard) {
+      (crate::buffer::Policy::Quality, false) => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
+        Some(d) => {
+          let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog);
+          let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?)?;
+          anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
+          ensure_same_tile_boxes(&cfg.catalog, &catalog)?;
+          Some(Arc::new(model))
+        }
+        None => match &online {
+          Some(m) => Some(m.clone()),
+          None => Some(Arc::new(TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?)?)),
+        },
+      },
+      _ => None,
+    };
+    let visibility_distance = match cfg.tile_model {
+      TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height)?),
+      _ => None,
+    };
+    let ranks_online = matches!(cfg.tile_model, TileModelSource::Online | TileModelSource::VisibilityDistance) && !cfg.guard;
+    let pri = if cfg.priorities.is_empty() || cfg.guard || ranks_online {
       None
     } else {
       Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
     };
     let mut tracks_csv = std::fs::File::create(format!("{out_dir}/tracks.csv"))?;
     writeln!(tracks_csv, "track,name,track_alias,size_bytes")?;
-    let q_csv = match &online {
-      Some(_) => {
+    let q_csv = match ranks_online {
+      true => {
         let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/q_hat.csv"))?);
-        writeln!(f, "t_s,frame,tile,q_hat,prio,dir")?;
+        let score = if cfg.tile_model == TileModelSource::VisibilityDistance { "vd_score" } else { "q_hat" };
+        writeln!(f, "t_s,frame,tile,{score},prio,dir")?;
         Some(f)
       }
-      None => None,
+      false => None,
     };
     let prio_csv = if cfg.guard {
       None
@@ -282,6 +347,8 @@ impl ClientRanked {
       prio_csv,
       whole,
       online,
+      quality,
+      visibility_distance,
       pri,
       subs: (0..n).map(|_| None).collect(),
       asked: vec![false; n],
@@ -313,10 +380,10 @@ impl DeliveryPolicy for ClientRanked {
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
     if ctx.pose_src.predicting() && (self.pri.is_some() || ctx.trace.is_none()) {
-      anyhow::bail!("--predict-horizon-s needs a trace and --tile-model online or MoQSplat's Eq. 1: a --priorities file ranks at the true pose");
+      anyhow::bail!("--predict-base-s needs a trace and --tile-model online | visibility-distance or MoQSplat's Eq. 1: a --priorities file ranks at the true pose");
     }
-    if ctx.buffer_policy == crate::buffer::Policy::Quality && ctx.buffer.is_some() && self.online.is_none() {
-      anyhow::bail!("--buffer-policy quality needs --tile-model online");
+    if ctx.buffer_policy == crate::buffer::Policy::Quality && ctx.buffer.is_some() && self.quality.is_none() {
+      anyhow::bail!("--buffer-policy quality needs the tile quality model (tile_model_online.json in --tile-quality-dir or the --catalog folder)");
     }
     Ok(())
   }
@@ -326,14 +393,7 @@ impl DeliveryPolicy for ClientRanked {
   }
 
   fn tile_quality(&self, poses: &[C2w]) -> Option<Vec<f64>> {
-    let m = self.online.as_ref()?;
-    let mut q = vec![0.0f64; self.cat.groups.len()];
-    for p in poses {
-      for (qg, v) in q.iter_mut().zip(m.plan_at(&p.map(|r| r.map(|v| v as f64))).q) {
-        *qg = qg.max(v);
-      }
-    }
-    Some(q)
+    Some(self.quality.as_ref()?.max_quality(poses))
   }
 
   /// An evicted track is unsubscribed (its request task resets the stream) and counts as never requested, so its
@@ -366,17 +426,26 @@ impl DeliveryPolicy for ClientRanked {
       }
     }
     let pose_now = match &ctx.trace {
-      Some(t) => Some(ctx.pose_src.at(&t.frames, ctx.fps, frame)?),
+      Some(t) => Some(ctx.pose_src.at(&t.frames, ctx.fps, frame, ctx.conn.rtt().as_secs_f64())?),
       None => None,
     };
-    let plan: Option<Plan> = match (&self.pri, &self.online) {
-      (Some(p), _) => {
+    let plan: Option<Plan> = match (&self.pri, &self.visibility_distance, &self.online) {
+      (Some(p), _, _) => {
         let f = frame.min(p.prio.len() - 1);
         Some(Plan { q: p.q.get(f.min(p.q.len().saturating_sub(1))).cloned().unwrap_or_default(), prio: p.prio[f].clone(), dir: p.dir[f.min(p.dir.len() - 1)].clone() })
       }
-      (None, Some(m)) => {
-        // the model reads the trace pose as f64
-        let pl = if ctx.pose_src.predicting() { m.plan_at(&pose_now.unwrap().map(|r| r.map(|v| v as f64))) } else { m.plan(frame) };
+      (None, vd, online) if vd.is_some() || online.is_some() => {
+        // the models read the trace pose as f64
+        let (Some(pose), Some(trace)) = (pose_now, &ctx.trace) else {
+          anyhow::bail!("--tile-model {} needs MOQ_TRACE_PATH", if vd.is_some() { "visibility-distance" } else { "online" });
+        };
+        let pose = pose.map(|r| r.map(|v| v as f64));
+        let pl = match (vd, online) {
+          (Some(v), _) => v.plan_at(&pose, trace.camera_angle_x as f64),
+          (None, Some(m)) if ctx.pose_src.predicting() => m.plan_at(&pose),
+          (None, Some(m)) => m.plan(frame),
+          (None, None) => unreachable!(),
+        };
         if let Some(w) = &mut self.q_csv {
           let t = t0.elapsed().as_secs_f64();
           for g in 0..pl.q.len() {
@@ -555,7 +624,23 @@ impl DeliveryPolicy for ClientRanked {
 
 #[cfg(test)]
 mod tests {
-  use super::{priority, Catalog};
+  use super::{ensure_same_tile_boxes, priority, same_folder, Catalog};
+
+  #[test]
+  fn tile_boxes_compared_exactly() {
+    let d = std::env::temp_dir().join(format!("tile_boxes_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let write = |name: &str, max: f64| {
+      let p = d.join(name);
+      std::fs::write(&p, format!(r#"{{"tile_min_corners":[[0,0,0]],"tile_max_corners":[[1,1,{max}]]}}"#)).unwrap();
+      p.to_string_lossy().into_owned()
+    };
+    let (a, b, c) = (write("a.json", 1.0), write("b.json", 1.0), write("c.json", 1.0000001));
+    assert!(ensure_same_tile_boxes(&a, &b).is_ok());
+    assert!(ensure_same_tile_boxes(&a, &c).is_err());
+    assert!(same_folder(d.to_str().unwrap(), &a));
+    std::fs::remove_dir_all(&d).unwrap();
+  }
 
   #[test]
   fn coded_track_progress_counts_whole_objects() {

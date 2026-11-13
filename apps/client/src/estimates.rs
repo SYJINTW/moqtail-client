@@ -43,36 +43,45 @@ pub fn spawn_bandwidth_reporter(
   Ok(out)
 }
 
-/// The pose to rank tiles at: the trace pose of the current frame (`horizon_s` = 0), or the viewport predictor's pose
-/// `horizon_s` ahead from the frames seen so far. Predictions are scored in `<out_dir>/pose_error.csv`.
+/// The pose to rank tiles at: the trace pose of the current frame (`base_s` = 0), or the viewport predictor's pose
+/// `base_s` + the connection's smoothed RTT ahead (the time the data this decision requests needs to arrive) from the frames
+/// seen so far. Predictions are scored in `<out_dir>/pose_error.csv`, the horizon used per tick is in `<out_dir>/predict_horizon.csv`.
 pub struct PoseSource {
-  horizon_s: f64,
+  base_s: f64,
   pred: PosePredictor,
   err: ErrorLog,
   next: usize,
   log: Option<std::fs::File>,
+  horizon_log: Option<std::fs::File>,
 }
 
 impl PoseSource {
-  pub fn new(horizon_s: f64, out_dir: &str) -> Result<Self> {
-    let log = if horizon_s > 0.0 {
+  pub fn new(base_s: f64, out_dir: &str) -> Result<Self> {
+    let horizon_log = if base_s > 0.0 {
+      let mut f = std::fs::File::create(format!("{out_dir}/predict_horizon.csv"))?;
+      writeln!(f, "t_s,base_s,rtt_s,horizon_s")?;
+      Some(f)
+    } else {
+      None
+    };
+    let log = if base_s > 0.0 {
       let mut f = std::fs::File::create(format!("{out_dir}/pose_error.csv"))?;
       writeln!(f, "t_made,t_target,t_true,pos_err,ang_err_deg")?;
       Some(f)
     } else {
       None
     };
-    Ok(Self { horizon_s, pred: PosePredictor::new(), err: ErrorLog::new(), next: 0, log })
+    Ok(Self { base_s, pred: PosePredictor::new(), err: ErrorLog::new(), next: 0, log, horizon_log })
   }
 
   pub fn predicting(&self) -> bool {
-    self.horizon_s > 0.0
+    self.base_s > 0.0
   }
 
-  /// Pose to rank at when `frame` (trace frame i is at i / fps s) is the current one.
-  pub fn at(&mut self, frames: &[NeRfFrameJson], fps: u32, frame: usize) -> Result<C2w> {
+  /// Pose to rank at when `frame` (trace frame i is at i / fps s) is the current one; `rtt_s` = the connection's smoothed RTT now.
+  pub fn at(&mut self, frames: &[NeRfFrameJson], fps: u32, frame: usize, rtt_s: f64) -> Result<C2w> {
     let now = &frames[frame].transform_matrix;
-    if self.horizon_s <= 0.0 {
+    if self.base_s <= 0.0 {
       return Ok(*now);
     }
     while self.next <= frame {
@@ -86,8 +95,12 @@ impl PoseSource {
       self.next += 1;
     }
     let t = frame as f64 / fps as f64;
-    let p = self.pred.predict(t + self.horizon_s).unwrap_or(*now);
-    self.err.predicted(t, t + self.horizon_s, p);
+    let horizon = self.base_s + rtt_s;
+    if let Some(f) = &mut self.horizon_log {
+      writeln!(f, "{:.4},{:.4},{:.5},{:.5}", t, self.base_s, rtt_s, horizon)?;
+    }
+    let p = self.pred.predict(t + horizon).unwrap_or(*now);
+    self.err.predicted(t, t + horizon, p);
     Ok(p)
   }
 }
@@ -116,5 +129,27 @@ impl FuturePoses {
       poses.push(self.pred.predict(t + self.horizon_s * k as f64 / 4.0).unwrap_or(now));
     }
     poses
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{NeRfFrameJson, PoseSource};
+
+  #[test]
+  fn horizon_is_base_plus_rtt_and_logged() {
+    let d = std::env::temp_dir().join(format!("pose_src_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let frame = |x: f64| -> predictors::viewport::C2w { [[1.0, 0.0, 0.0, x as f32], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] };
+    let frames: Vec<NeRfFrameJson> = (0..10).map(|i| serde_json::from_value(serde_json::json!({"file_path":"f","transform_matrix":frame(i as f64)})).unwrap()).collect();
+    let mut src = PoseSource::new(0.1, d.to_str().unwrap()).unwrap();
+    assert!(src.predicting());
+    for f in 0..10 {
+      src.at(&frames, 10, f, 0.2).unwrap();
+    }
+    let log = std::fs::read_to_string(d.join("predict_horizon.csv")).unwrap();
+    assert_eq!(log.lines().next().unwrap(), "t_s,base_s,rtt_s,horizon_s");
+    assert!(log.lines().last().unwrap().ends_with("0.1000,0.20000,0.30000"), "{log}");
+    std::fs::remove_dir_all(&d).unwrap();
   }
 }

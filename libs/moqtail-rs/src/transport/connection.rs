@@ -283,6 +283,14 @@ impl TransportConnection {
     }
   }
 
+  /// Smoothed round-trip time of the connection's QUIC path (both transports).
+  pub fn rtt(&self) -> std::time::Duration {
+    match self {
+      Self::WebTransport(c) => c.rtt(),
+      Self::Quic(c) => c.rtt(),
+    }
+  }
+
   pub fn remote_address(&self) -> SocketAddr {
     match self {
       Self::WebTransport(c) => c.remote_address(),
@@ -580,5 +588,17 @@ mod tests {
   async fn webtransport_reset_code_round_trips() {
     let (client, server) = webtransport_pair().await.expect("webtransport_pair");
     reset_roundtrip(client, server).await;
+  }
+
+  #[tokio::test]
+  async fn rtt_is_measured_on_both_backends() {
+    for (client, server) in [
+      webtransport_pair().await.expect("webtransport_pair"),
+      quic_pair().await.expect("quic_pair"),
+    ] {
+      let rtt = client.rtt();
+      assert!(rtt > std::time::Duration::ZERO && rtt < std::time::Duration::from_secs(5), "{:?}: {rtt:?}", client.kind());
+      drop(server);
+    }
   }
 }

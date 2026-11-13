@@ -22,7 +22,7 @@ use std::time::Duration;
 use tracing::{error, info};
 use wtransport::Identity;
 use crate::server::rate_probe::RateProbe;
-use wtransport::quinn::congestion::BbrConfig;
+use wtransport::quinn::congestion::{BbrConfig, CubicConfig};
 use wtransport::quinn::{self, TransportConfig};
 
 /// Cache expiration strategy
@@ -96,8 +96,7 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub max_publish_streams: u64,
 
-  /// The first N connections to this relay, in connection order (publisher, guard, edge, ...), always use BBR, also
-  /// with --cc oracle.
+  /// With --cc oracle, the first N connections to this relay, in connection order (publisher, guard, edge, ...), use BBR.
   #[arg(long, default_value_t = 0)]
   pub bbr_first_connections: u64,
 
@@ -129,9 +128,13 @@ pub struct Cli {
   /// handed to QUIC so far). Off by default.
   #[arg(long)]
   pub send_log: Option<String>,
-  /// Congestion control of the viewer connections: bbr (default) or oracle (QUIC sends at the rate given by
-  /// --oracle-rate-mbps or --oracle-trace; full knowledge of the link). The first --bbr-first-connections connections
-  /// always use bbr.
+  /// Append a sample of every raw-QUIC connection to this CSV every 50 ms (epoch ms, connection, local port, peer, path RTT,
+  /// cwnd, pacing rate, bandwidth estimate, UDP bytes sent, lost packets, congestion events). Off by default.
+  #[arg(long)]
+  pub conn_log: Option<String>,
+  /// Congestion control of the viewer connections: bbr (default), cubic or oracle (QUIC sends at the rate given by
+  /// --oracle-rate-mbps or --oracle-trace; full knowledge of the link). With oracle, the first --bbr-first-connections
+  /// connections use bbr.
   #[arg(long, value_enum, default_value = "bbr")]
   pub cc: CongestionControl,
   #[arg(long)]
@@ -144,6 +147,7 @@ pub struct Cli {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CongestionControl {
   Bbr,
+  Cubic,
   Oracle,
 }
 #[derive(Debug, Clone)]
@@ -174,6 +178,7 @@ pub struct AppConfig {
   pub cache_stats_dir: Option<String>,
   pub send_window_mb: u64,
   pub send_log: Option<String>,
+  pub conn_log: Option<String>,
   pub cc: CongestionControl,
   pub oracle_rate_mbps: Option<f64>,
   pub oracle_trace: Option<String>,
@@ -210,6 +215,7 @@ impl AppConfig {
         cache_stats_dir: cli.cache_stats_dir,
         send_window_mb: cli.send_window_mb,
         send_log: cli.send_log,
+        conn_log: cli.conn_log,
         cc: cli.cc,
         oracle_rate_mbps: cli.oracle_rate_mbps,
         oracle_trace: cli.oracle_trace,
@@ -265,6 +271,7 @@ impl AppConfig {
     let mut transport_config = TransportConfig::default();
     match self.cc {
       CongestionControl::Bbr => transport_config.congestion_controller_factory(Arc::new(BbrConfig::default())),
+      CongestionControl::Cubic => transport_config.congestion_controller_factory(Arc::new(CubicConfig::default())),
       CongestionControl::Oracle => {
         let rate = match (&self.oracle_trace, self.oracle_rate_mbps) {
           (Some(path), _) => crate::server::oracle_cc::Rate::from_trace_file(path)?,
@@ -363,6 +370,7 @@ mod tests {
       cache_stats_dir: None,
       send_window_mb: 0,
       send_log: None,
+      conn_log: None,
       cc: CongestionControl::Bbr,
       oracle_rate_mbps: None,
       oracle_trace: None,

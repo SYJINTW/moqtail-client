@@ -112,6 +112,8 @@ pub enum TileModelSource {
   File,
   /// Tile quality model run on the client from its own pose every tick
   Online,
+  /// Tile-based baseline ranking run on the client from its own pose every tick: tiles in view by visibility / distance per byte
+  VisibilityDistance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
@@ -283,11 +285,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 15)]
     pub fps: u32,
 
-    /// Render width in pixels (subscribe only)
+    /// Render width in pixels (subscribe; moqsplat-view --tile-model visibility-distance: the in-view test's image width)
     #[arg(long, default_value_t = 800)]
     pub width: u32,
 
-    /// Render height in pixels (subscribe only)
+    /// Render height in pixels (subscribe; moqsplat-view --tile-model visibility-distance: the in-view test's image height)
     #[arg(long, default_value_t = 800)]
     pub height: u32,
 
@@ -356,9 +358,10 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "off")]
     pub bw_estimator: BwEstimator,
 
-    /// moqsplat-view: rank tiles at the predicted pose this many seconds ahead; 0 = the true pose (not with --priorities)
+    /// moqsplat-view: rank tiles at the predicted pose this many seconds ahead plus the connection's smoothed RTT (measured every
+    /// tick; the time the requested data needs to arrive); 0 = the true pose, no RTT (not with --priorities). Logs predict_horizon.csv
     #[arg(long, default_value_t = 0.0)]
-    pub predict_horizon_s: f64,
+    pub predict_base_s: f64,
 
     /// moqsplat-view, vcuts-view: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
     #[arg(long, default_value_t = 0.0)]
@@ -368,9 +371,14 @@ pub struct Cli {
     #[arg(long, default_value_t = 1.0)]
     pub buffer_horizon_s: f64,
 
-    /// moqsplat-view, vcuts-view with --buffer-mb: which track (vcuts-view: which tile; not quality) is evicted first when full (buffer.rs)
+    /// moqsplat-view, vcuts-view with --buffer-mb: which track (vcuts-view: which tile) is evicted first when full (buffer.rs)
     #[arg(long, value_enum, default_value = "lru")]
     pub buffer_policy: crate::buffer::Policy,
+
+    /// moqsplat-view, vcuts-view with --buffer-policy quality: folder with catalog.json and tile_model_online.json of the tile quality model
+    /// (data/export_tile_model.py); default the --catalog's folder (moqsplat-view). vcuts-view: required, with the same tiles as --catalog
+    #[arg(long)]
+    pub tile_quality_dir: Option<String>,
 
     /// moqsplat-view --delivery whole: link rate in Mbit/s the whole-tile request budget assumes
     #[arg(long, default_value_t = 0.0)]
