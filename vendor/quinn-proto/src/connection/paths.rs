@@ -327,6 +327,11 @@ impl RttEstimator {
         self.min
     }
 
+    /// The latest RTT sample.
+    pub(crate) fn latest(&self) -> Duration {
+        self.latest
+    }
+
     // PTO computed as described in RFC9002#6.2.1
     pub(crate) fn pto_base(&self) -> Duration {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)

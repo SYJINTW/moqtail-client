@@ -408,8 +408,12 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+        // BBR's own min RTT filter: the smallest sample since the last ProbeRtt, the latest sample while expired. The
+        // connection's lifetime minimum would keep a round trip from before a rise of the path's delay for good, and with
+        // it a window of 2 x rate x that RTT, too small to ever deliver more than the estimate.
+        let sample = rtt.latest();
+        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt.is_zero() || sample < self.min_rtt {
+            self.min_rtt = sample;
         }
     }
 
@@ -650,3 +654,28 @@ const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_rtt_follows_a_path_delay_that_rose_after_the_handshake() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let t0 = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_millis(3));
+        // as in Connection: the controller sees the RTT estimator before this ACK's sample is added
+        bbr.on_ack(t0, t0, 1200, false, &rtt);
+        bbr.on_end_acks(t0, 0, false, Some(1));
+        rtt.update(Duration::ZERO, Duration::from_millis(3)); // a round trip before the path's delay rose to 40 ms
+        assert_eq!(bbr.min_rtt, Duration::from_millis(3));
+        for i in 1..=24u64 {
+            let now = t0 + Duration::from_millis(500 * i);
+            bbr.on_ack(now, now - Duration::from_millis(42), 1200, false, &rtt);
+            bbr.on_end_acks(now, 0, false, Some(i + 1));
+            rtt.update(Duration::ZERO, Duration::from_millis(42));
+        }
+        assert_eq!(rtt.min(), Duration::from_millis(3)); // the connection's lifetime minimum stays
+        assert_eq!(bbr.min_rtt, Duration::from_millis(42)); // BBR's own filter moved on
+    }
+}
