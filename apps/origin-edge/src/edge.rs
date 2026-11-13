@@ -388,7 +388,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 const VIEWER_GONE: Duration = Duration::from_secs(3);
 
 /// Version of the request layout (fixed part, then the client buffer report); edge/scheduler.py `REQUEST_VERSION`. Bump on any change.
-const REQUEST_VERSION: u32 = 2;
+const REQUEST_VERSION: u32 = 3;
 
 /// Sent on connect: request layout version u32, then the fixed part's size u32, so the selector can refuse a different
 /// version or a different --bw-in-request.
@@ -401,7 +401,30 @@ fn handshake(bw_source: crate::cli::BwSource) -> [u8; 8] {
 
 /// Bytes of the fixed part of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW; the client buffer report follows it).
 fn request_size(bw_source: crate::cli::BwSource) -> u32 {
-  if bw_source == crate::cli::BwSource::None { 96 } else { 104 }
+  if bw_source == crate::cli::BwSource::None { 104 } else { 112 }
+}
+
+/// Smallest value over a sliding window: the report loop's round trip without the queueing in it (as BBR's min RTT).
+struct WindowedMin {
+  window: Duration,
+  samples: std::collections::VecDeque<(Instant, f64)>,
+}
+
+impl WindowedMin {
+  fn new(window: Duration) -> Self {
+    Self { window, samples: std::collections::VecDeque::new() }
+  }
+
+  fn update(&mut self, now: Instant, v: f64) -> f64 {
+    while self.samples.back().is_some_and(|&(_, b)| b >= v) {
+      self.samples.pop_back();
+    }
+    self.samples.push_back((now, v));
+    while self.samples.front().is_some_and(|&(t, _)| now.duration_since(t) > self.window) {
+      self.samples.pop_front();
+    }
+    self.samples.front().map_or(v, |&(_, m)| m)
+  }
 }
 
 /// QUIC's initial rate (BBR's initial window over the initial RTT) while no rate has arrived (0): the first tick's budget.
@@ -458,9 +481,10 @@ async fn session(
   let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
   let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
-  // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay) and for the prediction horizon
+  // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay), the prediction
+  // horizon and the report loop round trip of every request
   let predict = cfg.predict_base_s > 0.0;
-  let link_rate_w = if cfg.bw_source == crate::cli::BwSource::Relay || predict {
+  let link_rate_w = {
     let id = request_ids.fetch_add(1, Ordering::Relaxed);
     match subscribe_link_rate(conn, routes, id, sid, &cfg.log_dir, t0).await {
       Ok((rs, w)) => {
@@ -468,13 +492,11 @@ async fn session(
         Some(w)
       }
       Err(e) if cfg.bw_source != crate::cli::BwSource::Relay => {
-        warn!("[edge] no rate track from the relay, prediction horizon without relay-viewer RTT: {:?}", e);
+        warn!("[edge] no rate track from the relay: no relay-viewer RTT (prediction horizon, report loop): {:?}", e);
         None
       }
       Err(e) => return Err(e),
     }
-  } else {
-    None
   };
   // viewport predictor fed with every pose; its predictions scored once the pose of their target time arrives
   let pred = Arc::new(std::sync::Mutex::new((PosePredictor::new(), ErrorLog::new())));
@@ -538,6 +560,7 @@ async fn session(
   let backlog = WriteBacklog::new(MAX_TICKS_QUEUED);
   let (write_err_tx, mut write_err_rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Error>();
   let mut last_pose = (f64::NAN, Instant::now()); // (client time of the latest pose, when it arrived)
+  let mut report_loop = WindowedMin::new(Duration::from_secs(10));
   let mut last_coded_bytes: u64 = 0; // payload bytes of the previous tick's batches, told to the selector (codec spz only; 0 = raw)
   loop {
     tick.tick().await;
@@ -555,14 +578,17 @@ async fn session(
       return Ok(());
     }
     let ts = Instant::now();
+    // round trips: server-relay (this connection's QUIC) and relay-viewer (the relay's, from its rate track)
+    let rtt_server_relay = conn.rtt().as_secs_f64();
+    let rtt_relay_viewer = link_rate_w.as_ref().and_then(|w| *w.borrow()).map(|r| r.rtt_s);
+    // 0 until the relay's first sample: the selector then counts every unconfirmed byte as queued
+    let loop_s = rtt_relay_viewer.map_or(0.0, |rv| report_loop.update(ts, rtt_server_relay + rv));
+    let rtt_relay_viewer = rtt_relay_viewer.unwrap_or(0.0);
     let mut c2w = pose.c2w;
     if predict {
       // the viewer's time now (client clock of its latest pose + time since it arrived), plus the time a batch planned now
-      // needs to reach it: the tick, the server-relay round trip (this connection's QUIC) and the relay-viewer round trip
-      // (the relay's, from its rate track)
+      // needs to reach it: the tick and both round trips
       let now_c = pose.t + pose.rx_at.elapsed().as_secs_f64();
-      let rtt_server_relay = conn.rtt().as_secs_f64();
-      let rtt_relay_viewer = link_rate_w.as_ref().and_then(|w| *w.borrow()).map_or(0.0, |r| r.rtt_s);
       let horizon = cfg.predict_base_s + rtt_server_relay + rtt_relay_viewer;
       if let Some(f) = &mut horizon_log {
         let _ = writeln!(f, "{:.4},{:.4},{:.5},{:.5},{:.5}", now_c, cfg.predict_base_s, rtt_server_relay, rtt_relay_viewer, horizon);
@@ -583,6 +609,7 @@ async fn session(
     }
     req.extend_from_slice(&pose.fov_x.to_le_bytes());
     req.extend_from_slice(&last_coded_bytes.to_le_bytes());
+    req.extend_from_slice(&loop_s.to_le_bytes());
     match cfg.bw_source {
       crate::cli::BwSource::None => {}
       crate::cli::BwSource::Client => req.extend_from_slice(&known_or_initial(pose.bw_est).to_le_bytes()),
@@ -782,6 +809,18 @@ async fn write_group(conn: Arc<TransportConnection>, alias: u64, group: u64, n_s
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn windowed_min_keeps_the_smallest_until_it_leaves_the_window() {
+    let t0 = Instant::now();
+    let s = |x: u64| t0 + Duration::from_secs(x);
+    let mut m = WindowedMin::new(Duration::from_secs(10));
+    assert_eq!(m.update(s(0), 0.30), 0.30);
+    assert_eq!(m.update(s(1), 0.20), 0.20);
+    assert_eq!(m.update(s(2), 0.25), 0.20);
+    assert_eq!(m.update(s(12), 0.40), 0.25); // 0.20 (t = 1) left the window, 0.25 (t = 2) is still in it
+    assert_eq!(m.update(s(13), 0.50), 0.40);
+  }
 
   fn pose_object(frame: u32, report: Option<(u32, &[u32])>) -> Vec<u8> {
     let mut p = vec![0u8; 96];

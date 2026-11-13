@@ -285,7 +285,7 @@ pub struct Cli {
 
   /// Edge only: where the selector's per-tick bandwidth comes from. none = the selector's --known-mbps; client = the estimate in each pose object (client
   /// --bw-estimator); relay = the relay's QUIC rate toward the viewer, subscribed on `rate/<sid>`. With client or relay
-  /// the requests are 104 B instead of 96 and the selector must run with --bw-in-request; until the first value arrives the
+  /// the requests are 112 B instead of 104 and the selector must run with --bw-in-request; until the first value arrives the
   /// request carries QUIC's initial rate (BBR's initial window over the initial RTT).
   #[arg(long, value_enum, default_value = "none")]
   pub bw_source: BwSource,
