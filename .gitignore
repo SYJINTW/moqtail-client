@@ -246,3 +246,6 @@ output/
 # Claude Code
 CLAUDE.md
 .claude/
+
+# lockfiles cargo writes when run inside a vendored crate; the workspace Cargo.lock is the one that counts
+vendor/*/Cargo.lock
