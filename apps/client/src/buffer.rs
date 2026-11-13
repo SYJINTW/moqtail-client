@@ -1,4 +1,4 @@
-//! Client buffer limit and replacement for `-c moqsplat-view` (`--buffer-mb`, off by default; GS-MOQT todo "Client
+//! Client buffer limit and replacement for both client commands (`--buffer-mb`, off by default; GS-MOQT todo "Client
 //! buffer management"). The buffer holds decoded Gaussians: occupancy = Gaussians held x the catalog's `row_bytes`
 //! (236 B). An evicted Gaussian is gone; the client can only request it again.
 //!
@@ -24,7 +24,14 @@
 //! - Objects of a track that is not subscribed now (evicted, still in flight) are dropped; an object already held is
 //!   not counted twice.
 //!
-//! Logs: `<out>/buffer.csv` per tick, `<out>/evictions.csv` per evicted track; arrivals.csv gets a `kept` column
+//! Server-ranked methods (`-c vcuts-view`, `policy/server_ranked.rs`): the unit is one tile (one layer), the server sends batches of
+//! Gaussians, so no request loop: `on_rows` counts the rows of a tile that arrived in a batch, `take_report` hands the
+//! tiles evicted since the last pose object and whether the buffer is full to the pose object (the server marks them
+//! not sent), and a batch whose `pose_frame` is older than the pose object that reported a tile's eviction is dropped
+//! for that tile: the server chose it before it knew.
+//!
+//! Logs: `<out>/buffer.csv` per tick (column `dropped_objects`: objects dropped since the previous tick for client-ranked
+//! methods, (batch, tile) pairs for server-ranked ones; the dropped rows themselves are in `dropped.bin`), `<out>/evictions.csv` per evicted track; arrivals.csv gets a `kept` column
 //! (0 = dropped). GS-MOQT `edge/eval_scene.py` replays both to score what the client held at each time.
 
 use crate::nerf_trace::NeRfDatasetJson;
@@ -75,6 +82,10 @@ pub struct ClientBuffer {
   last_arrival: Vec<f64>,
   evictions: Vec<u32>,
   evicted_at: Vec<f64>,
+  /// server batches: tile evicted, not reported yet (its rows are dropped); batches older than this pose frame are
+  /// dropped for the tile
+  unreported: Vec<bool>,
+  drop_before: Vec<u32>,
   now: f64,
   total: u64,
   /// per tile: last tick in view, ticks in view, visibility: in view soon, distance to the predicted positions
@@ -137,6 +148,8 @@ impl ClientBuffer {
       last_arrival: vec![f64::NEG_INFINITY; n],
       evictions: vec![0; n],
       evicted_at: vec![f64::NEG_INFINITY; n],
+      unreported: vec![false; n],
+      drop_before: vec![0; n],
       now: 0.0,
       total: 0,
       last_used: vec![f64::NEG_INFINITY; nt],
@@ -165,6 +178,46 @@ impl ClientBuffer {
     self.tick_rows += rows;
     self.last_arrival[i] = t;
     true
+  }
+
+  /// Server batch: `rows` Gaussians of tile i arrived at t in a batch planned at pose frame `pose_frame`; kept (true)
+  /// unless the tile was evicted and the batch is older than the pose object that reported it.
+  pub fn on_rows(&mut self, t: f64, i: usize, pose_frame: u32, rows: u64) -> bool {
+    if self.unreported[i] || pose_frame < self.drop_before[i] {
+      self.dropped += 1;
+      return false;
+    }
+    self.rows[i] += rows;
+    self.bytes[i] += rows * self.row_bytes;
+    self.total += rows;
+    self.tick_rows += rows;
+    self.last_arrival[i] = t;
+    true
+  }
+
+  /// The tiles `tick` just evicted wait for the next pose object to report them.
+  pub fn hold_until_reported(&mut self, evicted: &[usize]) {
+    for &i in evicted {
+      self.unreported[i] = true;
+    }
+  }
+
+  /// Pose object of trace frame `frame` goes out: (buffer full, tiles evicted since the previous one). Batches planned
+  /// before the server read this object are dropped for those tiles from now on.
+  pub fn take_report(&mut self, frame: u32) -> (bool, Vec<u32>) {
+    let mut evicted = vec![];
+    for i in 0..self.unreported.len() {
+      if self.unreported[i] {
+        self.unreported[i] = false;
+        self.drop_before[i] = frame;
+        evicted.push(i as u32);
+      }
+    }
+    (self.total as f64 >= FULL_SHARE * self.limit as f64, evicted)
+  }
+
+  pub fn n_layers(&self) -> usize {
+    self.n_layers
   }
 
   /// SUBSCRIBE sent for track i: its objects are kept from now on.
@@ -297,6 +350,11 @@ impl ClientBuffer {
     self.dropped = 0;
     Ok(out)
   }
+}
+
+/// The viewport predictor's poses the buffer policy looks at (`None` for policies that need none).
+pub fn future_poses_for(policy: Policy, horizon_s: f64) -> Option<crate::estimates::FuturePoses> {
+  matches!(policy, Policy::Quality | Policy::Visibility).then(|| crate::estimates::FuturePoses::new(horizon_s))
 }
 
 fn to_f64(m: &[[f32; 4]; 4]) -> Mat {
@@ -492,6 +550,47 @@ mod tests {
     assert!(b.admit(2, &ALL));
     b.tick(0.2, 0, &tr, &ALL, &[], Some(&[1.0, 3.0, 11.0])).unwrap(); // 0.11 < 0.125
     assert!(!b.admit(2, &ALL));
+  }
+
+  #[test]
+  fn server_batches_are_counted_per_tile_and_evicted_whole() {
+    let mut b = buffer(Policy::Lru, 25);
+    let tr = trace(vec![pose(0., 0.)]);
+    assert!(b.on_rows(0.0, 1, 0, 10)); // behind
+    assert!(b.on_rows(0.0, 2, 0, 10)); // off to the side
+    assert!(b.on_rows(0.0, 0, 0, 10)); // ahead
+    assert_eq!((b.held_gaussians(), b.bytes_held(0)), (30, 10 * 236));
+    // 30 held and 30 arrived this tick: all go, in score order
+    let ev = b.tick(0.3, 0, &tr, &ALL, &[], None).unwrap();
+    assert_eq!(ev, vec![1, 2, 0]);
+    assert_eq!(b.held_gaussians(), 0);
+  }
+
+  #[test]
+  fn batch_planned_before_the_report_is_dropped_for_the_evicted_tile_only() {
+    let mut b = buffer(Policy::Lru, 5);
+    let tr = trace(vec![pose(0., 0.)]);
+    assert!(b.on_rows(0.0, 1, 3, 10));
+    b.tick_rows = 0;
+    let ev = b.tick(0.1, 0, &tr, &ALL, &[], None).unwrap();
+    assert_eq!(ev, vec![1]);
+    b.hold_until_reported(&ev);
+    assert!(!b.on_rows(0.2, 1, 4, 10)); // evicted, pose object not out yet
+    assert_eq!(b.take_report(5), (false, vec![1]));
+    assert!(!b.on_rows(0.3, 1, 4, 10)); // chosen before the server read frame 5
+    assert!(b.on_rows(0.3, 0, 4, 2)); // another tile is unaffected
+    assert!(b.on_rows(0.4, 1, 5, 4)); // chosen after: kept
+    assert!(b.take_report(6).1.is_empty());
+    assert_eq!(b.bytes_held(1), 4 * 236);
+  }
+
+  #[test]
+  fn report_says_full_from_95_percent() {
+    let mut b = buffer(Policy::Lru, 100);
+    b.on_rows(0.0, 0, 0, 94);
+    assert!(!b.take_report(0).0);
+    b.on_rows(0.0, 0, 0, 1);
+    assert!(b.take_report(1).0);
   }
 
   #[test]

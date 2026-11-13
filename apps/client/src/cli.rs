@@ -303,7 +303,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 0)]
     pub sid: u32,
 
-    /// moqsplat-view only: catalog.json of the MoQSplat dataset (data/<scene>_moqsplat)
+    /// moqsplat-view: catalog.json of the MoQSplat dataset (data/<scene>_moqsplat); vcuts-view with --buffer-mb: of the server dataset (data/<scene>_equal_count)
     #[arg(long, default_value = "")]
     pub catalog: String,
 
@@ -311,7 +311,7 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub guard: bool,
 
-    /// moqsplat-view only: priority loop period in ms (paper: 100)
+    /// moqsplat-view: priority loop period in ms (paper: 100); vcuts-view: buffer tick
     #[arg(long, default_value_t = 100)]
     pub loop_ms: u64,
 
@@ -360,15 +360,15 @@ pub struct Cli {
     #[arg(long, default_value_t = 0.0)]
     pub predict_horizon_s: f64,
 
-    /// moqsplat-view: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
+    /// moqsplat-view, vcuts-view: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
     #[arg(long, default_value_t = 0.0)]
     pub buffer_mb: f64,
 
-    /// moqsplat-view with --buffer-mb: seconds ahead the visibility and quality policies look
+    /// moqsplat-view, vcuts-view with --buffer-mb: seconds ahead the visibility and quality policies look
     #[arg(long, default_value_t = 1.0)]
     pub buffer_horizon_s: f64,
 
-    /// moqsplat-view with --buffer-mb: which track is evicted first when full (buffer.rs)
+    /// moqsplat-view, vcuts-view with --buffer-mb: which track (vcuts-view: which tile; not quality) is evicted first when full (buffer.rs)
     #[arg(long, value_enum, default_value = "lru")]
     pub buffer_policy: crate::buffer::Policy,
 

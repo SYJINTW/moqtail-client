@@ -5,11 +5,15 @@
 //! (subscribers). On the subscriber relay the edge publishes namespace `edge`; a SUBSCRIBE for track `<sid>` starts that
 //! subscriber's session: subscribe `pose/<sid>`/`pose`, then every tick ask the scheduler and send what it returns.
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
-//! `--batch` Gaussians dealt round-robin. Batch payload: count u32, count x u32 flat positions, then the rows: count x row
-//! bytes (codec raw) or one SPZ blob of the batch's Gaussians (codec spz; self-contained, positions stay raw).
+//! `--batch` Gaussians dealt round-robin. Batch payload: pose_frame u32 (the newest pose object this sender had read when the tick was planned; the
+//! client drops rows of a tile it evicted from batches older than the pose object that reported the eviction), count u32,
+//! count x u32 flat positions, then the rows: count x row bytes (codec raw) or one SPZ blob of the batch's Gaussians
+//! (codec spz; self-contained, positions stay raw).
 //! The relay's QUIC rate toward the viewer (`--bw-source relay`): track `rate/<sid>`, objects of `predictors::link_rate::LinkRate`.
 //! Pose track objects (`client -c vcuts-view`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
-//! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate). `--predict-horizon-s`: the selector gets
+//! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate), then the client buffer report: full u32,
+//! n u32, n x u32 tiles evicted since the previous pose object (`parse_report`; every one is forwarded to the selector,
+//! `PoseState`). `--predict-horizon-s`: the selector gets
 //! the viewport predictor's pose (libs/predictors, fed every pose object) instead of the latest one.
 //! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
 
@@ -222,6 +226,7 @@ fn ply_vertex_count(header: &[u8]) -> Option<usize> {
 #[derive(Clone, Copy)]
 struct Pose {
   t: f64,
+  frame: u32,
   c2w: [f32; 16],
   fov_x: f32,
   bytes_rx: u64,
@@ -229,6 +234,16 @@ struct Pose {
   bw_est: f64,
   /// when it arrived here
   rx_at: Instant,
+}
+
+/// What the pose objects carry besides the pose: the latest pose, whether the client's buffer is full, and every tile it
+/// evicted since the last tick (accumulated over all pose objects, handed to the selector once). One lock, so the pose
+/// read and the evictions taken at a tick belong together.
+#[derive(Default)]
+struct PoseState {
+  pose: Option<Pose>,
+  full: bool,
+  evicted: Vec<u32>,
 }
 
 fn c2w_rows(c: &[f32; 16]) -> [[f32; 4]; 4] {
@@ -246,12 +261,26 @@ fn parse_pose(p: &[u8]) -> Option<Pose> {
   }
   Some(Pose {
     t: f64::from_le_bytes(p[0..8].try_into().unwrap()),
+    frame: u32::from_le_bytes(p[8..12].try_into().unwrap()),
     c2w,
     fov_x: f(76),
     bytes_rx: u64::from_le_bytes(p[80..88].try_into().unwrap()),
     bw_est: p.get(88..96).map_or(0.0, |b| f64::from_le_bytes(b.try_into().unwrap())),
     rx_at: Instant::now(),
   })
+}
+
+/// Client buffer report after the 96-byte pose: (full, evicted tiles); none for objects without it.
+fn parse_report(p: &[u8]) -> Option<(bool, Vec<u32>)> {
+  let u = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+  if p.len() < 104 {
+    return None;
+  }
+  let n = u(100) as usize;
+  if p.len() < 104 + 4 * n {
+    return None;
+  }
+  Some((u(96) != 0, (0..n).map(|j| u(104 + 4 * j)).collect()))
 }
 
 pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
@@ -263,7 +292,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   // scheduler handshake: tile offsets
   let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
-  probe.write_all(&request_size(cfg.bw_source).to_le_bytes()).await?;
+  probe.write_all(&handshake(cfg.bw_source)).await?;
   let n_tiles = probe.read_u32_le().await? as usize;
   let mut offsets = vec![0u64; n_tiles + 1];
   for o in offsets.iter_mut() {
@@ -356,7 +385,19 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
 const VIEWER_GONE: Duration = Duration::from_secs(3);
 
-/// Bytes of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW); sent on connect so the selector can check it runs with the same --bw-in-request.
+/// Version of the request layout (fixed part, then the client buffer report); edge/scheduler.py `REQUEST_VERSION`. Bump on any change.
+const REQUEST_VERSION: u32 = 2;
+
+/// Sent on connect: request layout version u32, then the fixed part's size u32, so the selector can refuse a different
+/// version or a different --bw-in-request.
+fn handshake(bw_source: crate::cli::BwSource) -> [u8; 8] {
+  let mut h = [0u8; 8];
+  h[..4].copy_from_slice(&REQUEST_VERSION.to_le_bytes());
+  h[4..].copy_from_slice(&request_size(bw_source).to_le_bytes());
+  h
+}
+
+/// Bytes of the fixed part of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW; the client buffer report follows it).
 fn request_size(bw_source: crate::cli::BwSource) -> u32 {
   if bw_source == crate::cli::BwSource::None { 96 } else { 104 }
 }
@@ -413,7 +454,7 @@ async fn session(
   let sid_num: u32 = sid.parse().map_err(|_| anyhow::anyhow!("track name {} is not a numeric sid", sid))?;
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
   let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
-  let (pose_tx, pose_w) = watch::channel::<Option<Pose>>(None);
+  let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
   let link_rate_w = if cfg.bw_source == crate::cli::BwSource::Relay {
     let id = request_ids.fetch_add(1, Ordering::Relaxed);
@@ -433,10 +474,12 @@ async fn session(
   } else {
     None
   };
-  let pred_c = pred.clone();
+  let (pred_c, state_c) = (pred.clone(), state.clone());
+  let first_pose = Arc::new(tokio::sync::Notify::new());
+  let first_pose_c = first_pose.clone();
   tokio::spawn(async move {
-    while let Some(p) = pose_rx.recv().await {
-      if let Some(p) = parse_pose(&p) {
+    while let Some(raw) = pose_rx.recv().await {
+      if let Some(p) = parse_pose(&raw) {
         if let Some(f) = &mut err_log {
           let c = c2w_rows(&p.c2w);
           let rows = {
@@ -448,13 +491,19 @@ async fn session(
             let _ = writeln!(f, "{:.4},{:.4},{:.4},{:.5},{:.4}", r.t_made, r.t_target, r.t_true, r.pos_err, r.ang_err_deg);
           }
         }
-        let _ = pose_tx.send(Some(p));
+        let mut g = state_c.lock().unwrap();
+        if let Some((full, evicted)) = parse_report(&raw) {
+          g.full = full;
+          g.evicted.extend(evicted);
+        }
+        g.pose = Some(p);
+        first_pose_c.notify_one();
       }
     }
   });
 
   let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
-  sched.write_all(&request_size(cfg.bw_source).to_le_bytes()).await?;
+  sched.write_all(&handshake(cfg.bw_source)).await?;
   let n_tiles = sched.read_u32_le().await? as usize;
   let mut skip = vec![0u8; (n_tiles + 1) * 8];
   sched.read_exact(&mut skip).await?;
@@ -463,6 +512,8 @@ async fn session(
   writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes")?;
   // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
   let mut pos_log = std::fs::File::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
+  // the first tick fires when the first pose is here: a tick without a pose would delay the first Gaussians by a whole tick
+  first_pose.notified().await;
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));
   tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   let mut group: u64 = 0;
@@ -470,7 +521,11 @@ async fn session(
   let mut last_coded_bytes: u64 = 0; // payload bytes of the previous tick's batches, told to the selector (codec spz only; 0 = raw)
   loop {
     tick.tick().await;
-    let Some(pose) = *pose_w.borrow() else { continue };
+    let (pose, full, evicted) = {
+      let mut g = state.lock().unwrap();
+      let Some(pose) = g.pose else { continue };
+      (pose, g.full, std::mem::take(&mut g.evicted))
+    };
     // the viewer sends a pose every frame: none for VIEWER_GONE means it left, so stop asking the Gaussian selector
     // and sending (otherwise the session ticks forever and loads the server for later viewers)
     if pose.t != last_pose.0 {
@@ -507,6 +562,11 @@ async fn session(
         let bytes_per_s = link_rate_w.as_ref().and_then(|w| *w.borrow()).map_or(0.0, |r| r.bytes_per_s);
         req.extend_from_slice(&known_or_initial(bytes_per_s).to_le_bytes());
       }
+    }
+    req.extend_from_slice(&(full as u32).to_le_bytes());
+    req.extend_from_slice(&(evicted.len() as u32).to_le_bytes());
+    for k in &evicted {
+      req.extend_from_slice(&k.to_le_bytes());
     }
     sched.write_all(&req).await?;
     last_coded_bytes = 0; // reported once
@@ -546,7 +606,8 @@ async fn session(
     let mut batches: Vec<Bytes> = Vec::with_capacity(n.div_ceil(cfg.batch));
     let mut spz_jobs = Vec::new();
     for chunk in pos.chunks(cfg.batch) {
-      let mut b = Vec::with_capacity(4 + chunk.len() * (4 + cfg.row_bytes));
+      let mut b = Vec::with_capacity(8 + chunk.len() * (4 + cfg.row_bytes));
+      b.extend_from_slice(&pose.frame.to_le_bytes());
       b.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
       for p in chunk {
         b.extend_from_slice(&p.to_le_bytes());
@@ -627,5 +688,39 @@ async fn session(
       bytes
     )?;
     group += 1;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn pose_object(frame: u32, report: Option<(u32, &[u32])>) -> Vec<u8> {
+    let mut p = vec![0u8; 96];
+    p[8..12].copy_from_slice(&frame.to_le_bytes());
+    if let Some((full, ev)) = report {
+      p.extend_from_slice(&full.to_le_bytes());
+      p.extend_from_slice(&(ev.len() as u32).to_le_bytes());
+      for k in ev {
+        p.extend_from_slice(&k.to_le_bytes());
+      }
+    }
+    p
+  }
+
+  #[test]
+  fn pose_object_with_report() {
+    let p = pose_object(22, Some((1, &[4, 9])));
+    assert_eq!(parse_pose(&p).unwrap().frame, 22);
+    assert_eq!(parse_report(&p), Some((true, vec![4, 9])));
+  }
+
+  #[test]
+  fn pose_object_without_report_or_cut_short() {
+    assert_eq!(parse_report(&pose_object(0, None)), None);
+    let mut p = pose_object(0, Some((0, &[1, 2, 3])));
+    p.truncate(p.len() - 1);
+    assert_eq!(parse_report(&p), None);
+    assert_eq!(parse_report(&pose_object(0, Some((0, &[])))), Some((false, vec![])));
   }
 }

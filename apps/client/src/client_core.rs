@@ -1,0 +1,457 @@
+//! The client both delivery policies run on (`-c moqsplat-view`, `-c vcuts-view`): trace, client buffer, clock, camera path
+//! and pose source, bandwidth estimate, receive loop, arrival, subscribe and link logs, and the periodic loop. `main.rs`
+//! opens the connection; `prepare` reads the trace and the catalog and builds the buffer before the policy connects, `run`
+//! drives the session. A `DeliveryPolicy` supplies only what differs: how arriving objects map to tiles and Gaussians, and
+//! what it asks of the server each loop turn (`policy/`).
+//!
+//! Each loop turn (every `--loop-ms`): the buffer evicts (`ClientBuffer::tick`); for a policy whose objects are batches
+//! the evicted tiles wait for the next report (`BufferReport`, the policy's pose reporter takes it); the policy hears
+//! which tracks went (`DeliveryPolicy::evicted`), then `DeliveryPolicy::tick`.
+//! Writes `arrivals.csv` (`arrivals.rs`), `subscribes.csv`, `link_log.csv`, `bw_estimate.csv`, `pose_error.csv`,
+//! `buffer.csv`, `evictions.csv`.
+
+use crate::arrivals::{ArrivalLog, Kept, Units};
+use crate::buffer::{ClientBuffer, Policy};
+use crate::cli::{BwEstimator, Cli};
+use crate::connection::MoqConnection;
+use crate::estimates::PoseSource;
+use crate::nerf_trace::NeRfDatasetJson;
+use anyhow::Result;
+use moqtail::model::data::object::Object;
+use moqtail::transport::connection::TransportConnection;
+use moqtail::transport::data_stream_handler::RecvDataStream;
+use predictors::viewport::C2w;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tracing::info;
+
+/// Settings of the core, one constructor for both commands (`from_cli`); a command refuses the flags it cannot use.
+pub struct CoreConfig {
+  pub trace: Option<String>,
+  pub fps: u32,
+  pub out_dir: String,
+  /// the dataset's catalog: the buffer reads `row_bytes`, tile boxes and offsets from it
+  pub catalog: String,
+  pub loop_ms: u64,
+  /// no buffer, no bandwidth estimate, no predicted pose: the guard only fills the relay's cache
+  pub guard: bool,
+  pub bw_estimator: BwEstimator,
+  pub predict_horizon_s: f64,
+  pub buffer_mb: f64,
+  pub buffer_policy: Policy,
+  pub buffer_horizon_s: f64,
+}
+
+impl CoreConfig {
+  pub fn from_cli(cli: &Cli) -> Self {
+    Self {
+      trace: std::env::var("MOQ_TRACE_PATH").ok(),
+      fps: cli.fps,
+      out_dir: cli.save_frame_dir.clone(),
+      catalog: cli.catalog.clone(),
+      loop_ms: cli.loop_ms,
+      guard: cli.guard,
+      bw_estimator: cli.bw_estimator,
+      predict_horizon_s: cli.predict_horizon_s,
+      buffer_mb: cli.buffer_mb,
+      buffer_policy: cli.buffer_policy,
+      buffer_horizon_s: cli.buffer_horizon_s,
+    }
+  }
+}
+
+/// The session as far as it can be set up before the policy connects: trace, buffer, tile offsets.
+pub struct Prepared {
+  cfg: CoreConfig,
+  trace: Option<Arc<NeRfDatasetJson>>,
+  buffer: Option<Arc<Mutex<ClientBuffer>>>,
+  /// first Gaussian of each tile, then the total (the catalog's `index_offsets`); empty without a buffer
+  tile_offsets: Arc<Vec<u64>>,
+}
+
+impl Prepared {
+  pub fn cfg(&self) -> &CoreConfig {
+    &self.cfg
+  }
+
+  /// For a batch policy to map flat positions to tiles; empty without a buffer.
+  pub fn tile_offsets(&self) -> Arc<Vec<u64>> {
+    self.tile_offsets.clone()
+  }
+}
+
+/// The buffer's report for the server (batch policies): whether it is full and the tiles evicted since the last report.
+#[derive(Clone)]
+pub struct BufferReport(Option<Arc<Mutex<ClientBuffer>>>);
+
+impl BufferReport {
+  /// For the pose object of trace frame `frame` (see `ClientBuffer::take_report`); (false, none) without a buffer.
+  pub fn take(&self, frame: u32) -> (bool, Vec<u32>) {
+    match &self.0 {
+      Some(b) => b.lock().unwrap().take_report(frame),
+      None => (false, vec![]),
+    }
+  }
+}
+
+/// `subscribes.csv`: the send time of each answered SUBSCRIBE on the arrivals clock (seconds since `t0`; negative: before it).
+#[derive(Clone)]
+pub struct SubscribeLog(Arc<Mutex<std::fs::File>>);
+
+impl SubscribeLog {
+  fn create(out_dir: &str) -> Result<Self> {
+    let mut f = std::fs::File::create(format!("{out_dir}/subscribes.csv"))?;
+    writeln!(f, "t_s,request_id,track_alias,track")?;
+    Ok(Self(Arc::new(Mutex::new(f))))
+  }
+
+  pub fn record(&self, t_s: f64, request_id: u64, track_alias: u64, track: &str) {
+    let _ = writeln!(self.0.lock().unwrap(), "{t_s:.6},{request_id},{track_alias},{track}");
+  }
+}
+
+/// What a policy sees of the session.
+pub struct Ctx {
+  pub conn: Arc<TransportConnection>,
+  pub t0: Instant,
+  pub fps: u32,
+  pub out_dir: String,
+  pub trace: Option<Arc<NeRfDatasetJson>>,
+  pub pose_src: PoseSource,
+  pub buffer: Option<Arc<Mutex<ClientBuffer>>>,
+  pub buffer_policy: Policy,
+  pub report: BufferReport,
+  pub subscribes: SubscribeLog,
+  /// payload bytes that arrived (`Units::counted_bytes`)
+  pub received: Arc<AtomicU64>,
+  /// client bandwidth estimate, f64 bits of bytes/s (0 = none yet); None = `--bw-estimator off`
+  pub bw_estimate: Option<Arc<AtomicU64>>,
+  /// this loop turn: seconds since `t0`, trace frame, turn number from 1
+  pub t_tick: f64,
+  pub frame: usize,
+  pub ticks: usize,
+}
+
+impl Ctx {
+  pub fn n_frames(&self) -> usize {
+    self.trace.as_ref().map_or(1, |t| t.frames.len())
+  }
+}
+
+#[derive(PartialEq)]
+pub enum Flow {
+  Continue,
+  Done,
+}
+
+/// Reads the objects of the receive loop; shared with its tasks.
+pub trait Decoder: Send + Sync {
+  /// True: `decode` returns `Units::Batch` (server-ranked), else `Units::Track`. The arrival log's layout follows it.
+  fn batches(&self) -> bool;
+  /// None: the object carries nothing to count.
+  fn decode(&self, obj: &Object) -> Option<Units>;
+}
+
+#[allow(async_fn_in_trait)]
+pub trait DeliveryPolicy {
+  /// Keys of `client.json` the policy adds (None: no `client.json`, as for the server-ranked methods).
+  fn client_json(&self) -> Option<serde_json::Value> {
+    None
+  }
+  fn decoder(&self) -> Arc<dyn Decoder>;
+  /// Once, with the clock running and the receive loop up.
+  async fn start(&mut self, ctx: &Ctx) -> Result<()>;
+  /// Per track or tile: may the buffer evict it now.
+  fn evictable(&self) -> Vec<bool>;
+  /// `--buffer-policy quality`: q̂ per tile, the best over `poses`.
+  fn tile_quality(&self, _poses: &[C2w]) -> Option<Vec<f64>> {
+    None
+  }
+  /// The buffer evicted these tracks (tiles) this turn.
+  fn evicted(&mut self, tracks: &[usize]);
+  async fn tick(&mut self, ctx: &mut Ctx) -> Result<Flow>;
+  fn finish(&mut self) -> Result<()> {
+    Ok(())
+  }
+}
+
+/// `link_log.csv` every 50 ms: bytes QUIC received from the network, bytes the streams read from QUIC, bytes in completed
+/// objects (cumulative), congestion window, RTT, lost packets: where received data waits (socket, QUIC, parser) when the
+/// completed-object rate dips.
+fn spawn_link_log(conn: Arc<TransportConnection>, total: Arc<AtomicU64>, out_dir: &str, t0: Instant) -> Result<()> {
+  let mut log = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/link_log.csv"))?);
+  writeln!(log, "t_s,udp_rx_bytes,stream_read_bytes,object_bytes,cwnd,rtt_ms,lost_packets")?;
+  tokio::spawn(async move {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+      tick.tick().await;
+      let Some(s) = conn.quic_stats() else { return };
+      let _ = writeln!(
+        log,
+        "{:.3},{},{},{},{},{:.2},{}",
+        t0.elapsed().as_secs_f64(),
+        s.udp_rx.bytes,
+        moqtail::transport::data_stream_handler::STREAM_BYTES_READ.load(Ordering::Relaxed),
+        total.load(Ordering::Relaxed),
+        s.path.cwnd,
+        s.path.rtt.as_secs_f64() * 1e3,
+        s.path.lost_packets
+      );
+      let _ = log.flush();
+    }
+  });
+  Ok(())
+}
+
+/// The buffer's verdict on an arrival.
+fn keep(buffer: &mut ClientBuffer, t: f64, units: &Units) -> Kept {
+  match units {
+    Units::Track { track: Some(i), object, rows, bytes, .. } => Kept::Track(buffer.on_object(t, *i, *object, *rows, *bytes)),
+    Units::Track { track: None, .. } => Kept::Track(true),
+    Units::Batch { pose_frame, tiles, .. } => {
+      let mut rows: BTreeMap<usize, u64> = BTreeMap::new();
+      for &k in tiles {
+        *rows.entry(k).or_insert(0) += 1;
+      }
+      let kept: BTreeMap<usize, bool> = rows.iter().map(|(&k, &r)| (k, buffer.on_rows(t, k, *pose_frame, r))).collect();
+      Kept::Batch(tiles.iter().map(|k| kept[k]).collect())
+    }
+  }
+}
+
+fn spawn_receive_loop(
+  conn: Arc<TransportConnection>, decoder: Arc<dyn Decoder>, received: Arc<AtomicU64>, buffer: Option<Arc<Mutex<ClientBuffer>>>,
+  log: Arc<tokio::sync::Mutex<ArrivalLog>>, t0: Instant,
+) {
+  tokio::spawn(async move {
+    let pending = Arc::new(RwLock::new(BTreeMap::new()));
+    while let Ok(stream) = conn.accept_uni().await {
+      let (decoder, received, buffer, log, pending) = (decoder.clone(), received.clone(), buffer.clone(), log.clone(), pending.clone());
+      tokio::spawn(async move {
+        let h = RecvDataStream::new(stream, pending);
+        let mut handler = &h;
+        loop {
+          let (next, obj) = handler.next_object().await;
+          let Some(obj) = obj else { break };
+          handler = next;
+          let Some(units) = decoder.decode(&obj) else { continue };
+          received.fetch_add(units.counted_bytes(), Ordering::Relaxed);
+          let mut t_us = t0.elapsed().as_micros() as u64;
+          // timed inside the buffer's lock, so the logs order arrivals and evictions as they happened
+          let kept = match &buffer {
+            Some(b) => {
+              let mut b = b.lock().unwrap();
+              t_us = t0.elapsed().as_micros() as u64;
+              keep(&mut b, t_us as f64 / 1e6, &units)
+            }
+            None => Kept::All,
+          };
+          log.lock().await.record(t_us, &units, &kept);
+        }
+      });
+    }
+  });
+}
+
+/// The buffer and the catalog's tile offsets; None without `--buffer-mb` (or for the guard).
+fn build_buffer(cfg: &CoreConfig, has_trace: bool) -> Result<Option<(Arc<Mutex<ClientBuffer>>, Vec<u64>)>> {
+  if cfg.buffer_mb <= 0.0 || cfg.guard {
+    return Ok(None);
+  }
+  anyhow::ensure!(has_trace, "--buffer-mb needs MOQ_TRACE_PATH");
+  let cat: serde_json::Value = serde_json::from_str(
+    &std::fs::read_to_string(&cfg.catalog).map_err(|e| anyhow::anyhow!("--buffer-mb needs --catalog: {e}"))?,
+  )?;
+  let row_bytes = cat["row_bytes"].as_u64().ok_or_else(|| anyhow::anyhow!("catalog row_bytes"))?;
+  let limit = (cfg.buffer_mb * 1e6 / row_bytes as f64) as u64;
+  let offsets: Vec<u64> = serde_json::from_value(cat["index_offsets"].clone())?;
+  let buffer = ClientBuffer::new(&cat, limit, cfg.buffer_policy, cfg.buffer_horizon_s, Some(&cfg.out_dir))?;
+  Ok(Some((Arc::new(Mutex::new(buffer)), offsets)))
+}
+
+/// Creates the output folder, reads the trace, builds the buffer (before the policy subscribes to anything).
+pub fn prepare(cfg: CoreConfig) -> Result<Prepared> {
+  std::fs::create_dir_all(&cfg.out_dir)?;
+  let trace: Option<Arc<NeRfDatasetJson>> = match &cfg.trace {
+    Some(p) => Some(Arc::new(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p)?))?)),
+    None => None,
+  };
+  let (buffer, offsets) = match build_buffer(&cfg, trace.is_some())? {
+    Some((b, o)) => (Some(b), o),
+    None => (None, vec![]),
+  };
+  Ok(Prepared { cfg, trace, buffer, tile_offsets: Arc::new(offsets) })
+}
+
+/// The buffer's eviction step of a loop turn. Batch policies: the evicted tiles wait for the next report, and the rows
+/// of those tiles that arrive meanwhile are dropped. The policy hears which tracks went.
+fn evict<P: DeliveryPolicy>(
+  policy: &mut P, buffer: &mut ClientBuffer, t: f64, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w], buffer_policy: Policy,
+  batches: bool,
+) -> Result<()> {
+  let q = if buffer_policy == Policy::Quality { policy.tile_quality(poses) } else { None };
+  let evicted = buffer.tick(t, frame, trace, &policy.evictable(), poses, q.as_deref())?;
+  if batches {
+    buffer.hold_until_reported(&evicted);
+  }
+  policy.evicted(&evicted);
+  Ok(())
+}
+
+pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut policy: P) -> Result<()> {
+  let Prepared { cfg, trace, buffer, .. } = prepared;
+  let mut future = buffer.as_ref().and_then(|_| crate::buffer::future_poses_for(cfg.buffer_policy, cfg.buffer_horizon_s));
+  let t0 = Instant::now();
+  let t0_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+  if let Some(mut j) = policy.client_json() {
+    use clap::ValueEnum;
+    j["buffer_mb"] = cfg.buffer_mb.into();
+    j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
+    j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
+    j["guard"] = cfg.guard.into();
+    j["t0_epoch_ms"] = t0_epoch_ms.into();
+    j["local_port"] = moq.local_port.into();
+    std::fs::write(format!("{}/client.json", cfg.out_dir), j.to_string())?;
+  }
+  let received = Arc::new(AtomicU64::new(0));
+  let decoder = policy.decoder();
+  let log = Arc::new(tokio::sync::Mutex::new(ArrivalLog::new(&cfg.out_dir, decoder.batches(), buffer.is_some())?));
+  let conn = moq.connection.clone();
+  spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0);
+  spawn_link_log(conn.clone(), received.clone(), &cfg.out_dir, t0)?;
+  let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
+  let bw_estimate = match bw_kind {
+    Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(received.clone(), k, &cfg.out_dir, t0)?),
+    None => None,
+  };
+  let mut ctx = Ctx {
+    conn,
+    t0,
+    fps: cfg.fps,
+    out_dir: cfg.out_dir.clone(),
+    trace,
+    pose_src: PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_horizon_s }, &cfg.out_dir)?,
+    report: BufferReport(buffer.clone()),
+    buffer,
+    buffer_policy: cfg.buffer_policy,
+    subscribes: SubscribeLog::create(&cfg.out_dir)?,
+    received,
+    bw_estimate,
+    t_tick: 0.0,
+    frame: 0,
+    ticks: 0,
+  };
+  policy.start(&ctx).await?;
+
+  let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
+  loop {
+    tick.tick().await;
+    ctx.ticks += 1;
+    ctx.t_tick = t0.elapsed().as_secs_f64();
+    ctx.frame = ((ctx.t_tick * cfg.fps as f64) as usize).min(ctx.n_frames() - 1);
+    if let (Some(b), Some(trace)) = (&ctx.buffer, &ctx.trace) {
+      let poses = future.as_mut().map_or(vec![], |f| f.at(&trace.frames, cfg.fps, ctx.frame));
+      let mut b = b.lock().unwrap();
+      // timed inside the lock, so evictions.csv orders against arrivals.csv as they happened
+      evict(&mut policy, &mut b, t0.elapsed().as_secs_f64(), ctx.frame, trace, &poses, cfg.buffer_policy, decoder.batches())?;
+    }
+    let flow = policy.tick(&mut ctx).await?;
+    log.lock().await.flush();
+    if flow == Flow::Done {
+      break;
+    }
+  }
+  policy.finish()?;
+  info!("[client] trace done in {:.1} s: received {:.1} MB", t0.elapsed().as_secs_f64(), ctx.received.load(Ordering::Relaxed) as f64 / 1e6);
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct Stub {
+    evicted: Vec<usize>,
+  }
+
+  impl DeliveryPolicy for Stub {
+    fn decoder(&self) -> Arc<dyn Decoder> {
+      unreachable!()
+    }
+    async fn start(&mut self, _: &Ctx) -> Result<()> {
+      Ok(())
+    }
+    fn evictable(&self) -> Vec<bool> {
+      vec![true; 2]
+    }
+    fn evicted(&mut self, tracks: &[usize]) {
+      self.evicted.extend_from_slice(tracks);
+    }
+    async fn tick(&mut self, _: &mut Ctx) -> Result<Flow> {
+      Ok(Flow::Done)
+    }
+  }
+
+  fn two_tile_buffer(limit: u64) -> ClientBuffer {
+    let cat = serde_json::json!({"row_bytes": 236, "index_offsets": [0, 10, 20], "n_layers": 1,
+      "tile_min_corners": [[0.0,0.0,0.0],[0.0,0.0,0.0]], "tile_max_corners": [[1.0,1.0,1.0],[1.0,1.0,1.0]],
+      "track_names": ["a", "b"], "groups": [{"centroid": [0.0,0.0,0.0]}, {"centroid": [0.0,0.0,0.0]}]});
+    ClientBuffer::new(&cat, limit, Policy::Lru, 1.0, None).unwrap()
+  }
+
+  fn trace() -> NeRfDatasetJson {
+    serde_json::from_str(r#"{"camera_angle_x": 1.0, "frames": [{"transform_matrix": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]}]}"#).unwrap()
+  }
+
+  #[test]
+  fn evictions_reach_the_policy() {
+    let mut b = two_tile_buffer(5);
+    keep(&mut b, 0.0, &batch(0, vec![0, 0, 0, 1, 1, 1, 1]));
+    let mut stub = Stub { evicted: vec![] };
+    evict(&mut stub, &mut b, 0.1, 0, &trace(), &[], Policy::Lru, false).unwrap();
+    assert!(!stub.evicted.is_empty());
+  }
+
+  #[test]
+  fn batch_policy_evictions_wait_for_the_report() {
+    let mut b = two_tile_buffer(8);
+    keep(&mut b, 0.0, &batch(0, vec![0, 0, 0, 0, 1, 1]));
+    let mut stub = Stub { evicted: vec![] };
+    evict(&mut stub, &mut b, 0.1, 0, &trace(), &[], Policy::Lru, true).unwrap();
+    assert_eq!(stub.evicted, vec![0]);
+    let tile = 0;
+    // rows of the evicted tile arriving before the report are dropped, the other tile's are kept
+    let Kept::Batch(k) = keep(&mut b, 0.2, &batch(0, vec![tile, 1 - tile])) else { panic!() };
+    assert_eq!(k, vec![false, true]);
+    let (_, report) = b.take_report(3);
+    assert_eq!(report, vec![tile as u32]);
+    let Kept::Batch(k) = keep(&mut b, 0.3, &batch(2, vec![tile])) else { panic!() }; // planned before the report
+    assert_eq!(k, vec![false]);
+    let Kept::Batch(k) = keep(&mut b, 0.3, &batch(3, vec![tile])) else { panic!() };
+    assert_eq!(k, vec![true]);
+  }
+
+  fn batch(pose_frame: u32, tiles: Vec<usize>) -> Units {
+    let n = tiles.len();
+    Units::Batch { pose_frame, positions: (0..n as u32).collect(), tiles, group: 0, subgroup: 0, object: 0, bytes: 8 + 4 * n as u64 }
+  }
+
+  #[test]
+  fn a_batch_reaches_the_buffer_once_per_tile() {
+    let mut b = two_tile_buffer(100);
+    let Kept::Batch(k) = keep(&mut b, 0.1, &batch(0, vec![0, 0, 1])) else { panic!() };
+    assert_eq!(k, vec![true, true, true]);
+    assert_eq!(b.bytes_held(0) + b.bytes_held(1), 3 * 236);
+  }
+
+  #[test]
+  fn counted_bytes_exclude_the_batch_header() {
+    assert_eq!(batch(0, vec![0, 1]).counted_bytes(), 8);
+    let t = Units::Track { track: None, alias: 1, object: 0, rows: 0, bytes: 100 };
+    assert_eq!(t.counted_bytes(), 100);
+  }
+}

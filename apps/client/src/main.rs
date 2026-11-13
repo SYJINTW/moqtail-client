@@ -31,9 +31,10 @@ mod viewport_predictor;
 mod network_predictor;
 mod visibility;
 mod request_policy;
-mod viewer;
 mod buffer;
-mod moqsplat_view;
+mod arrivals;
+mod client_core;
+mod policy;
 mod tile_model;
 mod estimates;
 mod whole_tile;
@@ -126,24 +127,21 @@ async fn main() -> Result<(), anyhow::Error> {
       subscriber::run_subscribe_tracks(moq_conn, cli.namespace, cli.duration).await
     }
     Command::VcutsView => {
-      let config = viewer::ViewConfig {
-        sid: cli.sid,
-        trace: std::env::var("MOQ_TRACE_PATH").expect("vcuts-view needs MOQ_TRACE_PATH"),
-        fps: cli.fps,
-        out_dir: cli.save_frame_dir,
-        bw_estimator: cli.bw_estimator,
-      };
-      viewer::run(moq_conn, config).await
+      anyhow::ensure!(!cli.guard, "vcuts-view has no --guard");
+      anyhow::ensure!(
+        cli.predict_horizon_s == 0.0,
+        "vcuts-view has no --predict-horizon-s: the server predicts (origin-edge --predict-horizon-s)"
+      );
+      let prepared = client_core::prepare(client_core::CoreConfig::from_cli(&cli))?;
+      anyhow::ensure!(prepared.cfg().trace.is_some(), "vcuts-view needs MOQ_TRACE_PATH");
+      let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets()).await?;
+      client_core::run(moq_conn, prepared, policy).await
     }
     Command::MoqsplatView => {
-      let config = moqsplat_view::MoqsplatConfig {
+      let core = client_core::CoreConfig::from_cli(&cli);
+      let config = policy::client_ranked::ClientRankedConfig {
         catalog: cli.catalog,
-        trace: std::env::var("MOQ_TRACE_PATH").ok(),
-        fps: cli.fps,
-        out_dir: cli.save_frame_dir,
         namespace: cli.namespace,
-        guard: cli.guard,
-        loop_ms: cli.loop_ms,
         w_d: cli.w_d,
         w_a: cli.w_a,
         d_max: cli.d_max,
@@ -154,14 +152,13 @@ async fn main() -> Result<(), anyhow::Error> {
         ramp_start: cli.ramp_start,
         ramp_step: cli.ramp_step,
         tile_model: cli.tile_model,
-        bw_estimator: cli.bw_estimator,
-        predict_horizon_s: cli.predict_horizon_s,
-        buffer_mb: cli.buffer_mb,
-        buffer_policy: cli.buffer_policy,
-        buffer_horizon_s: cli.buffer_horizon_s,
         known_mbps: cli.known_mbps,
+        trace: core.trace.clone(),
+        guard: cli.guard,
       };
-      moqsplat_view::run(moq_conn, config).await
+      let prepared = client_core::prepare(core)?;
+      let policy = policy::client_ranked::ClientRanked::new(config, &prepared.cfg().out_dir)?;
+      client_core::run(moq_conn, prepared, policy).await
     }
     Command::Fetch => {
       let config = fetcher::FetchConfig {
