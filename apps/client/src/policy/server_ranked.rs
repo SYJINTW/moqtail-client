@@ -84,7 +84,8 @@ impl Decoder for BatchDecoder {
     } else {
       let total = *self.offsets.last().unwrap();
       if let Some(&q) = positions.iter().find(|&&q| q as u64 >= total) {
-        // a receive task's panic goes unseen and the run only looks short: stop the client
+        // such a position maps to a tile the buffer does not have: the buffer would panic under its lock and the client
+        // die on the poisoned lock with an unrelated message; stop here with the cause
         tracing::error!("server sent position {q}, the --catalog has {total} Gaussians: client and server read different datasets");
         std::process::exit(2);
       }

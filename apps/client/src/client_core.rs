@@ -298,7 +298,7 @@ fn evict<P: DeliveryPolicy>(
   policy: &mut P, buffer: &std::sync::Mutex<ClientBuffer>, t0: Instant, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w],
   buffer_policy: Policy, batches: bool,
 ) -> Result<()> {
-  // before the lock: every receive task waits on it, and the tile quality model takes milliseconds
+  // before the lock: every receive task waits on it
   let q = if buffer_policy == Policy::Quality { policy.tile_quality(poses) } else { None };
   let evictable = policy.evictable();
   let evicted = {
