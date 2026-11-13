@@ -37,6 +37,21 @@ impl SubgroupObject {
     previous_object_id: Option<u64>,
     has_properties: bool,
   ) -> Result<Bytes, ParseError> {
+    let (head, payload) = self.serialize_parts(previous_object_id, has_properties)?;
+    let mut buf = BytesMut::from(&head[..]);
+    if let Some(payload) = payload {
+      buf.extend_from_slice(&payload);
+    }
+    Ok(buf.freeze())
+  }
+
+  /// The wire form in two parts: everything before the payload, and the payload itself without a copy (a sender
+  /// with many receivers of the same object shares one payload buffer).
+  pub fn serialize_parts(
+    &self,
+    previous_object_id: Option<u64>,
+    has_properties: bool,
+  ) -> Result<(Bytes, Option<Bytes>), ParseError> {
     let mut buf = BytesMut::new();
 
     let object_id_delta = if let Some(id) = previous_object_id {
@@ -71,13 +86,11 @@ impl SubgroupObject {
       && !payload.is_empty()
     {
       buf.put_vi(payload.len())?;
-      buf.extend_from_slice(payload);
-    } else {
-      buf.put_vi(0u64)?;
-      buf.put_vi(self.object_status.unwrap_or(ObjectStatus::Normal))?;
+      return Ok((buf.freeze(), Some(payload.clone())));
     }
-
-    Ok(buf.freeze())
+    buf.put_vi(0u64)?;
+    buf.put_vi(self.object_status.unwrap_or(ObjectStatus::Normal))?;
+    Ok((buf.freeze(), None))
   }
 
   pub fn deserialize(

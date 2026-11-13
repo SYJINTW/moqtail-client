@@ -21,6 +21,7 @@ use super::track::TrackEvent;
 use super::utils;
 use anyhow::Result;
 use moqtail::model::data::full_track_name::FullTrackName;
+use moqtail::model::error::StreamResetCode;
 use std::{collections::BTreeMap, collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 use tokio::sync::mpsc::UnboundedSender;
@@ -166,9 +167,11 @@ impl SubscriptionManager {
     let sub = subscriptions.remove(&subscriber_id);
     drop(subscriptions);
 
-    // find the subscription by subscriber_id and finish it
+    // The subscriber no longer wants the track: reset its data streams so QUIC drops what is still queued on them
+    // (finishing a stream would deliver the queue first, at the stream's old priority).
     if let Some(subscription) = sub {
       let sub = subscription.write().await;
+      sub.reset_data_streams(StreamResetCode::Cancelled.to_u64()).await;
       sub.finish().await;
     }
 

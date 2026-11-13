@@ -946,7 +946,7 @@ impl Subscription {
   }
 
   /// Reset every data stream this subscription has opened with the given code.
-  async fn reset_data_streams(&self, code: u64) {
+  pub(crate) async fn reset_data_streams(&self, code: u64) {
     let stream_ids: Vec<StreamId> = {
       let map = self.send_stream_last_object_ids.read().await;
       map.keys().cloned().collect()
@@ -1314,7 +1314,7 @@ impl Subscription {
     // TODO: revisit this logic to handle also fetch requests
     if let Ok(sub_object) = object.try_into_subgroup() {
       let has_properties = sub_object.properties.is_some();
-      let object_bytes = match sub_object.serialize(previous_object_id, has_properties) {
+      let (head, payload) = match sub_object.serialize_parts(previous_object_id, has_properties) {
         Ok(data) => data,
         Err(e) => {
           error!(
@@ -1325,21 +1325,14 @@ impl Subscription {
         }
       };
 
-      // uncomment to print hex dump of object bytes
-      /*
-      debug!(
-        "subscription::handle_object | object bytes: {}",
-        utils::bytes_to_hex(&object_bytes)
-      );
-      */
-
-      let n_bytes = object_bytes.len();
+      let n_bytes = head.len() + payload.as_ref().map_or(0, Bytes::len);
       self
         .subscriber
-        .write_stream_object(
+        .write_stream_object_parts(
           stream_id,
           sub_object.object_id,
-          object_bytes,
+          head,
+          payload,
           Some(send_stream.clone()),
         )
         .await

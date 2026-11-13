@@ -427,6 +427,19 @@ impl MOQTClient {
     object: Bytes,
     the_stream: Option<Arc<Mutex<TransportSendStream>>>,
   ) -> Result<(), anyhow::Error> {
+    self.write_stream_object_parts(stream_id, object_id, object, None, the_stream).await
+  }
+
+  /// Writes `head` then `payload` to the stream. The payload buffer is handed to QUIC as it is, so every subscriber
+  /// of a track shares the one copy the relay holds.
+  pub async fn write_stream_object_parts(
+    &self,
+    stream_id: &StreamId,
+    object_id: u64,
+    head: Bytes,
+    payload: Option<Bytes>,
+    the_stream: Option<Arc<Mutex<TransportSendStream>>>,
+  ) -> Result<(), anyhow::Error> {
     debug!(
       "write_stream_object | Writing object to stream ({} - {}) connection_id: {}",
       object_id, stream_id, self.connection_id
@@ -446,10 +459,15 @@ impl MOQTClient {
 
     if let Some(s) = send_stream {
       let mut stream = s.lock().await;
-      match stream.write_all_bytes(object.clone()).await {
+      let n_bytes = (head.len() + payload.as_ref().map_or(0, Bytes::len)) as u64;
+      let mut written = stream.write_all_bytes(head).await;
+      if let (Ok(()), Some(payload)) = (&written, payload) {
+        written = stream.write_all_bytes(payload).await;
+      }
+      match written {
         Ok(..) => {
           if let Some(e) = self.stream_log.lock().unwrap().get_mut(stream_id.get_stream_id().as_str()) {
-            e.1 += object.len() as u64;
+            e.1 += n_bytes;
           }
         }
         Err(e) => {

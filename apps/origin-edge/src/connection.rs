@@ -175,7 +175,7 @@ impl MoqConnection {
     let config = c
       .with_custom_tls_and_transport(tls_config, transport_config)
       .keep_alive_interval(Some(Duration::from_secs(3)))
-      .max_idle_timeout(Some(Duration::from_secs(7)))
+      .max_idle_timeout(Some(Duration::from_secs(30)))
       .unwrap()
       .build();
 
@@ -237,7 +237,7 @@ impl MoqConnection {
     // tiles at once (Campus 565, Rubble 404) can stop past 100 streams, the QUIC default. Same limit as the client.
     transport_config.max_concurrent_uni_streams(10_000u32.into());
     transport_config.keep_alive_interval(Some(Duration::from_secs(3)));
-    transport_config.max_idle_timeout(Some(Duration::from_secs(7).try_into()?));
+    transport_config.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto_config));
     client_config.transport_config(Arc::new(transport_config));

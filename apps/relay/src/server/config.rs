@@ -53,7 +53,7 @@ pub struct Cli {
   #[arg(long, default_value_t = 1000)]
   pub cache_size: u16,
   /// Cache grow ratio before evicting - allows cache to grow to this multiple of cache_size before evicting
-  #[arg(long, default_value_t = 7)]
+  #[arg(long, default_value_t = 30)]
   pub max_idle_timeout: u64,
   #[arg(long, default_value_t = 3)]
   pub keep_alive_interval: u64,
@@ -338,7 +338,7 @@ mod tests {
       host: "localhost".to_string(),
       cert_file: "apps/relay/cert/cert.pem".to_string(),
       key_file: "apps/relay/cert/key.pem".to_string(),
-      max_idle_timeout: 7,
+      max_idle_timeout: 30,
       keep_alive_interval: 3,
       cache_size: 1000,
       log_folder: "/tmp".to_string(),

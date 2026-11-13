@@ -299,11 +299,7 @@ async fn handle_subscribe_message(
           "no publisher found for full track name: {:?}",
           &full_track_name
         );
-        let m = context.client_manager.read().await;
-        debug!(
-          "client manager obtained, current client id: {}",
-          context.connection_id
-        );
+        // same guard: a second read() here would wait behind a queued writer (a joining client's SETUP) forever
         m.get_publisher_by_announced_track_namespace(&track_namespace)
           .await
       }

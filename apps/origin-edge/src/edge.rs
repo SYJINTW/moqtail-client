@@ -115,6 +115,9 @@ fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) {
         }
       });
     }
+    // every receiver would wait forever for objects that cannot come any more
+    error!("[edge] relay connection closed: stopping");
+    std::process::exit(1);
   });
 }
 
