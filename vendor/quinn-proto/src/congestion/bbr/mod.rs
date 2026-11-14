@@ -56,6 +56,8 @@ pub struct Bbr {
     round_count: u64,
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
+    /// Bytes acknowledged since the current round started
+    round_acked: u64,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
 }
@@ -84,6 +86,7 @@ impl Bbr {
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
+            round_acked: 0,
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
@@ -453,8 +456,17 @@ impl Controller for Bbr {
         }
 
         if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(app_limited);
+            // A round that carried only control traffic says nothing about the path's capacity. quinn knows "app-limited"
+            // per connection at ack time only (BBR marks each sample), so without this such rounds count as "no growth"
+            // and end Startup at a few Mbit/s before the first data, then the rate grows 25 % per round-trip cycle
+            // (GS-MOQT output/checks/2026-11-14_bbr_startup_exit/).
+            let carried_data = self.round_acked >= MIN_ROUND_BYTES_FOR_FULL_BW;
+            self.check_if_full_bw_reached(app_limited || !carried_data);
         }
+        if is_round_start {
+            self.round_acked = 0;
+        }
+        self.round_acked += bytes_acked;
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
@@ -647,6 +659,8 @@ const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
+/// Bytes a round must deliver to count toward Startup's "no bandwidth growth" exit
+const MIN_ROUND_BYTES_FOR_FULL_BW: u64 = 32 * 1024;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 
 // Do not allow initial congestion window to be greater than 200 packets.
