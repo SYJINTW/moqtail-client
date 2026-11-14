@@ -31,8 +31,8 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
         p.cwnd,
         opt(p.pacing_rate),
         opt(p.delivery_rate),
-        // quinn's pacer sends at 1.25 x cwnd / RTT, whatever the controller's own pacing rate is
-        (p.cwnd as f64 * 8.0 * 1.25 / p.rtt.as_secs_f64().max(1e-6)) as u64,
+        // the rate quinn's pacer releases: the controller's pacing rate (BBR), else 1.25 x cwnd / RTT
+        p.pacing_rate.filter(|&r| r > 0).unwrap_or((p.cwnd as f64 * 8.0 * 1.25 / p.rtt.as_secs_f64().max(1e-6)) as u64),
         stats.udp_tx.bytes,
         p.lost_packets,
         p.congestion_events

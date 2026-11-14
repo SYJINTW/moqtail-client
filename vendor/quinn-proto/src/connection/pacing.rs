@@ -6,8 +6,8 @@ use tracing::warn;
 
 /// A simple token-bucket pacer
 ///
-/// The pacer's capacity is derived on a fraction of the congestion window
-/// which can be sent in regular intervals
+/// The pacer's capacity is derived on a fraction of the window it is given (the congestion window, or
+/// `window_for_rate` of the controller's pacing rate) which can be sent in regular intervals
 /// Once the bucket is empty, further transmission is blocked.
 /// The bucket refills at a rate slightly faster
 /// than one congestion window per RTT, as recommended in
@@ -89,7 +89,7 @@ impl Pacer {
         }
 
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
+        let new_tokens = window as f64 * REFILL_RATIO * elapsed_rtts;
         self.tokens = self
             .tokens
             .saturating_add(new_tokens as _)
@@ -111,6 +111,14 @@ impl Pacer {
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
     }
+}
+
+/// Windows released per smoothed RTT (`delay` waits the matching `* 4 / 5` of an RTT per window)
+const REFILL_RATIO: f64 = 1.25;
+
+/// The window for which `Pacer::delay` releases `bytes_per_s`
+pub(super) fn window_for_rate(bytes_per_s: u64, smoothed_rtt: Duration) -> u64 {
+    ((bytes_per_s as f64 * smoothed_rtt.as_secs_f64() / REFILL_RATIO) as u64).max(1)
 }
 
 /// Calculates a pacer capacity for a certain window and RTT
@@ -152,6 +160,17 @@ const MAX_BURST_SIZE: u64 = 256;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_for_rate_releases_the_rate() {
+        let rate = 12_500_000u64; // 100 Mbit/s
+        for rtt_us in [100u64, 10_000, 300_000] {
+            let rtt = Duration::from_micros(rtt_us);
+            let w = window_for_rate(rate, rtt);
+            let per_s = w as f64 * REFILL_RATIO / rtt.as_secs_f64();
+            assert!((per_s / rate as f64 - 1.0).abs() < 0.01, "rtt {rtt_us} us: {per_s} B/s");
+        }
+    }
+
     use super::*;
 
     #[test]

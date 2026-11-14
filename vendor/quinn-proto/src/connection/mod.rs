@@ -624,11 +624,16 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
+                    // A controller with its own pacing rate (BBR) is paced at that rate, others by their window.
+                    let pacing_window = match self.path.congestion.metrics().pacing_rate {
+                        Some(bits_per_s) if bits_per_s > 0 => pacing::window_for_rate(bits_per_s / 8, smoothed_rtt),
+                        _ => self.path.congestion.window().max(1),
+                    };
                     if let Some(delay) = self.path.pacing.delay(
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        pacing_window,
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
