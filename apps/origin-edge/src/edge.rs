@@ -46,6 +46,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, OnceCell, RwLock, mpsc, watch};
 use tracing::{error, info, warn};
+use crate::cli::CodecKind;
 
 #[derive(Clone, Copy)]
 pub enum Codec {
@@ -54,11 +55,10 @@ pub enum Codec {
 }
 
 impl Codec {
-  pub fn parse(name: &str, sh1_bits: u8, sh_rest_bits: u8) -> Result<Self> {
-    match name {
-      "raw" => Ok(Codec::Raw),
-      "spz" => Ok(Codec::Spz { sh1_bits, sh_rest_bits }),
-      _ => Err(anyhow::anyhow!("--codec must be raw or spz, got {name}")),
+  pub fn new(kind: CodecKind, sh1_bits: u8, sh_rest_bits: u8) -> Self {
+    match kind {
+      CodecKind::Raw => Codec::Raw,
+      CodecKind::Spz => Codec::Spz { sh1_bits, sh_rest_bits },
     }
   }
 }

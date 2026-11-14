@@ -103,7 +103,7 @@ async fn main() -> Result<(), anyhow::Error> {
     }
     Command::Edge => {
       // spz-sys encodes the 59-float row of the PLY (236 B); another row size would panic inside the encoder thread
-      if cli.codec == "spz" && cli.row_bytes != 236 {
+      if cli.codec == cli::CodecKind::Spz && cli.row_bytes != 236 {
         anyhow::bail!("--codec spz needs --row-bytes 236, got {}", cli.row_bytes);
       }
       let config = edge::EdgeConfig {
@@ -115,7 +115,7 @@ async fn main() -> Result<(), anyhow::Error> {
         streams: cli.streams,
         batch: cli.batch,
         row_bytes: cli.row_bytes,
-        codec: edge::Codec::parse(&cli.codec, cli.sh1_bits, cli.sh_rest_bits)?,
+        codec: edge::Codec::new(cli.codec, cli.sh1_bits, cli.sh_rest_bits),
         log_dir: cli.log_dir,
         prefetch_all: cli.prefetch_all,
         predict_base_s: cli.predict_base_s,

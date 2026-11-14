@@ -2,6 +2,8 @@
 
 This repository is a fork of [MOQtail](https://github.com/moqtail/moqtail) that extends the Rust reference client (`apps/client`) into a research testbed for streaming **volumetric video** (3D Gaussian Splatting, LMG, and mesh-based scenes) over [MoQ Transport](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/) (MOQT). It adds a viewport- and network-aware adaptive streaming pipeline, GPU rendering backends, and tooling for capturing and evaluating playback, on top of the upstream MOQtail protocol library and relay.
 
+**Keep this README fresh: update it in the same change as the code (user 2026-11-14).** Allowed values of every flag are enums in the code (`apps/*/src/cli.rs`, `apps/relay/src/server/config.rs`) and shown by `--help`; this file does not list them. Agent-facing code map: `CLAUDE.md`.
+
 This README covers the three programs used by the testbed. For the upstream protocol library and the TypeScript client, see [README.old.md](README.old.md).
 
 ## The three programs
@@ -11,8 +13,8 @@ All three are built from this one Cargo workspace (until 2026-10-28 the publishe
 | Program | Source | Role |
 | --- | --- | --- |
 | `target/release/relay` | `apps/relay` | MoQ relay. The only program that listens; the other two connect to it. Forwards and caches objects, orders streams by priority, optional per-subscriber bandwidth cap. |
-| `target/release/origin-edge` | `apps/origin-edge` | `-c publish-namespace`: the **server**. Serves a tiled scene directory as MoQ tracks. (`-c edge` is a research mode that needs tools outside this repo; not covered here.) No CUDA needed. |
-| `target/release/client` | `apps/client` | `-c subscribe`: the **client** (viewer). Decides which tiles/layers to request, receives, decodes and renders them. Needs CUDA. Its own `-c publish-namespace` is the upstream demo that sends synthetic bytes: use `origin-edge` as the server. |
+| `target/release/origin-edge` | `apps/origin-edge` | `-c publish-namespace`: the **server**. Serves a tiled scene directory as MoQ tracks. (`-c edge` is our research mode: it needs the Gaussian selector, `../edge/scheduler.py`, in the GS-MOQT workspace; see `CLAUDE.md`.) No CUDA needed. |
+| `target/release/client` | `apps/client` | `-c subscribe` (YC's tile request loop), `-c moqsplat-view` and `-c vcuts-view` (our two delivery policies, no rendering): the **client** (viewer). Decides which tiles/layers to request and receives them; `-c subscribe` also decodes and renders them and needs CUDA. Its own `-c publish-namespace` is the upstream demo that sends synthetic bytes: use `origin-edge` as the server. |
 
 MoQ terms used below: a **track** is one named stream of data (here: one layer of one tile, e.g. `tile_0_1_0_2`); tracks are grouped under a **namespace** (`mymoqtail`). **SUBSCRIBE** asks for a track's data, now and as it is published; **FETCH** asks once for a range that already exists (only what the relay holds).
 
@@ -69,7 +71,7 @@ See [apps/relay/cert/README.md](apps/relay/cert/README.md) for generating local 
 
 Start the three programs in this order, each in its own terminal, from the repo root.
 
-**Scene directory** (what the server serves): `scene_manifest.json` plus one folder per tile, `tile_x_y_z/tile_x_y_z_L.ply` for layer `L` (`.ply.gz` / `.drc` with `codec` gzip / draco). The manifest lists each tile's bounding box and, per layer, `track_name` (`tile_x_y_z_L`, exactly five `_`-separated parts), `num_points`, `size_bytes` and `dependency`. `rasterizer.backend` (`Gaussian`, `LAPISGS`, `LMG`, `Mesh`) picks the client's renderer.
+**Scene directory** (what the server serves): `scene_manifest.json` plus one folder per tile, `tile_x_y_z/tile_x_y_z_L.ply` for layer `L` (`.ply.gz` / `.drc` with `codec` gzip / draco). The manifest lists each tile's bounding box and, per layer, `track_name` (`tile_x_y_z_L`, exactly five `_`-separated parts), `num_points`, `size_bytes` and `dependency`. `rasterizer.backend` picks the client's renderer (the values are the enum `RasterizerType` in `apps/client/src/models.rs`).
 
 **Camera path** (what the client plays): a NeRF/Blender `transforms.json` (`camera_angle_x`, `frames[].transform_matrix`). The client renders one frame per pose at `--fps`; if frames carry a time `t`, its rate must match `--fps`.
 
@@ -91,20 +93,11 @@ Add `--window` to watch live instead (needs a display). The client stops at the 
 
 **Where the decisions are made.** The client decides everything: every 500 ms it predicts the next viewports, ranks every (tile, layer), and subscribes to the best ones within its byte budget, sending a priority with each request. The relay sends the most urgent streams first. The server only decides the send order among tracks it was asked for (`--send-policy`).
 
-| Client `--request-policy` | Ranking |
-| --- | --- |
-| `original` (default) | The testbed's original logic: at start every base layer in manifest order; then visible tiles first, then base layers, then nearby tiles. Priority 0 if visible, else 2. |
-| `vd_lod` | Tile-Based baseline from the VCUTS paper: utility = visibility / distance × ln(β(layer + 1)) per byte (visibility 1 in view, 0.01 outside); start ranked from the first pose. |
-
-| Server `--send-policy` | Send order |
-| --- | --- |
-| `all_at_once` (default) | Every requested track at once (the testbed's original behaviour). Client priorities then barely change arrival order. |
-| `in_order` | At most 4 tracks in flight; the waiting track with the most urgent client priority goes next. |
-| `base_first` | `in_order`, with base layers ahead of enhancement layers. |
+`--request-policy` (client) and `--send-policy` (server) take the values of `RequestPolicyKind` (`apps/client/src/cli.rs`) and `SendPolicyKind` (`apps/origin-edge/src/cli.rs`); the doc comment of each value says what it does. The server's policy only orders the tracks it was asked for.
 
 **Outputs** in `--save-frame-dir`: `raw/frame_XXXX.png` (one per rendered frame; frames can be skipped when the renderer falls behind), `download_log.csv` (per track: subscribe round trip, time to first byte, download and decode time, bytes), `render_log.csv` (per frame: render time, GPU uploads). Make a video with the section below.
 
-Other client flags: `--fps` (15), `--width`/`--height` (800), `--max-points` (50 000 000: GPU memory reserved for Gaussians, about 470 B each, so 50 M uses about 22 GiB; lower it, e.g. `--max-points 20000000`, if the scene renders black or stale frames on a 24 GB GPU).
+Rendering flags `--fps`, `--width`, `--height`: see `--help`. `--max-points` reserves GPU memory for Gaussians, about 470 B each (50 M uses about 22 GiB): lower it if the scene renders black or stale frames on a 24 GB GPU.
 
 Known limit: the client's bandwidth estimate divides bytes by decode time, not transfer time, so it reads 10–40 Gbps on localhost and the byte budget never limits a request.
 
@@ -114,37 +107,7 @@ Known limit: the client's bandwidth estimate divides bytes by decode time, not t
 cargo run --release --bin client -- --command <COMMAND> [OPTIONS]
 ```
 
-| Command             | Description                                        |
-| ------------------- | --------------------------------------------------- |
-| `publish`           | Publish objects to a track                         |
-| `publish-namespace` | Publish a namespace and auto-respond to subscribes (`client`: synthetic demo data; use `origin-edge` to serve a scene) |
-| `subscribe`         | Subscribe to a track and receive/render objects    |
-| `subscribe-tracks`  | Subscribe to all tracks under a namespace prefix   |
-| `fetch`             | Fetch specific object ranges from a track          |
-
-Common options (see [apps/client/README.md](apps/client/README.md) for the full reference, including publish/fetch-only flags):
-
-| Option                  | Short | Default                 | Description                                       |
-| ------------------------ | ----- | ----------------------- | -------------------------------------------------- |
-| `--command`              | `-c`  | _(required)_             | Command to run                                     |
-| `--server`               | `-s`  | `moqt://127.0.0.1:4433` | Server address as a `moqt://` URI                  |
-| `--transport`            |       | `web-transport`         | Session transport (`web-transport` or `quic`)      |
-| `--namespace`            | `-n`  | `moqtail`               | Track namespace                                    |
-| `--delivery-mode`        |       | `subgroup`              | Object delivery mode (`subgroup` or `datagram`)    |
-| `--duration`             | `-d`  | `0`                     | Subscribe duration in seconds (`0` = indefinite)   |
-| `--no-cert-validation`   |       | `false`                 | Skip certificate validation (self-signed certs)    |
-
-Volumetric-video-specific options added in this fork (subscribe only):
-
-| Option              | Default    | Description                                                        |
-| ------------------- | ---------- | -------------------------------------------------------------------- |
-| `--window`           | `false`    | Open a live playback window instead of (or in addition to) dumping frames |
-| `--save-frame-dir`   | `./output` | Directory to save decoded frames as PNG files                       |
-| `--is-guard`         | `false`    | Enable guard mode, which keeps every subscribed track alive/heartbeating |
-| `--use-fetch`        | `false`    | Use FETCH instead of SUBSCRIBE to retrieve track data                |
-| `--request-policy`   | `original` | Which tiles/layers to request and in what order (`original`, `vd_lod`; see above) |
-| `--fps`, `--width`, `--height` | `15`, `800`, `800` | Render rate and resolution |
-| `--max-points`       | `50000000` | GPU memory reserved for Gaussians (see above) |
+Every flag, its allowed values and its default: `client --help` (the values are enums in `apps/client/src/cli.rs`; `-c` is `Command`). `apps/client/README.md` has the MOQT protocol test scenarios (priority scheduling, joining FETCH, forward state). Two things `--help` cannot say: `--window` needs a display; `-c publish-namespace` in `client` sends synthetic data, use `origin-edge` as the server.
 
 ### Examples
 
@@ -340,6 +303,10 @@ Check that it worked — both should show `qdisc noqueue`:
 sudo ip netns exec ns_client tc qdisc show dev veth-client
 sudo tc qdisc show dev veth-host
 ```
+
+## Run our experiments without building
+
+On the machine where our pinned binaries and datasets live (mario), see `.claude/SETUP.md` section A in the GS-MOQT workspace; it is not part of this repository.
 
 ## Further reading
 

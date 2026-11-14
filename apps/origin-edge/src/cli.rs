@@ -255,9 +255,9 @@ pub struct Cli {
   #[arg(long, default_value_t = 248)]
   pub row_bytes: usize,
 
-  /// Edge only: how a batch's Gaussians are coded on the wire: raw rows, or one SPZ blob per batch (config/gsmoqt.yaml transport.codec)
-  #[arg(long, default_value = "raw")]
-  pub codec: String,
+  /// Edge only: how a batch is coded on the wire (config/gsmoqt.yaml transport.codec)
+  #[arg(long, value_enum, default_value = "raw")]
+  pub codec: CodecKind,
 
   /// Edge only, codec spz: bits of SH degree 1
   #[arg(long, default_value_t = 8)]
@@ -289,6 +289,14 @@ pub struct Cli {
   /// request carries QUIC's initial rate (BBR's initial window over the initial RTT).
   #[arg(long, value_enum, default_value = "none")]
   pub bw_source: BwSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CodecKind {
+  /// Rows as stored in the tile PLYs
+  Raw,
+  /// One SPZ blob per batch, positions included (the batch's u32 Gaussian indices stay uncoded)
+  Spz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
