@@ -123,6 +123,8 @@ pub struct Ctx {
   pub conn: Arc<TransportConnection>,
   pub t0: Instant,
   pub fps: u32,
+  /// period of the loop that calls `Policy::tick` (`--loop-ms`)
+  pub loop_ms: u64,
   pub out_dir: String,
   pub trace: Option<Arc<NeRfDatasetJson>>,
   pub pose_src: PoseSource,
@@ -344,6 +346,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     conn,
     t0,
     fps: cfg.fps,
+    loop_ms: cfg.loop_ms,
     out_dir: cfg.out_dir.clone(),
     trace,
     pose_src: PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_base_s }, &cfg.out_dir)?,

@@ -461,7 +461,7 @@ impl DeliveryPolicy for ClientRanked {
         let track: Vec<usize> = (0..cat.groups.len()).map(|g| g * cat.n_layers + self.chosen[g].unwrap_or(p.dir[g])).collect();
         let got_i: Vec<u64> = (0..n).map(|i| self.subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
         Some(match (&mut self.whole, &ctx.trace) {
-          (Some(w), Some(t)) => w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i),
+          (Some(w), Some(t)) => w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64()),
           _ => delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_i, &self.asked),
         })
       }
