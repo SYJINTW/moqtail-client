@@ -1114,6 +1114,7 @@ impl Session {
       context.connection_id,
       Arc::new(context.connection.clone()),
       Arc::new(client_setup),
+      context.is_connection_closed.clone(),
     );
     let client = Arc::new(client);
     m.add(client.clone()).await;

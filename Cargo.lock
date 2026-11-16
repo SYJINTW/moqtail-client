@@ -386,7 +386,6 @@ dependencies = [
  "spatial-math",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "wgpu",
  "wtransport",
@@ -1576,6 +1575,7 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tracing",
+ "tracing-appender",
  "tracing-subscriber",
  "wtransport",
 ]
@@ -1752,7 +1752,6 @@ dependencies = [
  "spz-sys",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "wtransport",
 ]
 
@@ -2230,8 +2229,6 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "wtransport",
 ]
 

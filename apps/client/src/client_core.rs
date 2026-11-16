@@ -126,11 +126,11 @@ impl BufferReport {
 
 /// `subscribes.csv`: the send time of each answered SUBSCRIBE on the arrivals clock (seconds since `t0`; negative: before it).
 #[derive(Clone)]
-pub struct SubscribeLog(Arc<Mutex<std::fs::File>>);
+pub struct SubscribeLog(Arc<Mutex<moqtail::log::LogFile>>);
 
 impl SubscribeLog {
   fn create(out_dir: &str) -> Result<Self> {
-    let mut f = std::fs::File::create(format!("{out_dir}/subscribes.csv"))?;
+    let mut f = moqtail::log::LogFile::create(format!("{out_dir}/subscribes.csv"))?;
     writeln!(f, "t_s,request_id,track_alias,track")?;
     Ok(Self(Arc::new(Mutex::new(f))))
   }
@@ -217,7 +217,7 @@ pub trait DeliveryPolicy {
 /// objects (cumulative), congestion window, RTT, lost packets: where received data waits (socket, QUIC, parser) when the
 /// completed-object rate dips.
 fn spawn_link_log(conn: Arc<TransportConnection>, total: Arc<AtomicU64>, out_dir: &str, t0: Instant) -> Result<()> {
-  let mut log = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/link_log.csv"))?);
+  let mut log = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/link_log.csv"))?);
   writeln!(log, "t_s,udp_rx_bytes,stream_read_bytes,object_bytes,cwnd,rtt_ms,lost_packets")?;
   tokio::spawn(async move {
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -262,7 +262,7 @@ fn keep(buffer: &mut ClientBuffer, t: f64, units: &Units) -> Kept {
 pub struct LinkRateCell {
   alias: AtomicU64,
   bytes_per_s: AtomicU64,
-  log: Mutex<Option<std::fs::File>>,
+  log: Mutex<Option<moqtail::log::LogFile>>,
 }
 
 impl LinkRateCell {
@@ -294,7 +294,7 @@ impl LinkRateCell {
 /// handler keeps the subscription open.
 async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCell, out_dir: &str) -> Result<ControlStreamHandler> {
   let track = format!("self.{}", uuid::Uuid::new_v4().simple());
-  let mut f = std::fs::File::create(format!("{out_dir}/link_rate.csv"))?;
+  let mut f = moqtail::log::LogFile::create(format!("{out_dir}/link_rate.csv"))?;
   writeln!(f, "t_s,{}", LinkRate::CSV_COLUMNS)?;
   *cell.log.lock().unwrap() = Some(f);
   let sub = Subscribe::new_latest_object(

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub fn spawn_bandwidth_reporter(
   received: Arc<AtomicU64>, kind: Kind, out_dir: &str, t0: Instant,
 ) -> Result<Arc<AtomicU64>> {
-  let mut log = std::fs::File::create(format!("{out_dir}/bw_estimate.csv"))?;
+  let mut log = moqtail::log::LogFile::create(format!("{out_dir}/bw_estimate.csv"))?;
   writeln!(log, "t_s,bytes,sample_mbps,estimate_mbps")?;
   let cell = Arc::new(AtomicU64::new(0f64.to_bits()));
   let out = cell.clone();
@@ -51,21 +51,21 @@ pub struct PoseSource {
   pred: PosePredictor,
   err: ErrorLog,
   next: usize,
-  log: Option<std::fs::File>,
-  horizon_log: Option<std::fs::File>,
+  log: Option<moqtail::log::LogFile>,
+  horizon_log: Option<moqtail::log::LogFile>,
 }
 
 impl PoseSource {
   pub fn new(base_s: f64, out_dir: &str) -> Result<Self> {
     let horizon_log = if base_s > 0.0 {
-      let mut f = std::fs::File::create(format!("{out_dir}/predict_horizon.csv"))?;
+      let mut f = moqtail::log::LogFile::create(format!("{out_dir}/predict_horizon.csv"))?;
       writeln!(f, "t_s,base_s,rtt_s,horizon_s")?;
       Some(f)
     } else {
       None
     };
     let log = if base_s > 0.0 {
-      let mut f = std::fs::File::create(format!("{out_dir}/pose_error.csv"))?;
+      let mut f = moqtail::log::LogFile::create(format!("{out_dir}/pose_error.csv"))?;
       writeln!(f, "t_made,t_target,t_true,pos_err,ang_err_deg")?;
       Some(f)
     } else {
@@ -147,6 +147,7 @@ mod tests {
     for f in 0..10 {
       src.at(&frames, 10, f, 0.2).unwrap();
     }
+    drop(src); // its log is written by a thread of its own: complete once dropped
     let log = std::fs::read_to_string(d.join("predict_horizon.csv")).unwrap();
     assert_eq!(log.lines().next().unwrap(), "t_s,base_s,rtt_s,horizon_s");
     assert!(log.lines().last().unwrap().ends_with("0.1000,0.20000,0.30000"), "{log}");

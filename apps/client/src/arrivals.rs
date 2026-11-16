@@ -33,19 +33,19 @@ pub enum Kept {
 }
 
 pub struct ArrivalLog {
-  csv: std::io::BufWriter<std::fs::File>,
+  csv: std::io::BufWriter<moqtail::log::LogFile>,
   /// batches only: `arrivals.bin` (t_us u64, count u32, count x u32 positions) and `dropped.bin` (batch u64 = its record
   /// index in arrivals.bin, count u32, count x u32 dropped positions; only batches that dropped any)
-  bin: Option<std::io::BufWriter<std::fs::File>>,
-  dropped_bin: Option<std::io::BufWriter<std::fs::File>>,
+  bin: Option<std::io::BufWriter<moqtail::log::LogFile>>,
+  dropped_bin: Option<std::io::BufWriter<moqtail::log::LogFile>>,
   batches: u64,
   with_kept: bool,
 }
 
 impl ArrivalLog {
   pub fn new(out_dir: &str, batches: bool, with_kept: bool) -> Result<Self> {
-    let file = |name: &str| -> Result<std::io::BufWriter<std::fs::File>> {
-      Ok(std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/{name}"))?))
+    let file = |name: &str| -> Result<std::io::BufWriter<moqtail::log::LogFile>> {
+      Ok(std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/{name}"))?))
     };
     let mut csv = file("arrivals.csv")?;
     let kept_col = if with_kept { ",kept" } else { "" };

@@ -54,10 +54,7 @@ pub fn print_msg_bytes(msg: &impl ControlMessageTrait) {
 }
 
 pub fn print_bytes(buffer: &Bytes) {
-  for byte in buffer.iter() {
-    print!("{byte:02X} ");
-  }
-  println!();
+  tracing::debug!("{}", bytes_to_hex(buffer));
 }
 
 pub fn bytes_to_hex(buffer: &Bytes) -> String {

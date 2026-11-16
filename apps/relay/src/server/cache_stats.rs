@@ -72,9 +72,9 @@ pub fn start(dir: &str) {
   let dir = PathBuf::from(dir);
   std::fs::create_dir_all(&dir).expect("cannot create --cache-stats-dir");
   ON.store(true, Ordering::Relaxed);
-  tokio::spawn(async move {
+  std::thread::spawn(move || {  // not a runtime task: a write that waits for the disk stalls only this thread
     loop {
-      tokio::time::sleep(Duration::from_secs(1)).await;
+      std::thread::sleep(Duration::from_secs(1));
       let (sent, up) = {
         let s = STATS.lock().unwrap();
         let name = |t: &u64| s.track_names.get(t).cloned().unwrap_or_default();

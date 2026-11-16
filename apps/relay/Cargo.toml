@@ -7,7 +7,6 @@ build="build.rs"
 [dependencies]
 anyhow = "1.0.97"
 tracing = "0.1.41"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wtransport = { workspace = true }
 tokio = { version = "1.0", features = ["full"] }
 serde_json = "1.0.140"
@@ -16,7 +15,6 @@ moqtail = { version = "*", path = "../../libs/moqtail-rs" }
 quinn-proto = { version = "0.11.19", default-features = false }
 predictors = { path = "../../libs/predictors" }
 clap = { version = "4.5.40", features = ["derive"] }
-tracing-appender = "0.2"
 once_cell = "1.21.3"
 moka = { version = "0.12", features = ["future"] }
 fnv = "1.0.7"

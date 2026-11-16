@@ -85,7 +85,8 @@ const PUB_PRIO: u8 = 128;
 /// need objects as they arrive, so this hands over objects, not whole streams.
 type Routes = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Bytes>>>>;
 
-fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) {
+/// Ends when the connection closes.
+fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
     let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = conn.accept_uni().await {
@@ -119,10 +120,9 @@ fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) {
         }
       });
     }
-    // every receiver would wait forever for objects that cannot come any more
     error!("[edge] relay connection closed: stopping");
-    std::process::exit(1);
-  });
+    routes.lock().await.clear(); // every receiver (a tile load, a session) sees its channel close and stops
+  })
 }
 
 async fn subscribe(
@@ -168,7 +168,7 @@ struct TileCache {
   tiles: Vec<OnceCell<Bytes>>, // PLY body (rows) of tile k
   row_bytes: usize,
   next_request_id: AtomicU64,
-  log: std::sync::Mutex<std::fs::File>,
+  log: std::sync::Mutex<moqtail::log::LogFile>,
   t0: Instant,
 }
 
@@ -292,7 +292,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   let up = MoqConnection::establish(&cfg.upstream, cfg.no_cert_validation, cfg.transport).await?;
   let up_conn = up.connection.clone();
   let up_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-  spawn_object_dispatcher(up_conn.clone(), up_routes.clone());
+  let mut up_closed = spawn_object_dispatcher(up_conn.clone(), up_routes.clone());
 
   // scheduler handshake: tile offsets
   let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
@@ -313,7 +313,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
     row_bytes: cfg.row_bytes,
     next_request_id: AtomicU64::new(1),
     log: std::sync::Mutex::new({
-      let mut f = std::fs::File::create(format!("{}/origin_fetch.csv", cfg.log_dir))?;
+      let mut f = moqtail::log::LogFile::create(format!("{}/origin_fetch.csv", cfg.log_dir))?;
       writeln!(f, "t_s,tile,bytes,fetch_ms")?;
       f
     }),
@@ -338,7 +338,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   let down_conn = down.connection.clone();
   let down_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-  spawn_object_dispatcher(down_conn.clone(), down_routes.clone());
+  let mut down_closed = spawn_object_dispatcher(down_conn.clone(), down_routes.clone());
   let ns = PublishNamespace::new(0, Tuple::from_utf8_path("edge"), &[]);
   let (send, recv) = down_conn.open_bi().await?;
   let mut ns_stream = ControlStreamHandler::new(send, recv);
@@ -350,8 +350,18 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   let alias_counter = Arc::new(AtomicU64::new(1));
   let request_ids = Arc::new(AtomicU64::new(1));
+  // The server stops by returning, also on SIGTERM (run_round.py stops it so) and when a relay connection closes (every
+  // receiver would wait forever for objects that cannot come any more): dropping the runtime drops the sessions, so
+  // their log files are complete.
+  let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
   loop {
-    let (send, recv) = match down_conn.accept_bi().await {
+    let accepted = tokio::select! {
+      a = down_conn.accept_bi() => a,
+      _ = sigterm.recv() => { info!("[edge] SIGTERM: stopping"); break; }
+      _ = &mut up_closed => anyhow::bail!("relay connection closed"),
+      _ = &mut down_closed => anyhow::bail!("relay connection closed"),
+    };
+    let (send, recv) = match accepted {
       Ok(s) => s,
       Err(e) => {
         info!("[edge] subscriber relay closed: {:?}", e);
@@ -458,7 +468,7 @@ async fn subscribe_link_rate(
   t0: Instant,
 ) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
   let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id, false).await?;
-  let mut log = std::fs::File::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
+  let mut log = moqtail::log::LogFile::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
   writeln!(log, "t_edge_s,{}", LinkRate::CSV_COLUMNS)?;
   let (tx, watch) = watch::channel(None);
   tokio::spawn(async move {
@@ -508,7 +518,7 @@ async fn session(
   // viewport predictor fed with every pose; its predictions scored once the pose of their target time arrives
   let pred = Arc::new(std::sync::Mutex::new((PosePredictor::new(), ErrorLog::new())));
   let mut err_log = if predict {
-    let mut f = std::fs::File::create(format!("{}/pose_error_{}.csv", cfg.log_dir, sid))?;
+    let mut f = moqtail::log::LogFile::create(format!("{}/pose_error_{}.csv", cfg.log_dir, sid))?;
     writeln!(f, "t_made,t_target,t_true,pos_err,ang_err_deg")?;
     Some(f)
   } else {
@@ -543,7 +553,7 @@ async fn session(
   });
 
   let mut horizon_log = if predict {
-    let mut f = std::fs::File::create(format!("{}/predict_horizon_{}.csv", cfg.log_dir, sid))?;
+    let mut f = moqtail::log::LogFile::create(format!("{}/predict_horizon_{}.csv", cfg.log_dir, sid))?;
     writeln!(f, "t_made,tick_s,rtt_server_relay_s,rtt_relay_viewer_s,horizon_s")?;
     Some(f)
   } else {
@@ -555,11 +565,11 @@ async fn session(
   let mut skip = vec![0u8; (n_tiles + 1) * 8];
   sched.read_exact(&mut skip).await?;
 
-  let mut log = std::fs::File::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
+  let mut log = moqtail::log::LogFile::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
   // the server's own connection to the relay (QUIC congestion state at the tick): a slow ramp shows up here
   writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes,up_rtt_ms,up_cwnd,up_bw_bps,up_pacing_bps,up_lost")?;
   // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
-  let mut pos_log = std::fs::File::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
+  let mut pos_log = moqtail::log::LogFile::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
   // the first tick fires when the first pose is here: a tick without a pose would delay the first Gaussians by a whole tick
   first_pose.notified().await;
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.tick_ms));

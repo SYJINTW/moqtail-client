@@ -117,7 +117,7 @@ pub struct ClientBuffer {
   dropped: u64,
   rerequests: u64,
   warned: bool,
-  log: Option<(std::io::BufWriter<std::fs::File>, std::io::BufWriter<std::fs::File>)>,
+  log: Option<(std::io::BufWriter<moqtail::log::LogFile>, std::io::BufWriter<moqtail::log::LogFile>)>,
 }
 
 impl ClientBuffer {
@@ -138,9 +138,9 @@ impl ClientBuffer {
     let centre = mn.iter().zip(&mx).map(|(a, b)| [0.5 * (a[0] + b[0]) as f64, 0.5 * (a[1] + b[1]) as f64, 0.5 * (a[2] + b[2]) as f64]).collect();
     let log = match out_dir {
       Some(d) => {
-        let mut b = std::io::BufWriter::new(std::fs::File::create(format!("{d}/buffer.csv"))?);
+        let mut b = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/buffer.csv"))?);
         writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_gaussians")?;
-        let mut e = std::io::BufWriter::new(std::fs::File::create(format!("{d}/evictions.csv"))?);
+        let mut e = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/evictions.csv"))?);
         writeln!(e, "t_s,track,gaussians,objects")?;
         Some((b, e))
       }

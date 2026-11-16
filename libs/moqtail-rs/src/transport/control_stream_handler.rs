@@ -14,7 +14,7 @@
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio::time::{Duration, Instant, sleep_until};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::model::control::control_message::{ControlMessage, ControlMessageTrait};
 use crate::model::control::setup::Setup;
@@ -80,7 +80,7 @@ impl ControlStreamHandler {
     let bytes = message
       .serialize()
       .map_err(|_| TerminationCode::InternalError)?;
-    info!(
+    debug!(
       "control message sending to {} — {:?} ({} bytes): {}",
       self.peer(),
       message.get_type(),
@@ -123,7 +123,7 @@ impl ControlStreamHandler {
     let bytes = message
       .serialize()
       .map_err(|_| TerminationCode::InternalError)?;
-    info!(
+    debug!(
       "control message sending to {} — {:?} ({} bytes): {}",
       self.peer(),
       message.get_type(),
@@ -161,7 +161,7 @@ impl ControlStreamHandler {
         match ControlMessage::deserialize(&mut bytes) {
           Ok(msg) => {
             let consumed = original_remaining - bytes.remaining();
-            info!(
+            debug!(
               "control message received from {} — {:?} ({} bytes): {}",
               self.peer(),
               msg.get_type(),

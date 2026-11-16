@@ -26,12 +26,10 @@ use clap::Parser;
 use cli::{Cli, Command};
 use connection::MoqConnection;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
-  init_logging();
+  let _log = moqtail::log::init_logging();
 
   let cli = Cli::parse();
 
@@ -136,16 +134,4 @@ async fn main() -> Result<(), anyhow::Error> {
       fetcher::run(moq_conn, config).await
     }
   }
-}
-
-fn init_logging() {
-  let env_filter = EnvFilter::builder()
-    .with_default_directive(LevelFilter::INFO.into())
-    .from_env_lossy();
-
-  tracing_subscriber::fmt()
-    .with_target(true)
-    .with_level(true)
-    .with_env_filter(env_filter)
-    .init();
 }

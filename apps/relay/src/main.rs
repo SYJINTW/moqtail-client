@@ -18,6 +18,7 @@ use server::Server;
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
+  let _log = moqtail::log::init_logging();
   let mut server = Server::new();
   server.start().instrument(tracing::trace_span!("server")).await
 }

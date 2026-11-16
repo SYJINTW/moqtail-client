@@ -12,15 +12,15 @@ pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,
 
 pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, connection: TransportConnection, closed: Arc<AtomicBool>) {
   let Some(path) = cfg.conn_log.clone() else { return };
-  tokio::spawn(async move {
+  // A thread of its own, not a runtime task: a write that waits for the disk stalls only this log.
+  std::thread::spawn(move || {
     let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
     if !HEADER_WRITTEN.swap(true, Ordering::SeqCst) {
       let _ = file.write_all(HEADER.as_bytes());
     }
     let peer = connection.remote_address();
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
-      tick.tick().await;
+      std::thread::sleep(Duration::from_millis(50));
       let stats = connection.quic_stats();
       let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
       let p = stats.path;

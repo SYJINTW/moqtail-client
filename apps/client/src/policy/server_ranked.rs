@@ -85,7 +85,8 @@ impl Decoder for BatchDecoder {
     }
     if self.tiling.is_some_and(|t| t != server_tiling) {
       // the buffer would map positions to the wrong tiles (or panic under its lock): stop here with the cause
-      tracing::error!("server's tiling hash {server_tiling:08x}, the --catalog's {:08x}: client and server read different datasets", self.tiling.unwrap());
+      // eprintln: exit skips the log writer's flush
+      eprintln!("server's tiling hash {server_tiling:08x}, the --catalog's {:08x}: client and server read different datasets", self.tiling.unwrap());
       std::process::exit(2);
     }
     let positions: Vec<u32> = p[h..h + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();

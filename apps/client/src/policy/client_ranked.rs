@@ -253,9 +253,9 @@ pub struct ClientRanked {
   size: Vec<u64>,
   got: Arc<Mutex<HashMap<u64, u64>>>,
   track_of: Arc<RwLock<HashMap<u64, usize>>>,
-  tracks_csv: std::fs::File,
-  q_csv: Option<std::io::BufWriter<std::fs::File>>,
-  prio_csv: Option<std::io::BufWriter<std::fs::File>>,
+  tracks_csv: moqtail::log::LogFile,
+  q_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
+  prio_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
   whole: Option<WholeTile>,
   /// tile quality model of the `--catalog` folder: ranks with `--tile-model online`
   online: Option<Arc<TileModel>>,
@@ -315,11 +315,11 @@ impl ClientRanked {
     } else {
       Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
     };
-    let mut tracks_csv = std::fs::File::create(format!("{out_dir}/tracks.csv"))?;
+    let mut tracks_csv = moqtail::log::LogFile::create(format!("{out_dir}/tracks.csv"))?;
     writeln!(tracks_csv, "track,name,track_alias,size_bytes")?;
     let q_csv = match ranks_online {
       true => {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/q_hat.csv"))?);
+        let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/q_hat.csv"))?);
         let score = if cfg.tile_model == TileModelSource::VisibilityDistance { "vd_score" } else { "q_hat" };
         writeln!(f, "t_s,frame,tile,{score},prio,dir")?;
         Some(f)
@@ -329,7 +329,7 @@ impl ClientRanked {
     let prio_csv = if cfg.guard {
       None
     } else {
-      let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out_dir}/priorities.csv"))?);
+      let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/priorities.csv"))?);
       writeln!(f, "t_s,track,priority")?;
       Some(f)
     };

@@ -788,7 +788,6 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig) -> Result<()> {
     let _ = output_thread_handle.join();
     
     info!("[Client] 所有任務皆已完成，優雅關閉連線！");
-    std::process::exit(0);
     Ok(())
 }
 

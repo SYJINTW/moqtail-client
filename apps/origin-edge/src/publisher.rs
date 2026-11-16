@@ -45,7 +45,7 @@ use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 // [YC] add
 use std::path::Path; // 記得在上方引入這個
@@ -129,7 +129,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
         let (send, recv) = match connection.accept_bi().await {
         Ok(streams) => streams,
         Err(e) => {
-            info!("Request stream accept ended: {:?}", e);
+            warn!("Request stream accept ended: {:?}", e); // the publisher stops here: the reason belongs in its log
             break;
         }
         };

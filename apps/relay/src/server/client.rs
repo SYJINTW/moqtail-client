@@ -114,6 +114,7 @@ impl MOQTClient {
     connection_id: usize,
     connection: Arc<TransportConnection>,
     client_setup: Arc<Setup>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
   ) -> Self {
     let mut send_streams = Vec::with_capacity(SEND_STREAM_PARTITION_COUNT);
     for _ in 0..SEND_STREAM_PARTITION_COUNT {
@@ -124,7 +125,7 @@ impl MOQTClient {
     let stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>> = Default::default();
     let stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>> = Default::default();
     if let Some(path) = &cfg.send_log {
-      spawn_send_log(path.clone(), connection_id, stream_log.clone(), stream_priorities.clone());
+      spawn_send_log(path.clone(), connection_id, stream_log.clone(), stream_priorities.clone(), closed);
     }
 
     MOQTClient {
@@ -830,18 +831,22 @@ fn spawn_send_log(
   connection_id: usize,
   streams: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>>,
   priorities: Arc<std::sync::Mutex<HashMap<String, i32>>>,
+  closed: Arc<std::sync::atomic::AtomicBool>,
 ) {
-  tokio::spawn(async move {
+  // A thread of its own, not a runtime task, and no lock held while writing: a write that waits for the disk stalls
+  // only this log, never REQUEST_UPDATE (which takes `priorities`). Ends with the connection, as conn_log does.
+  std::thread::spawn(move || {
     let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
-    loop {
-      tick.tick().await;
+    while !closed.load(std::sync::atomic::Ordering::Relaxed) {
+      std::thread::sleep(std::time::Duration::from_millis(50));
       let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
       let mut out = String::new();
-      let priorities = priorities.lock().unwrap();
-      for (key, (track, written)) in streams.lock().unwrap().iter() {
-        let priority = priorities.get(key).copied().unwrap_or(0);
-        out.push_str(&format!("{ms},{connection_id},{track},{priority},{written}\n"));
+      {
+        let priorities = priorities.lock().unwrap();
+        for (key, (track, written)) in streams.lock().unwrap().iter() {
+          let priority = priorities.get(key).copied().unwrap_or(0);
+          out.push_str(&format!("{ms},{connection_id},{track},{priority},{written}\n"));
+        }
       }
       let _ = std::io::Write::write_all(&mut file, out.as_bytes());
     }
