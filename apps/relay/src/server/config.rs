@@ -111,7 +111,8 @@ pub struct Cli {
   #[arg(long, default_value_t = 10)]
   pub upstream_fetch_timeout_secs: u64,
   /// More UDP ports this relay listens on, sharing one cache (comma separated), so a kernel shaper that matches the
-  /// relay's source port can cap each subscriber that connects to its own port separately.
+  /// relay's source port can cap each subscriber that connects to its own port separately; sent there without GSO
+  /// (`accept_incoming`).
   #[arg(long, value_delimiter = ',')]
   pub extra_ports: Vec<u16>,
   /// Write the cache hit counts (objects sent from cache vs forwarded live, per connection and track; objects received

@@ -225,7 +225,11 @@ impl Server {
     // a QUIC configuration of its own per connection, so the relay can read this connection's sending rate
     let probe = Arc::new(rate_probe::RateProbe::default());
     let mut connection_config = endpoint_config;
-    connection_config.transport_config(Arc::new(server.app_config.transport_config(probe.clone())?));
+    let mut transport_config = server.app_config.transport_config(probe.clone())?;
+    // An extra port is a viewer's own link, shaped by tc on lo, which sees a GSO batch as one packet: its loss and queue
+    // drops would take up to 10 datagrams at once. One datagram per send there, as a NIC puts them on the wire.
+    transport_config.enable_segmentation_offload(!server.app_config.extra_ports.contains(&port));
+    connection_config.transport_config(Arc::new(transport_config));
     let mut connecting = incoming.accept_with(Arc::new(connection_config))?;
 
     let handshake_data = connecting.handshake_data().await?;
