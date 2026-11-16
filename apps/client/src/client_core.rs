@@ -19,7 +19,6 @@ use crate::nerf_trace::NeRfDatasetJson;
 use anyhow::{Context, Result};
 use moqtail::model::common::tuple::{Tuple, TupleField};
 use moqtail::model::control::constant::GroupOrder;
-use moqtail::model::control::control_message::ControlMessage;
 use moqtail::model::control::subscribe::Subscribe;
 use moqtail::model::data::object::Object;
 use moqtail::model::parameter::message_parameter::MessageParameter;
@@ -307,13 +306,8 @@ async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCel
       MessageParameter::new_forward(true),
     ],
   );
-  let (send, recv) = conn.open_bi().await?;
-  let mut rs = ControlStreamHandler::new(send, recv);
-  rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE rate/{track}: {e:?}"))?;
-  match rs.next_message().await {
-    Ok(ControlMessage::SubscribeOk(m)) => cell.alias.store(m.track_alias, Ordering::Relaxed),
-    other => anyhow::bail!("SUBSCRIBE rate/{track}: {other:?}"),
-  }
+  let (rs, ok) = ControlStreamHandler::subscribe(conn, sub).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE rate/{track}: {e}"))?;
+  cell.alias.store(ok.track_alias, Ordering::Relaxed);
   Ok(rs)
 }
 

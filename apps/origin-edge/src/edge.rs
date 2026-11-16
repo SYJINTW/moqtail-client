@@ -146,19 +146,10 @@ async fn subscribe(
   } else {
     Subscribe::new_latest_object(request_id, tns, tname, params)
   };
-  let (send, recv) = conn.open_bi().await?;
-  let mut rs = ControlStreamHandler::new(send, recv);
-  rs.send(&ControlMessage::Subscribe(Box::new(sub)))
-    .await
-    .map_err(|e| anyhow::anyhow!("SUBSCRIBE {}/{}: {:?}", ns, track, e))?;
-  match rs.next_message().await {
-    Ok(ControlMessage::SubscribeOk(m)) => {
-      let (tx, rx) = mpsc::unbounded_channel();
-      routes.lock().await.insert(m.track_alias, tx);
-      Ok((rs, rx))
-    }
-    other => anyhow::bail!("expected SubscribeOk for {}/{}, got {:?}", ns, track, other),
-  }
+  let (rs, ok) = ControlStreamHandler::subscribe(conn, sub).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE {}/{}: {}", ns, track, e))?;
+  let (tx, rx) = mpsc::unbounded_channel();
+  routes.lock().await.insert(ok.track_alias, tx);
+  Ok((rs, rx))
 }
 
 /// Tiles fetched from the origin once, kept for the session, shared by every subscriber.

@@ -435,6 +435,9 @@ impl Subscription {
                 instance.replaying_cache.store(true, Ordering::Relaxed);
 
                 loop {
+                  if instance.is_finished().await {
+                    break;
+                  }
                   match object_receiver.recv().await {
                     Some(event) => match event {
                       CacheConsumeEvent::NoObject => {
@@ -490,7 +493,7 @@ impl Subscription {
                             instance.client_connection_id, relay_track_id, subgroup_header
                           );
                           last_group = object.group_id;
-                          let stream_id = instance.get_stream_id(&subgroup_header);
+                          let stream_id = utils::build_stream_id(relay_track_id, &subgroup_header);
                           last_stream_id = Some(stream_id);
 
                           (Some(subgroup_header), last_stream_id.clone())
@@ -659,13 +662,7 @@ impl Subscription {
           "update_subscription | forward became true, opening pending stream {} for subscriber={} relay_track_id={}",
           pending_stream_id, self.client_connection_id, self.relay_track_id
         );
-        if self.handle_header(pending_header_info).await.is_ok() {
-          self
-            .send_stream_last_object_ids
-            .write()
-            .await
-            .insert(pending_stream_id, None);
-        }
+        self.open_send_stream(pending_header_info).await;
       }
     }
 
@@ -945,18 +942,43 @@ impl Subscription {
     }
   }
 
-  /// Reset every data stream this subscription has opened with the given code.
+  /// Reset every data stream this subscription has opened with the given code. The ids are taken out, so a later
+  /// `finish` does not FIN the streams just reset.
   pub(crate) async fn reset_data_streams(&self, code: u64) {
     let stream_ids: Vec<StreamId> = {
-      let map = self.send_stream_last_object_ids.read().await;
-      map.keys().cloned().collect()
+      let mut map = self.send_stream_last_object_ids.write().await;
+      map.drain().map(|(id, _)| id).collect()
     };
     for stream_id in stream_ids {
       self.subscriber.reset_stream(&stream_id, code).await;
     }
   }
 
+  /// The subscriber no longer wants the track: reset its data streams so QUIC drops what is still queued on them
+  /// (finishing a stream would deliver the queue first, at the stream's old priority). `finished` is set first, so
+  /// `finish` is a no-op afterwards (a write in flight may still put its id back after the drain) and
+  /// `open_send_stream` resets a stream opened meanwhile.
+  pub(crate) async fn cancel(&self) {
+    self.finished.store(true, Ordering::Relaxed);
+    self.reset_data_streams(StreamResetCode::Cancelled.to_u64()).await;
+  }
+
+  /// Opens the send stream of `header_info` and registers its id; if the subscription was cancelled meanwhile, the
+  /// stream is reset with the rest and None returned.
+  async fn open_send_stream(&self, header_info: HeaderInfo) -> Option<(StreamId, Arc<Mutex<TransportSendStream>>)> {
+    let (stream_id, send_stream) = self.handle_header(header_info).await.ok()?;
+    self.send_stream_last_object_ids.write().await.entry(stream_id.clone()).or_insert(None);
+    if self.finished.load(Ordering::Relaxed) {
+      self.reset_data_streams(StreamResetCode::Cancelled.to_u64()).await;
+      return None;
+    }
+    Some((stream_id, send_stream))
+  }
+
   async fn handle_track_event(&self, event: TrackEvent) {
+    if self.finished.load(Ordering::Relaxed) {
+      return;
+    }
     debug!(
       "Event received for subscriber={} relay_track_id={} event: {:?}",
       self.client_connection_id, self.relay_track_id, event
@@ -964,9 +986,11 @@ impl Subscription {
     match event {
       TrackEvent::SubgroupObject {
         mut object,
-        stream_id,
+        stream_id: track_stream_id,
         header_info,
       } => {
+        // Events carry the track's stream id; this subscription's send streams are keyed with its request id
+        let stream_id = track_stream_id.clone().scoped_to(self.request_id);
         object.track_alias = self.relay_track_id;
         // update last received object location
         {
@@ -1048,12 +1072,7 @@ impl Subscription {
               object.location,
               header
             );
-            if let Ok((stream_id, send_stream)) = self.handle_header(header.clone()).await {
-              {
-                let mut send_stream_last_object_ids =
-                  self.send_stream_last_object_ids.write().await;
-                send_stream_last_object_ids.insert(stream_id.clone(), None);
-              }
+            if let Some((stream_id, send_stream)) = self.open_send_stream(header.clone()).await {
               info!(
                 "Stream created - subscriber={} stream_id={} relay_track_id={} now={} received time={} object: {:?}",
                 self.client_connection_id,
@@ -1081,22 +1100,14 @@ impl Subscription {
             None => {
               // New subscriber joined mid-subgroup. Look up the original header
               // from the track-level cache and open a QUIC send stream with it.
-              let cached = self
-                .active_subgroup_headers
-                .read()
-                .await
-                .get(&stream_id)
-                .cloned();
+              // the track keys its headers by its own stream id, not this subscription's request-scoped one
+              let cached = self.active_subgroup_headers.read().await.get(&track_stream_id).cloned();
               if let Some(h) = cached {
                 debug!(
                   "mid-subgroup join: opening stream from cached header for subscriber={} relay_track_id={} stream_id={}",
                   self.client_connection_id, self.relay_track_id, stream_id
                 );
-                self
-                  .handle_header(h)
-                  .await
-                  .ok()
-                  .map(|(_, send_stream)| send_stream)
+                self.open_send_stream(h).await.map(|(_, send_stream)| send_stream)
               } else {
                 None
               }
@@ -1197,6 +1208,7 @@ impl Subscription {
         }
       }
       TrackEvent::StreamClosed { stream_id } => {
+        let stream_id = stream_id.scoped_to(self.request_id);
         info!(
           "Received StreamClosed event: subscriber={} stream_id={} relay_track_id={}",
           self.client_connection_id, stream_id, self.relay_track_id
@@ -1437,7 +1449,7 @@ impl Subscription {
   }
 
   fn get_stream_id(&self, header_info: &HeaderInfo) -> StreamId {
-    utils::build_stream_id(self.relay_track_id, header_info)
+    utils::build_stream_id(self.relay_track_id, header_info).scoped_to(self.request_id)
   }
 
   /// Send PublishDone message to this subscriber
@@ -1477,6 +1489,16 @@ impl Subscription {
 mod tests {
   use super::*;
   use moqtail::model::control::constant::GroupOrder;
+
+  #[test]
+  fn the_subgroup_header_map_is_keyed_by_the_track_stream_id_not_the_scoped_one() {
+    let track_id = StreamId::new_subgroup(5, 0, Some(0));
+    let header = HeaderInfo::Subgroup { header: SubgroupHeader::new_with_explicit_id(5, 0, 0, Some(128), true, true, true) };
+    let headers = HashMap::from([(track_id.clone(), header)]);
+    assert!(headers.get(&track_id).is_some());
+    assert!(headers.get(&track_id.clone().scoped_to(9)).is_none());
+    assert!(headers.get(&StreamId::new_subgroup(5, 1, Some(0))).is_none());
+  }
 
   #[test]
   fn test_highest_priority_near_i32_max() {

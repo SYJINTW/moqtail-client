@@ -144,9 +144,58 @@ impl TrackManager {
     self.tracks.read().await.get(&full_track_name).cloned()
   }
 
+  /// Removes the track only while the map still holds `expected` (a closed track may already have been replaced by
+  /// a fresh one under the same name, which must stay). True if it was removed.
+  pub async fn remove_track_if_current(&self, full_track_name: &FullTrackName, expected: &Arc<RwLock<Track>>) -> bool {
+    {
+      let mut tracks = self.tracks.write().await;
+      match tracks.get(full_track_name) {
+        Some(t) if Arc::ptr_eq(t, expected) => tracks.remove(full_track_name),
+        _ => return false,
+      };
+    }
+    self.remove_track_state(full_track_name, Some(expected.clone())).await;
+    true
+  }
+
+  /// A connection's subscription leaves `track_arc` (`request_id` None: whatever it has, as when the connection
+  /// closes). Every leave goes through here; only a SUBSCRIBE that replaces its connection's subscription retires the
+  /// old one elsewhere (`Track::add_subscription`). The removal that closes the track (its last subscriber, unless a
+  /// publisher pushes it) also cancels the track's upstream subscription and removes the track, so the next SUBSCRIBE
+  /// is forwarded upstream afresh instead of being answered from the stale cache. The subscription is cancelled last,
+  /// after the track is gone: its reset waits for a write in flight. Returns the subscription removed, if any.
+  pub async fn leave_track(
+    &self,
+    track_arc: &Arc<RwLock<Track>>,
+    connection_id: usize,
+    request_id: Option<u64>,
+  ) -> Option<Arc<RwLock<Subscription>>> {
+    let (retired, closed, name) = {
+      let track = track_arc.read().await;
+      let (retired, closed) = track.remove_subscription(connection_id, request_id).await;
+      if closed && let Some(cancel) = track.upstream_cancel.lock().await.take() {
+        // the publisher observes the cancellation
+        let _ = cancel.send(());
+      }
+      (retired, closed, track.full_track_name.clone())
+    };
+    if closed && self.remove_track_if_current(&name, track_arc).await {
+      info!("Removed track {:?} after its last subscriber left; the next SUBSCRIBE re-subscribes upstream", name);
+    }
+    match retired {
+      Some(retired) => Some(retired.cancel().await),
+      None => None,
+    }
+  }
+
   pub async fn remove_track(&self, full_track_name: &FullTrackName) {
     // take the track out of the map and release the map before touching the track or track_aliases (see get_track_by_alias)
     let removed = self.tracks.write().await.remove(full_track_name);
+    self.remove_track_state(full_track_name, removed).await;
+  }
+
+  /// The aliases and publish of a track already taken out of `tracks`.
+  async fn remove_track_state(&self, full_track_name: &FullTrackName, removed: Option<Arc<RwLock<Track>>>) {
     if let Some(track_guard) = removed {
       info!(
         "remove_track | removed track by name: {:?}",
@@ -208,13 +257,8 @@ impl TrackManager {
       tracks.values().cloned().collect()
     };
     for track_arc in track_arcs {
-      let sub_opt = {
-        let track = track_arc.read().await;
-        track.get_subscription(connection_id).await
-      };
-      if let Some(sub) = sub_opt
-        && sub.read().await.request_id == request_id
-      {
+      let sub_opt = track_arc.read().await.get_subscription_of(connection_id, request_id).await;
+      if let Some(sub) = sub_opt {
         return Some((track_arc, sub));
       }
     }

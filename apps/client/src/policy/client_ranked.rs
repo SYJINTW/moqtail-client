@@ -27,7 +27,7 @@ use moqtail::model::control::subscribe::Subscribe;
 use moqtail::model::data::object::Object;
 use moqtail::model::error::StreamResetCode;
 use moqtail::model::parameter::message_parameter::MessageParameter;
-use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use moqtail::transport::control_stream_handler::{ControlStreamHandler, SubscribeError};
 use predictors::viewport::C2w;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -576,16 +576,13 @@ impl DeliveryPolicy for ClientRanked {
                 // per-request state by id, so a reused id lets its cleanup of the earlier attempt remove the new one's
                 req = next_req.fetch_add(1, Ordering::Relaxed);
                 sub.request_id = req;
-                let (send, recv) = conn.open_bi().await?;
-                let mut rs = ControlStreamHandler::new(send, recv);
-                rs.send(&ControlMessage::Subscribe(Box::new(sub.clone()))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
-                match rs.next_message().await {
-                  Ok(ControlMessage::SubscribeOk(m)) => return Ok((m.track_alias, rs)),
-                  Ok(ControlMessage::RequestError(_)) if guard && tries < 60 => {
+                match ControlStreamHandler::subscribe(&conn, sub.clone()).await {
+                  Ok((rs, ok)) => return Ok((ok.track_alias, rs)),
+                  Err(SubscribeError::Refused(ControlMessage::RequestError(_))) if guard && tries < 60 => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                   }
-                  other => anyhow::bail!("SUBSCRIBE {}: {:?}", name, other),
+                  Err(e) => anyhow::bail!("SUBSCRIBE {}: {}", name, e),
                 }
               }
             }

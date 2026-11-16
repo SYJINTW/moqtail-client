@@ -107,26 +107,14 @@ pub(super) async fn subscribe_track(
     ],
   );
 
-  // A request opens its own bidi stream, beginning with SUBSCRIBE; the response
-  // comes back on the same stream.
-  let (send, recv) = connection.open_bi().await?;
-  let mut request_stream = ControlStreamHandler::new(send, recv);
-  request_stream
-    .send(&ControlMessage::Subscribe(Box::new(subscribe)))
+  let (request_stream, ok) = ControlStreamHandler::subscribe(&connection, subscribe)
     .await
-    .map_err(|e| anyhow::anyhow!("Failed to send SUBSCRIBE: {:?}", e))?;
-
-  match request_stream.next_message().await {
-    Ok(ControlMessage::SubscribeOk(m)) => {
-      info!(
-        "Subscribed: track={} track_alias={}",
-        track_name, m.track_alias
-      );
-      Ok((m.track_alias, request_stream))
-    }
-    Ok(m) => anyhow::bail!("Expected SubscribeOk for {}, got {:?}", track_name, m),
-    Err(e) => anyhow::bail!("Failed waiting for SubscribeOk for {}: {:?}", track_name, e),
-  }
+    .map_err(|e| anyhow::anyhow!("SUBSCRIBE {}: {}", track_name, e))?;
+  info!(
+    "Subscribed: track={} track_alias={}",
+    track_name, ok.track_alias
+  );
+  Ok((ok.track_alias, request_stream))
 }
 
 /// Fetch one track's full data via a standalone FETCH on its own bidirectional

@@ -116,16 +116,26 @@ impl MOQTClient {
     client_setup: Arc<Setup>,
     closed: Arc<std::sync::atomic::AtomicBool>,
   ) -> Self {
+    Self::with_send_log(connection_id, connection, client_setup, closed, crate::server::config::AppConfig::load().send_log.clone())
+  }
+
+  /// `new` with the `--send-log` path given, so a test builds a client without parsing the command line.
+  pub(crate) fn with_send_log(
+    connection_id: usize,
+    connection: Arc<TransportConnection>,
+    client_setup: Arc<Setup>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    send_log: Option<String>,
+  ) -> Self {
     let mut send_streams = Vec::with_capacity(SEND_STREAM_PARTITION_COUNT);
     for _ in 0..SEND_STREAM_PARTITION_COUNT {
       send_streams.push(Arc::new(RwLock::new(HashMap::new())));
     }
 
-    let cfg = crate::server::config::AppConfig::load();
     let stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>> = Default::default();
     let stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>> = Default::default();
-    if let Some(path) = &cfg.send_log {
-      spawn_send_log(path.clone(), connection_id, stream_log.clone(), stream_priorities.clone(), closed);
+    if let Some(path) = send_log {
+      spawn_send_log(path, connection_id, stream_log.clone(), stream_priorities.clone(), closed);
     }
 
     MOQTClient {
@@ -388,7 +398,7 @@ impl MOQTClient {
     }
   }
 
-  // Just remove the stream from the stream_map
+  // Remove the stream from the stream map, with its priority and send-log rows
   // The caller finishes the stream and calls this to remove it from the map
   pub async fn remove_stream_by_stream_id(
     &self,
@@ -397,6 +407,7 @@ impl MOQTClient {
     let send_stream_map = self.get_stream_map(stream_id);
     let mut send_streams = send_stream_map.write().await;
     self.stream_priorities.lock().unwrap().remove(stream_id.get_stream_id().as_str());
+    self.stream_log.lock().unwrap().remove(stream_id.get_stream_id().as_str());
     send_streams.remove(stream_id.get_stream_id().as_str())
   }
 
@@ -548,6 +559,7 @@ mod tests {
       group_id: None,
       subgroup_id: None,
       fetch_request_id: Some(fetch_request_id),
+      subscriber_request_id: None,
     }
   }
 
@@ -563,6 +575,7 @@ mod tests {
       group_id,
       subgroup_id,
       fetch_request_id: None,
+      subscriber_request_id: None,
     }
   }
 

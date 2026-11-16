@@ -163,14 +163,10 @@ impl ServerRanked {
         MessageParameter::new_forward(true),
       ],
     );
-    let (send, recv) = conn.open_bi().await?;
-    let mut delivery_request = ControlStreamHandler::new(send, recv);
     let t_subscribe = Instant::now();
-    delivery_request.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
-    match delivery_request.next_message().await {
-      Ok(ControlMessage::SubscribeOk(m)) => info!("[view] edge/{} subscribed (track_alias={})", sid, m.track_alias),
-      other => anyhow::bail!("SUBSCRIBE edge/{}: {:?}", sid, other),
-    }
+    let (delivery_request, ok) =
+      ControlStreamHandler::subscribe(&conn, sub).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE edge/{}: {}", sid, e))?;
+    info!("[view] edge/{} subscribed (track_alias={})", sid, ok.track_alias);
     Ok(Self { sid, offsets, tiling, quality, t_subscribe, pose_alias: Some(alias_rx), pose_task: None, _delivery_request: delivery_request })
   }
 }

@@ -805,8 +805,7 @@ impl Session {
     // Remove client from all remaining tracks (as a subscriber)
     let tracks: Vec<_> = track_manager_cleanup.tracks.read().await.values().cloned().collect();
     for track_lock in tracks {
-      let track = track_lock.read().await;
-      track.remove_subscription(context.connection_id).await;
+      track_manager_cleanup.leave_track(&track_lock, context.connection_id, None).await;
     }
 
     info!(

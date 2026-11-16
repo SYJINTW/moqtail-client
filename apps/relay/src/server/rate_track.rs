@@ -8,6 +8,7 @@
 //! A client asks for its own connection's rate with `rate/self.<id>` (`<id>` unique per client, so the track is its own):
 //! the LTS-like client budgets its whole-tile requests with it.
 use crate::server::client::MOQTClient;
+use crate::server::message_handlers::subscribe_handler::{join_track, refuse_duplicate};
 use crate::server::rate_probe;
 use crate::server::session_context::{PendingRequest, SessionContext};
 use crate::server::stream_id::StreamId;
@@ -90,22 +91,13 @@ pub async fn serve(
   };
 
   let full_track_name = sub.get_full_track_name();
-  let (track_arc, is_creator) = context
-    .track_manager
-    .get_or_create_track(&full_track_name, |id| {
-      Track::new(id, full_track_name.clone(), context.server_config, TrackStatus::Confirmed { subscribe_parameters: vec![] })
-    })
-    .await;
-  let alias = {
-    let track = track_arc.read().await;
-    match track.add_subscription(client.clone(), sub.clone(), false).await {
-      Ok(subscription) => {
-        client.subscriptions.add_subscription(full_track_name.clone(), Arc::downgrade(&subscription)).await;
-      }
-      Err(_) => warn!("[rate] rate/{}: subscribed twice", sid),
-    }
-    track.relay_track_id
+  let status = TrackStatus::Confirmed { subscribe_parameters: vec![] };
+  let Ok((track_arc, is_creator)) = join_track(&full_track_name, &sub, &client, &context, false, status).await else {
+    warn!("[rate] rate/{}: subscribed twice", sid);
+    refuse_duplicate(stream_handler).await;
+    return Ok(());
   };
+  let alias = track_arc.read().await.relay_track_id;
   stream_handler
     .send_impl(&SubscribeOk::new(alias, vec![], vec![]))
     .await?;
@@ -161,5 +153,5 @@ async fn sample(
     object_id += 1;
   }
   let _ = track_arc.read().await.stream_closed(&stream_id).await;
-  context.track_manager.remove_track(&full_track_name).await;
+  context.track_manager.remove_track_if_current(&full_track_name, &track_arc).await;
 }

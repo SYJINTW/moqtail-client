@@ -27,6 +27,9 @@ pub struct StreamId {
   pub group_id: Option<u64>,
   pub subgroup_id: Option<u64>,
   pub fetch_request_id: Option<u64>,
+  /// The subscription request a subgroup stream is sent for: a connection's old and new subscription of one track
+  /// open the same group and subgroup, and must not share a send stream.
+  pub subscriber_request_id: Option<u64>,
 }
 
 impl StreamId {
@@ -43,7 +46,15 @@ impl StreamId {
       group_id,
       subgroup_id,
       fetch_request_id,
+      subscriber_request_id: None,
     }
+  }
+
+  pub fn scoped_to(mut self, request_id: u64) -> Self {
+    if self.stream_type == StreamType::Subgroup {
+      self.subscriber_request_id = Some(request_id);
+    }
+    self
   }
 
   pub fn new_fetch(relay_track_id: u64, fetch_request_id: u64) -> Self {
@@ -81,13 +92,36 @@ impl fmt::Display for StreamId {
         self.fetch_request_id.unwrap_or(0),
       ),
 
-      StreamType::Subgroup => write!(
-        f,
-        "subgroup_{}_{}_{}",
-        self.relay_track_id,
-        self.group_id.unwrap(),
-        self.subgroup_id.unwrap_or(0),
-      ),
+      StreamType::Subgroup => {
+        write!(
+          f,
+          "subgroup_{}_{}_{}",
+          self.relay_track_id,
+          self.group_id.unwrap(),
+          self.subgroup_id.unwrap_or(0),
+        )?;
+        match self.subscriber_request_id {
+          Some(request_id) => write!(f, "_r{request_id}"),
+          None => Ok(()),
+        }
+      }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn subgroup_streams_of_two_requests_have_different_keys() {
+    let id = StreamId::new_subgroup(5, 3, Some(0));
+    assert_ne!(id.clone().scoped_to(1).get_stream_id(), id.scoped_to(2).get_stream_id());
+  }
+
+  #[test]
+  fn fetch_streams_are_not_scoped() {
+    let id = StreamId::new_fetch(5, 9);
+    assert_eq!(id.clone().scoped_to(1), id);
   }
 }

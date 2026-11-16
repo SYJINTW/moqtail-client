@@ -17,7 +17,7 @@ use crate::server::config::AppConfig;
 use crate::server::object_logger::ObjectLogger;
 use crate::server::stream_id::StreamId;
 use crate::server::subscription::Subscription;
-use crate::server::subscription_manager::SubscriptionManager;
+use crate::server::subscription_manager::{AddRefused, RetiredSubscription, SubscriptionManager};
 use crate::server::utils;
 use crate::server::{client::MOQTClient, subscription::SubscriptionOrigin};
 use anyhow::Result;
@@ -262,34 +262,27 @@ impl Track {
     subscriber: Arc<MOQTClient>,
     origin_message: impl Into<SubscriptionOrigin>,
     is_switch: bool,
-  ) -> Result<Arc<RwLock<Subscription>>, anyhow::Error> {
+  ) -> Result<Arc<RwLock<Subscription>>, AddRefused> {
     let origin_enum = origin_message.into();
-    // Check if subscription already exists
-    if let Some(sub_guard) = self
-      .subscription_manager
-      .get_subscription(subscriber.connection_id)
-      .await
+    // A switch keeps the subscription it switches from; any other SUBSCRIBE of a track the connection already
+    // has replaces the old request's subscription (the viewer gave it up and asked again)
+    if is_switch
+      && let Some(sub_guard) = self
+        .subscription_manager
+        .get_subscription(subscriber.connection_id)
+        .await
     {
-      if !is_switch {
-        error!(
-          "Subscriber with connection_id: {} already exists in relay_track_id={}",
-          subscriber.connection_id, self.relay_track_id
-        );
-      } else {
-        info!(
-          "Subscriber with connection_id: {} already exists in relay_track_id={} (switch subscription)",
-          subscriber.connection_id, self.relay_track_id
-        );
-        // inform the existing subscription about the switch
-        let sub = sub_guard.read().await;
-        sub.notify_switch().await;
-      }
-      return Err(anyhow::anyhow!(
-        "A subscription already exists for this subscriber"
-      ));
+      info!(
+        "Subscriber with connection_id: {} already exists in relay_track_id={} (switch subscription)",
+        subscriber.connection_id, self.relay_track_id
+      );
+      // inform the existing subscription about the switch
+      let sub = sub_guard.read().await;
+      sub.notify_switch().await;
+      return Err(AddRefused::SwitchKept);
     }
 
-    let subscription = {
+    let (subscription, replaced) = {
       let _ingest = self.ingest_lock.lock().await;
       self
         .subscription_manager
@@ -302,6 +295,10 @@ impl Track {
         )
         .await?
     };
+    // the old one's last write may be in flight: its reset waits for it, the joiner must not
+    if let Some(old) = replaced {
+      tokio::spawn(old.cancel());
+    }
 
     if is_switch {
       subscription.read().await.notify_switch().await;
@@ -319,11 +316,19 @@ impl Track {
       .await
   }
 
-  pub async fn remove_subscription(&self, subscriber_id: usize) {
-    self
-      .subscription_manager
-      .remove_subscription(subscriber_id)
-      .await
+  /// See `SubscriptionManager::remove_subscription`. A track its publisher pushes (PUBLISH: it has publishers, and
+  /// the relay holds no upstream subscription of its own) is not closed by its last subscriber leaving.
+  pub async fn remove_subscription(&self, subscriber_id: usize, request_id: Option<u64>) -> (Option<RetiredSubscription>, bool) {
+    let pushed = self.upstream_cancel.lock().await.is_none() && self.has_publishers().await;
+    self.subscription_manager.remove_subscription(subscriber_id, request_id, !pushed).await
+  }
+
+  pub async fn get_subscription_of(&self, subscriber_id: usize, request_id: u64) -> Option<Arc<RwLock<Subscription>>> {
+    self.subscription_manager.get_subscription_of(subscriber_id, request_id).await
+  }
+
+  pub async fn is_closed(&self) -> bool {
+    self.subscription_manager.is_closed().await
   }
 
   pub async fn subscriber_count(&self) -> usize {
@@ -543,3 +548,50 @@ impl Track {
 }
 
 // TODO: Test
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::server::config::tests::test_config;
+  use moqtail::model::common::tuple::{Tuple, TupleField};
+  use moqtail::model::control::{setup::Setup, subscribe::Subscribe};
+  use moqtail::transport::connection::TransportConnection;
+  use wtransport::{ClientConfig, Endpoint, Identity, ServerConfig};
+
+  /// A viewer's client on a real loopback connection (a `Subscription` needs one). The endpoints and the dialing
+  /// side are returned to keep the connection open for the test body.
+  async fn loopback_client() -> (Arc<MOQTClient>, impl Sized) {
+    let identity = Identity::self_signed(["localhost"]).unwrap();
+    let hash = identity.certificate_chain().as_slice()[0].hash();
+    let server = Endpoint::server(ServerConfig::builder().with_bind_default(0).with_identity(identity).build()).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let dialer =
+      Endpoint::client(ClientConfig::builder().with_bind_default().with_server_certificate_hashes([hash]).build()).unwrap();
+    let (accepted, dialed) = tokio::join!(
+      async { server.accept().await.await.unwrap().accept().await.unwrap() },
+      async { dialer.connect(format!("https://localhost:{port}")).await.unwrap() },
+    );
+    let connection = Arc::new(TransportConnection::WebTransport(accepted));
+    let client = MOQTClient::with_send_log(1, connection, Arc::new(Setup::new(vec![])), Default::default(), None);
+    (Arc::new(client), (server, dialer, dialed))
+  }
+
+  fn subscribe(request_id: u64) -> Subscribe {
+    Subscribe::new(request_id, Tuple::from_utf8_path("ns"), TupleField::from_utf8("tile"), vec![])
+  }
+
+  /// The viewer's buffer evicted the track (request 1) and asked for it again (request 2); the cancel of request 1
+  /// reaches the relay after the new SUBSCRIBE. It must leave request 2's subscription in place.
+  #[tokio::test]
+  async fn stale_cancel_keeps_the_new_subscription() {
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    let track = Track::new(1, FullTrackName::try_new("ns", "tile").unwrap(), config, TrackStatus::Pending);
+    let (client, _connection_open) = loopback_client().await;
+
+    track.add_subscription(client.clone(), subscribe(1), false).await.unwrap();
+    let _ = track.add_subscription(client.clone(), subscribe(2), false).await;
+    track.remove_subscription(client.connection_id, Some(1)).await;
+
+    assert_eq!(track.subscriber_count().await, 1, "after the cancel of the old request 1 the viewer has no subscription left (request 2 lost)");
+  }
+}

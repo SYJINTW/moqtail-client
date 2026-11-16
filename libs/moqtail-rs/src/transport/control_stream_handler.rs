@@ -19,7 +19,9 @@ use tracing::{debug, error, info, warn};
 use crate::model::control::control_message::{ControlMessage, ControlMessageTrait};
 use crate::model::control::setup::Setup;
 use crate::model::error::{ParseError, TerminationCode};
-use crate::transport::connection::{TransportReadError, TransportRecvStream, TransportSendStream};
+use crate::model::control::subscribe::Subscribe;
+use crate::model::control::subscribe_ok::SubscribeOk;
+use crate::transport::connection::{TransportConnection, TransportReadError, TransportRecvStream, TransportSendStream};
 
 const CONTROL_MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,7 +50,40 @@ pub struct ControlStreamHandler {
   peer_id: Option<usize>,
 }
 
+/// Why `ControlStreamHandler::subscribe` did not end in a SubscribeOk.
+#[derive(Debug)]
+pub enum SubscribeError {
+  /// The request stream could not be opened, written or read.
+  Transport(String),
+  /// The peer answered with something else (a RequestError when it refuses).
+  Refused(ControlMessage),
+}
+
+impl std::fmt::Display for SubscribeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Transport(e) => write!(f, "{e}"),
+      Self::Refused(reply) => write!(f, "refused: {reply:?}"),
+    }
+  }
+}
+
+impl std::error::Error for SubscribeError {}
+
 impl ControlStreamHandler {
+  /// SUBSCRIBE on a new request stream of `conn` (MoQT: one request per bidirectional stream): the stream, which lives as
+  /// long as the subscription, and the SubscribeOk read from it.
+  pub async fn subscribe(conn: &TransportConnection, sub: Subscribe) -> Result<(Self, SubscribeOk), SubscribeError> {
+    use SubscribeError::Transport;
+    let (send, recv) = conn.open_bi().await.map_err(|e| Transport(format!("open request stream: {e:?}")))?;
+    let mut rs = Self::new(send, recv);
+    rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| Transport(format!("send: {e:?}")))?;
+    match rs.next_message().await.map_err(|e| Transport(format!("reply: {e:?}")))? {
+      ControlMessage::SubscribeOk(ok) => Ok((rs, *ok)),
+      other => Err(SubscribeError::Refused(other)),
+    }
+  }
+
   pub fn new(send: TransportSendStream, recv: TransportRecvStream) -> Self {
     Self {
       send,

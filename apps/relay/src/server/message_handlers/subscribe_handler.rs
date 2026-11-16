@@ -16,6 +16,7 @@ use crate::server::client::MOQTClient;
 use crate::server::client::switch_context::SwitchStatus;
 use crate::server::session::Session;
 use crate::server::session_context::{PendingRequest, SessionContext};
+use crate::server::subscription_manager::AddRefused;
 use crate::server::track::{Track, TrackStatus};
 use core::result::Result;
 use moqtail::model::common::location::Location;
@@ -24,6 +25,7 @@ use moqtail::model::control::publish_done::PublishDone;
 use moqtail::model::control::request_error::RequestError;
 use moqtail::model::control::request_ok::RequestOk;
 use moqtail::model::control::subscribe::Subscribe;
+use moqtail::model::data::full_track_name::FullTrackName;
 use moqtail::model::error::RequestErrorCode;
 use moqtail::model::error::StreamResetCode;
 use moqtail::model::error::TerminationCode;
@@ -37,36 +39,84 @@ use moqtail::model::{
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::SubscribeRequest;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{RwLock, oneshot};
 use tracing::{debug, error, info, warn};
 
-async fn add_subscription(
-  subscribe: Subscribe,
-  track: &Track,
-  subscriber: Arc<MOQTClient>,
+/// Joins the viewer to the track of `full_track_name`, creating it if needed. Returns the track and whether this call
+/// created it. A track closed by the removal of its last subscription (`AddRefused::Closed`) is removed if still
+/// mapped and the lookup repeated: each iteration removes that closed track or finds a newer one, so the loop ends. A
+/// switch whose old subscription stays is a join; the other refusal (`SameRequest`) is returned, the caller answers
+/// with RequestError.
+pub(crate) async fn join_track(
+  full_track_name: &FullTrackName,
+  sub: &Subscribe,
+  client: &Arc<MOQTClient>,
+  context: &Arc<SessionContext>,
   is_switch: bool,
-) -> bool {
-  match track
-    .add_subscription(subscriber.clone(), subscribe, is_switch)
-    .await
-  {
-    Ok(subscription) => {
-      subscriber
-        .subscriptions
-        .add_subscription(track.full_track_name.clone(), Arc::downgrade(&subscription))
-        .await;
-      true
+  initial_status: TrackStatus,
+) -> Result<(Arc<RwLock<Track>>, bool), AddRefused> {
+  loop {
+    let (track_arc, is_creator) = context
+      .track_manager
+      .get_or_create_track(full_track_name, |relay_track_id| {
+        Track::new(relay_track_id, full_track_name.clone(), context.server_config, initial_status.clone())
+      })
+      .await;
+    // a closed track is not refilled
+    let added = if !is_creator && track_arc.read().await.is_closed().await {
+      Err(AddRefused::Closed)
+    } else {
+      if !is_creator {
+        refill_cache_gaps(client, context, &track_arc, sub).await;
+      }
+      let track = track_arc.read().await;
+      match track.add_subscription(client.clone(), sub.clone(), is_switch).await {
+        Ok(subscription) => {
+          client.subscriptions.add_subscription(full_track_name.clone(), Arc::downgrade(&subscription)).await;
+          Ok(())
+        }
+        Err(AddRefused::SwitchKept) => Ok(()),
+        Err(refused) => Err(refused),
+      }
+    };
+    match added {
+      Ok(()) => return Ok((track_arc, is_creator)),
+      Err(AddRefused::Closed) => {
+        context.track_manager.remove_track_if_current(full_track_name, &track_arc).await;
+      }
+      Err(refused) => return Err(refused),
     }
-    Err(_) => false, // error already logged in add_subscription and it means that subscription already exists
+  }
+}
+
+/// The answer to a SUBSCRIBE that `join_track` refused.
+pub(crate) async fn refuse_duplicate(stream_handler: &mut ControlStreamHandler) {
+  let reason = ReasonPhrase::try_new("Duplicate subscription".to_string()).unwrap();
+  let _ = stream_handler.send_impl(&RequestError::new(RequestErrorCode::DuplicateSubscription, 0, reason)).await;
+}
+
+/// A request's subscription leaves its track (`TrackManager::leave_track`) and the viewer's own subscription map.
+async fn leave_track_and_client_map(
+  client: &MOQTClient,
+  context: &SessionContext,
+  track_arc: &Arc<RwLock<Track>>,
+  full_track_name: &FullTrackName,
+  request_id: Option<u64>,
+) {
+  if let Some(subscription) = context.track_manager.leave_track(track_arc, client.connection_id, request_id).await {
+    client.subscriptions.remove_subscription(full_track_name, &Arc::downgrade(&subscription)).await;
   }
 }
 
 /// Forward a SUBSCRIBE to the upstream publisher on its own bidirectional request
 /// stream, then read the response (and follow-ups) on that stream and dispatch
-/// them so the result fans out to the downstream subscribers.
+/// them so the result fans out to the downstream subscribers. Not `ControlStreamHandler::subscribe`: the upstream
+/// cancel is registered before the reply arrives, so the last viewer leaving during a slow upstream SUBSCRIBE
+/// cancels it at once.
 async fn forward_subscribe_upstream(
   publisher: Arc<MOQTClient>,
   new_sub: Subscribe,
+  track_arc: Arc<RwLock<Track>>,
   context: Arc<SessionContext>,
 ) {
   let (send, recv) = match publisher.connection.open_bi().await {
@@ -92,8 +142,11 @@ async fn forward_subscribe_upstream(
   // Register a cancel signal on the track so the last downstream unsubscribe
   // resets this upstream stream and the publisher observes CANCELLED.
   let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-  if let Some(track) = context.track_manager.get_track(&full_track_name).await {
-    *track.read().await.upstream_cancel.lock().await = Some(cancel_tx);
+  *track_arc.read().await.upstream_cancel.lock().await = Some(cancel_tx);
+  // The last subscriber may have left before the signal was registered
+  if track_arc.read().await.is_closed().await {
+    upstream.reset_and_stop(StreamResetCode::Cancelled.to_u64());
+    return;
   }
 
   loop {
@@ -113,7 +166,7 @@ async fn forward_subscribe_upstream(
         match msg {
           Ok(ControlMessage::SubscribeOk(m)) => {
             if let Err(e) =
-              handle_subscribe_ok_message(publisher.clone(), relay_request_id, *m, context.clone())
+              handle_subscribe_ok_message(publisher.clone(), relay_request_id, *m, &track_arc, context.clone())
                 .await
             {
               error!("Error handling upstream SubscribeOk: {:?}", e);
@@ -121,7 +174,7 @@ async fn forward_subscribe_upstream(
             }
           }
           Ok(ControlMessage::RequestError(m)) => {
-            let _ = handle_subscribe_error_message(relay_request_id, *m, context.clone()).await;
+            let _ = handle_subscribe_error_message(relay_request_id, *m, &track_arc, context.clone()).await;
             return;
           }
           Ok(ControlMessage::PublishDone(m)) => {
@@ -134,12 +187,11 @@ async fn forward_subscribe_upstream(
               m.status_code,
               m.reason_phrase.as_str()
             );
-            if let Some(track) = context.track_manager.get_track(&full_track_name).await
-              && let Err(e) = track
-                .read()
-                .await
-                .notify_publish_done(m.status_code, m.reason_phrase.as_str().to_string())
-                .await
+            if let Err(e) = track_arc
+              .read()
+              .await
+              .notify_publish_done(m.status_code, m.reason_phrase.as_str().to_string())
+              .await
             {
               error!("Failed to relay upstream PUBLISH_DONE downstream: {:?}", e);
             }
@@ -147,13 +199,13 @@ async fn forward_subscribe_upstream(
           }
           Ok(other) => {
             warn!("Unexpected {:?} on upstream subscribe stream", other.get_type());
-            let _ = handle_subscribe_error_message(relay_request_id, RequestError::new(RequestErrorCode::InternalError, 0, ReasonPhrase::try_new("Unexpected message on upstream subscription stream".to_string()).unwrap()), context.clone()).await;
+            let _ = handle_subscribe_error_message(relay_request_id, RequestError::new(RequestErrorCode::InternalError, 0, ReasonPhrase::try_new("Unexpected message on upstream subscription stream".to_string()).unwrap()), &track_arc, context.clone()).await;
             return;
           }
           Err(code) => {
             warn!("Upstream subscribe stream closed with error; resetting: {:?}", code);
             // TODO: is this the right error code to send downstream?
-            let _ = handle_subscribe_error_message(relay_request_id, RequestError::new(RequestErrorCode::InternalError, 0, ReasonPhrase::try_new("Upstream subscription failed".to_string()).unwrap()), context.clone()).await;
+            let _ = handle_subscribe_error_message(relay_request_id, RequestError::new(RequestErrorCode::InternalError, 0, ReasonPhrase::try_new("Upstream subscription failed".to_string()).unwrap()), &track_arc, context.clone()).await;
             return;
           }
         }
@@ -355,25 +407,15 @@ async fn handle_subscribe_message(
   let original_request_id = sub.request_id;
 
   // Atomic get-or-create: first subscriber creates, subsequent ones find existing
-  let (track_arc, is_creator) = context
-    .track_manager
-    .get_or_create_track(&full_track_name, |relay_track_id| {
-      Track::new(
-        relay_track_id,
-        full_track_name.clone(),
-        context.server_config,
-        TrackStatus::Pending,
-      )
-    })
-    .await;
-
-  if !is_creator {
-    refill_cache_gaps(&client, &context, &track_arc, &sub).await;
-  }
-
+  let (track_arc, is_creator) = match join_track(&full_track_name, &sub, &client, &context, is_switch, TrackStatus::Pending).await {
+    Ok(joined) => joined,
+    Err(refused) => {
+      warn!("SUBSCRIBE of {:?} refused: {:?}", full_track_name, refused);
+      refuse_duplicate(stream_handler).await;
+      return Ok(());
+    }
+  };
   let track = track_arc.read().await;
-
-  add_subscription(sub.clone(), &track, client.clone(), is_switch).await;
 
   let res: Result<(), TerminationCode> = if is_creator {
     // First subscriber for this track: forward Subscribe to publisher
@@ -415,15 +457,15 @@ async fn handle_subscribe_message(
     // the response there, per the request-stream model.
     let publisher_fwd = publisher.clone();
     let context_fwd = context.clone();
+    let track_fwd = track_arc.clone();
     tokio::spawn(async move {
-      forward_subscribe_upstream(publisher_fwd, new_sub, context_fwd).await;
+      forward_subscribe_upstream(publisher_fwd, new_sub, track_fwd, context_fwd).await;
     });
 
     // Do NOT send SubscribeOk yet -- wait for publisher confirmation
     Ok(())
   } else {
     // Subsequent subscriber: track already exists
-    let track = track_arc.read().await;
     let status = track.get_status().await;
     
     info!(
@@ -499,6 +541,9 @@ async fn handle_subscribe_message(
     );
   } else {
     error!("error in adding subscription: {:?}", res);
+    // the session is closing: the subscription added above must not outlive it
+    drop(track);
+    leave_track_and_client_map(&client, &context, &track_arc, &full_track_name, Some(original_request_id)).await;
   }
   res
 }
@@ -509,6 +554,8 @@ async fn handle_subscribe_ok_message(
   // The relay request id we sent upstream; this stream identifies the request.
   request_id: u64,
   msg: moqtail::model::control::subscribe_ok::SubscribeOk,
+  // The track this request was forwarded for: a delayed answer must not hit a newer track of the same name.
+  track_arc: &Arc<RwLock<Track>>,
   context: Arc<SessionContext>,
 ) -> Result<(), TerminationCode> {
   info!("received SubscribeOk message: {:?}", msg);
@@ -545,22 +592,16 @@ async fn handle_subscribe_ok_message(
     let reason = ReasonPhrase::try_new("Unsupported mandatory track property".to_string())
       .map_err(|_| TerminationCode::InternalError)?;
     let err = RequestError::new(RequestErrorCode::UnsupportedExtension, 0, reason);
-    return handle_subscribe_error_message(request_id, err, context).await;
+    return handle_subscribe_error_message(request_id, err, track_arc, context).await;
   }
 
   let full_track_name = sub_request.original_subscribe_request.get_full_track_name();
 
-  // The track must already exist (pre-created in Subscribe handler)
-  let track_arc = match context.track_manager.get_track(&full_track_name).await {
-    Some(t) => t,
-    None => {
-      error!(
-        "Track not found for SubscribeOk, this should not happen: {:?}",
-        &full_track_name
-      );
-      return Ok(());
-    }
-  };
+  // The track was closed (its last subscriber left) while the request was in flight
+  if track_arc.read().await.is_closed().await {
+    info!("SubscribeOk for a closed track {:?}: dropped", &full_track_name);
+    return Ok(());
+  }
 
   // Confirm the track with publisher's metadata; capture relay_track_id for SubscribeOk messages
   let relay_track_id = {
@@ -699,48 +740,16 @@ pub(crate) async fn cancel_subscription(
   }; // read lock dropped here
 
   // remove the subscription from the track
-  let track_option = context.track_manager.get_track(&full_track_name).await;
-
-  if let Some(track_lock) = track_option {
-    let is_last_subscriber = {
-      let track = track_lock.read().await;
-      track.remove_subscription(context.connection_id).await;
-      // When the last subscriber goes away, reset the upstream subscribe stream so
-      // the publisher observes the cancellation.
-      if track.subscriber_count().await == 0 {
-        if let Some(cancel) = track.upstream_cancel.lock().await.take() {
-          let _ = cancel.send(());
-        }
-        true
-      } else {
-        false
-      }
-    }; // track read lock dropped here
-
-    // With the last subscriber gone the upstream subscription has been cancelled,
-    // so the cached track is stale (its status stays Confirmed and its
-    // largest_location keeps the old value). Remove it, so the next SUBSCRIBE for
-    // this track is treated as a fresh subscription and re-forwarded upstream to
-    // the publisher instead of being answered from the stale cache.
-    if is_last_subscriber {
-      context.track_manager.remove_track(&full_track_name).await;
-      info!(
-        "Removed track {:?} after last subscriber left; next SUBSCRIBE will re-subscribe upstream",
-        full_track_name
-      );
+  match context.track_manager.get_track(&full_track_name).await {
+    Some(track_lock) => {
+      // Only this request's own subscription: a newer SUBSCRIBE of the same track by this connection replaced it.
+      leave_track_and_client_map(&client, context, &track_lock, &full_track_name, Some(request_id)).await;
     }
-  } else {
-    warn!(
-      "Subscription cancel: Track {:?} already removed.",
-      full_track_name
-    );
+    None => {
+      warn!("Subscription cancel: Track {:?} already removed.", full_track_name);
+      client.subscriptions.remove_if_dropped(&full_track_name).await;
+    }
   }
-
-  // remove the subscription from the client
-  client
-    .subscriptions
-    .remove_subscription(&full_track_name)
-    .await;
 
   // Remove the request from the client's request map so it doesn't leak
   {
@@ -808,15 +817,10 @@ pub async fn handle_request_update(
   // Apply the update, releasing the track/sub read locks before responding or
   // terminating so termination can take the track write lock.
   let update_result = {
-    let subscription = track_arc.read().await.get_subscription(client.connection_id).await;
+    // The connection's subscription of this track may already belong to a newer request
+    let subscription = track_arc.read().await.get_subscription_of(client.connection_id, existing_req_id).await;
     match subscription {
-      Some(subscription) => Some(
-        subscription
-          .read()
-          .await
-          .update_subscription(update_msg)
-          .await,
-      ),
+      Some(subscription) => Some(subscription.read().await.update_subscription(update_msg).await),
       None => None,
     }
   };
@@ -845,12 +849,7 @@ pub async fn handle_request_update(
       let _ = stream_handler.send_impl(&err_msg).await;
 
       // A failed update terminates the subscription with PUBLISH_DONE(UPDATE_FAILED).
-      let stream_count = match track_arc
-        .read()
-        .await
-        .get_subscription(client.connection_id)
-        .await
-      {
+      let stream_count = match track_arc.read().await.get_subscription_of(client.connection_id, existing_req_id).await {
         Some(sub) => sub.read().await.opened_stream_count(),
         None => 0,
       };
@@ -862,15 +861,7 @@ pub async fn handle_request_update(
       );
       let _ = stream_handler.send_impl(&done).await;
 
-      track_arc
-        .write()
-        .await
-        .remove_subscription(client.connection_id)
-        .await;
-      client
-        .subscriptions
-        .remove_subscription(&full_track_name)
-        .await;
+      leave_track_and_client_map(&client, &context, &track_arc, &full_track_name, Some(existing_req_id)).await;
     }
     None => {
       warn!(
@@ -893,6 +884,7 @@ async fn handle_subscribe_error_message(
   // The relay request id we sent upstream; this stream identifies the request.
   request_id: u64,
   subscribe_error_message: RequestError,
+  track_arc: &Arc<RwLock<Track>>,
   context: Arc<SessionContext>,
 ) -> Result<(), TerminationCode> {
   info!(
@@ -919,14 +911,11 @@ async fn handle_subscribe_error_message(
 
   let full_track_name = sub_request.original_subscribe_request.get_full_track_name();
 
-  // Mark track as Rejected (if it exists)
-  let track_arc = context.track_manager.get_track(&full_track_name).await;
-  if let Some(track_arc) = &track_arc {
-    let track = track_arc.read().await;
-    track
-      .reject(msg.error_code, msg.reason_phrase.clone())
-      .await;
-  }
+  track_arc
+    .read()
+    .await
+    .reject(msg.error_code, msg.reason_phrase.clone())
+    .await;
 
   // Send RequestError to the FIRST subscriber (the creator)
   {
@@ -950,7 +939,7 @@ async fn handle_subscribe_error_message(
   }
 
   // Send RequestError to ALL pending subscribers
-  if let Some(track_arc) = &track_arc {
+  {
     let track = track_arc.read().await;
     let pending = {
       let mut pending = track.pending_subscribers.write().await;
@@ -978,11 +967,8 @@ async fn handle_subscribe_error_message(
     }
   }
 
-  // Remove the pre-created track from TrackManager
-  if track_arc.is_some() {
-    let mut tracks = context.track_manager.tracks.write().await;
-    tracks.remove(&full_track_name);
-  }
+  // Remove the pre-created track from TrackManager (if it is still the one mapped)
+  context.track_manager.remove_track_if_current(&full_track_name, track_arc).await;
 
   Ok(())
 }
