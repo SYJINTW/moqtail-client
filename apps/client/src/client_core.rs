@@ -187,7 +187,7 @@ pub trait Decoder: Send + Sync {
 
 #[allow(async_fn_in_trait)]
 pub trait DeliveryPolicy {
-  /// Keys of `client.json` the policy adds (None: no `client.json`, as for the server-ranked methods).
+  /// Keys of `client.json` the policy adds to the core's (None: the core's only, as for the server-ranked methods).
   fn client_json(&self) -> Option<serde_json::Value> {
     None
   }
@@ -411,15 +411,23 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     if policy.link_rate() { Some(subscribe_link_rate(&moq.connection, &link_rate, &cfg.out_dir).await?) } else { None };
   let t0 = Instant::now();
   let t0_epoch_ms = moqtail::log::epoch_ms();
-  if let Some(mut j) = policy.client_json() {
+  {
+    // every client: a relay port serves one viewer per replay, and the checks tell its connections apart by local_port
     use clap::ValueEnum;
+    let mut j = policy.client_json().unwrap_or_else(|| serde_json::json!({}));
     j["buffer_mb"] = cfg.buffer_mb.into();
     j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
     j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
     j["guard"] = cfg.guard.into();
     j["t0_epoch_ms"] = t0_epoch_ms.into();
     j["local_port"] = moq.local_port.into();
-    std::fs::write(format!("{}/client.json", cfg.out_dir), j.to_string())?;
+    // off the runtime thread: the run disk is often saturated, and the receive loop starts right after (readers wait for the file)
+    let path = format!("{}/client.json", cfg.out_dir);
+    tokio::task::spawn_blocking(move || {
+      if let Err(e) = std::fs::write(&path, j.to_string()) {
+        tracing::error!("{path}: {e}");
+      }
+    });
   }
   let received = Arc::new(AtomicU64::new(0));
   let decoder = policy.decoder();
