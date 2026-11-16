@@ -222,17 +222,16 @@ fn same_folder(dir: &str, catalog: &str) -> bool {
 }
 
 /// The tile quality model scores the same tiles the delivery catalog names: min and max corners equal, tile for tile.
-pub fn ensure_same_tile_boxes(delivery_catalog: &str, quality_catalog: &str) -> Result<()> {
-  let corners = |path: &str| -> Result<(serde_json::Value, serde_json::Value)> {
-    let cat: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json::Value) -> Result<()> {
+  let corners = |cat: &serde_json::Value, which: &str| -> Result<(serde_json::Value, serde_json::Value)> {
     match (cat.get("tile_min_corners"), cat.get("tile_max_corners")) {
       (Some(a), Some(b)) => Ok((a.clone(), b.clone())),
-      _ => anyhow::bail!("{path}: no tile_min_corners / tile_max_corners"),
+      _ => anyhow::bail!("{which} catalog: no tile_min_corners / tile_max_corners"),
     }
   };
   anyhow::ensure!(
-    corners(delivery_catalog)? == corners(quality_catalog)?,
-    "--tile-quality-dir catalog {quality_catalog} has different tile boxes than --catalog {delivery_catalog}"
+    corners(delivery, "--catalog")? == corners(quality, "--tile-quality-dir")?,
+    "--tile-quality-dir catalog has different tile boxes than --catalog"
   );
   Ok(())
 }
@@ -277,30 +276,31 @@ pub struct ClientRanked {
 }
 
 impl ClientRanked {
-  pub fn new(cfg: ClientRankedConfig, out_dir: &str) -> Result<Self> {
-    let cat: Catalog = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.catalog)?))?;
-    let cat_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg.catalog)?)?;
+  /// `cat_json`: the `--catalog` the core read (`Prepared::catalog`).
+  pub fn new(cfg: ClientRankedConfig, cat_json: &serde_json::Value, out_dir: &str) -> Result<Self> {
+    let cat: Catalog = serde_json::from_value(cat_json.clone())?;
     let n = cat.track_names.len();
     let size = (0..n).map(|i| cat.track_bytes(i)).collect();
-    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json)?) } else { None };
+    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height))?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
-    let (spec, catalog) = tile_quality_files(None, &cfg.catalog);
+    let (spec, _) = tile_quality_files(None, &cfg.catalog);
     let online = match cfg.tile_model {
-      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, &catalog, trace_for("--tile-model online")?)?)),
+      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?)?)),
       _ => None,
     };
     let quality = match (cfg.buffer_policy, cfg.guard) {
-      (crate::buffer::Policy::Quality, false) => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
+      (p, false) if p.uses_quality() => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
         Some(d) => {
           let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog);
+          let catalog = crate::client_core::read_json(&catalog)?;
           let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?)?;
           anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
-          ensure_same_tile_boxes(&cfg.catalog, &catalog)?;
+          ensure_same_tile_boxes(cat_json, &catalog)?;
           Some(Arc::new(model))
         }
         None => match &online {
           Some(m) => Some(m.clone()),
-          None => Some(Arc::new(TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?)?)),
+          None => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--buffer-policy quality")?)?)),
         },
       },
       _ => None,
@@ -384,8 +384,8 @@ impl DeliveryPolicy for ClientRanked {
     if ctx.pose_src.predicting() && (self.pri.is_some() || ctx.trace.is_none()) {
       anyhow::bail!("--predict-base-s needs a trace and --tile-model online | visibility-distance or MoQSplat's Eq. 1: a --priorities file ranks at the true pose");
     }
-    if ctx.buffer_policy == crate::buffer::Policy::Quality && ctx.buffer.is_some() && self.quality.is_none() {
-      anyhow::bail!("--buffer-policy quality needs the tile quality model (tile_model_online.json in --tile-quality-dir or the --catalog folder)");
+    if ctx.buffer_policy.uses_quality() && ctx.buffer.is_some() && self.quality.is_none() {
+      anyhow::bail!("--buffer-policy {:?} needs the tile quality model (tile_model_online.json in --tile-quality-dir or the --catalog folder)", ctx.buffer_policy);
     }
     Ok(())
   }
@@ -637,18 +637,13 @@ mod tests {
 
   #[test]
   fn tile_boxes_compared_exactly() {
-    let d = std::env::temp_dir().join(format!("tile_boxes_{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let write = |name: &str, max: f64| {
-      let p = d.join(name);
-      std::fs::write(&p, format!(r#"{{"tile_min_corners":[[0,0,0]],"tile_max_corners":[[1,1,{max}]]}}"#)).unwrap();
-      p.to_string_lossy().into_owned()
+    let cat = |max: f64| -> serde_json::Value {
+      serde_json::from_str(&format!(r#"{{"tile_min_corners":[[0,0,0]],"tile_max_corners":[[1,1,{max}]]}}"#)).unwrap()
     };
-    let (a, b, c) = (write("a.json", 1.0), write("b.json", 1.0), write("c.json", 1.0000001));
-    assert!(ensure_same_tile_boxes(&a, &b).is_ok());
-    assert!(ensure_same_tile_boxes(&a, &c).is_err());
-    assert!(same_folder(d.to_str().unwrap(), &a));
-    std::fs::remove_dir_all(&d).unwrap();
+    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0)).is_ok());
+    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001)).is_err());
+    let d = std::env::temp_dir();
+    assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
   }
 
   #[test]
@@ -707,10 +702,5 @@ mod tests {
 /// QUIC's initial rate (BBR's initial window over the initial RTT), bytes/s: the whole-tile budget until the relay's
 /// first rate sample arrives.
 fn initial_rate() -> f64 {
-  use wtransport::quinn::congestion::{BbrConfig, ControllerFactory};
-  static INITIAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-  *INITIAL.get_or_init(|| {
-    let window = Arc::new(BbrConfig::default()).build(std::time::Instant::now(), 1200).initial_window();
-    predictors::link_rate::initial_bytes_per_s(window)
-  })
+  predictors::link_rate::initial_bytes_per_s(moqtail::transport::connection::bbr_initial_window())
 }

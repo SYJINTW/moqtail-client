@@ -16,7 +16,7 @@ use crate::cli::{BwEstimator, Cli};
 use crate::connection::MoqConnection;
 use crate::estimates::PoseSource;
 use crate::nerf_trace::NeRfDatasetJson;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use moqtail::model::common::tuple::{Tuple, TupleField};
 use moqtail::model::control::constant::GroupOrder;
 use moqtail::model::control::control_message::ControlMessage;
@@ -51,6 +51,9 @@ pub struct CoreConfig {
   pub buffer_mb: f64,
   pub buffer_policy: Policy,
   pub buffer_horizon_s: f64,
+  /// render size (config render width x height): the buffer's in-view test
+  pub width: u32,
+  pub height: u32,
 }
 
 impl CoreConfig {
@@ -67,6 +70,8 @@ impl CoreConfig {
       buffer_mb: cli.buffer_mb,
       buffer_policy: cli.buffer_policy,
       buffer_horizon_s: cli.buffer_horizon_s,
+      width: cli.width,
+      height: cli.height,
     }
   }
 }
@@ -75,6 +80,8 @@ impl CoreConfig {
 pub struct Prepared {
   cfg: CoreConfig,
   trace: Option<Arc<NeRfDatasetJson>>,
+  /// `--catalog`, read once here for the buffer and the policy (None without `--catalog`)
+  catalog: Option<Arc<serde_json::Value>>,
   buffer: Option<Arc<Mutex<ClientBuffer>>>,
   /// first Gaussian of each tile, then the total (the catalog's `index_offsets`); empty without a buffer
   tile_offsets: Arc<Vec<u64>>,
@@ -93,6 +100,14 @@ impl Prepared {
   pub fn buffer(&self) -> Option<&Arc<Mutex<ClientBuffer>>> {
     self.buffer.as_ref()
   }
+
+  pub fn catalog(&self) -> Result<&serde_json::Value> {
+    self.catalog.as_deref().ok_or_else(|| anyhow::anyhow!("needs --catalog"))
+  }
+}
+
+pub fn read_json(path: &str) -> Result<serde_json::Value> {
+  Ok(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path).with_context(|| path.to_string())?))?)
 }
 
 /// The buffer's report for the server (batch policies): whether it is full and the tiles evicted since the last report.
@@ -268,18 +283,19 @@ impl LinkRateCell {
     if let Some(r) = obj.payload.as_deref().and_then(LinkRate::decode) {
       self.bytes_per_s.store(r.bytes_per_s.to_bits(), Ordering::Relaxed);
       if let Some(f) = self.log.lock().unwrap().as_mut() {
-        let _ = writeln!(f, "{:.4},{:.4},{:.0},{:.5},{},{:?}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd, r.source);
+        let _ = writeln!(f, "{:.4},{}", t0.elapsed().as_secs_f64(), r.csv());
       }
     }
     true
   }
 }
 
-/// SUBSCRIBE `rate/self.<pid>`; the returned handler keeps the subscription open.
+/// SUBSCRIBE `rate/self.<random id>` (the relay keys the track by name: the id is unique across hosts); the returned
+/// handler keeps the subscription open.
 async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCell, out_dir: &str) -> Result<ControlStreamHandler> {
-  let track = format!("self.{}", std::process::id());
+  let track = format!("self.{}", uuid::Uuid::new_v4().simple());
   let mut f = std::fs::File::create(format!("{out_dir}/link_rate.csv"))?;
-  writeln!(f, "t_s,t_relay_s,bytes_per_s,rtt_s,cwnd,source")?;
+  writeln!(f, "t_s,{}", LinkRate::CSV_COLUMNS)?;
   *cell.log.lock().unwrap() = Some(f);
   let sub = Subscribe::new_latest_object(
     1 << 40, // far above the policy's request ids, which count from 1
@@ -341,18 +357,16 @@ fn spawn_receive_loop(
 }
 
 /// The buffer and the catalog's tile offsets; None without `--buffer-mb` (or for the guard).
-fn build_buffer(cfg: &CoreConfig, has_trace: bool) -> Result<Option<(Arc<Mutex<ClientBuffer>>, Vec<u64>)>> {
+fn build_buffer(cfg: &CoreConfig, cat: Option<&serde_json::Value>, has_trace: bool) -> Result<Option<(Arc<Mutex<ClientBuffer>>, Vec<u64>)>> {
   if cfg.buffer_mb <= 0.0 || cfg.guard {
     return Ok(None);
   }
   anyhow::ensure!(has_trace, "--buffer-mb needs MOQ_TRACE_PATH");
-  let cat: serde_json::Value = serde_json::from_str(
-    &std::fs::read_to_string(&cfg.catalog).map_err(|e| anyhow::anyhow!("--buffer-mb needs --catalog: {e}"))?,
-  )?;
+  let cat = cat.ok_or_else(|| anyhow::anyhow!("--buffer-mb needs --catalog"))?;
   let row_bytes = cat["row_bytes"].as_u64().ok_or_else(|| anyhow::anyhow!("catalog row_bytes"))?;
   let limit = (cfg.buffer_mb * 1e6 / row_bytes as f64) as u64;
   let offsets: Vec<u64> = serde_json::from_value(cat["index_offsets"].clone())?;
-  let buffer = ClientBuffer::new(&cat, limit, cfg.buffer_policy, cfg.buffer_horizon_s, Some(&cfg.out_dir))?;
+  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir))?;
   Ok(Some((Arc::new(Mutex::new(buffer)), offsets)))
 }
 
@@ -363,11 +377,12 @@ pub fn prepare(cfg: CoreConfig) -> Result<Prepared> {
     Some(p) => Some(Arc::new(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p)?))?)),
     None => None,
   };
-  let (buffer, offsets) = match build_buffer(&cfg, trace.is_some())? {
+  let catalog = if cfg.catalog.is_empty() { None } else { Some(Arc::new(read_json(&cfg.catalog)?)) };
+  let (buffer, offsets) = match build_buffer(&cfg, catalog.as_deref(), trace.is_some())? {
     Some((b, o)) => (Some(b), o),
     None => (None, vec![]),
   };
-  Ok(Prepared { cfg, trace, buffer, tile_offsets: Arc::new(offsets) })
+  Ok(Prepared { cfg, trace, catalog, buffer, tile_offsets: Arc::new(offsets) })
 }
 
 /// The buffer's eviction step of a loop turn. Batch policies: the evicted tiles wait for the next report, and the rows
@@ -377,7 +392,7 @@ fn evict<P: DeliveryPolicy>(
   buffer_policy: Policy, batches: bool,
 ) -> Result<()> {
   // before the lock: every receive task waits on it
-  let q = if buffer_policy == Policy::Quality { policy.tile_quality(poses) } else { None };
+  let q = if buffer_policy.uses_quality() { policy.tile_quality(poses) } else { None };
   let evictable = policy.evictable();
   let evicted = {
     let mut b = buffer.lock().unwrap();
@@ -495,7 +510,7 @@ mod tests {
     let cat = serde_json::json!({"row_bytes": 236, "index_offsets": [0, 10, 20], "n_layers": 1,
       "tile_min_corners": [[0.0,0.0,0.0],[0.0,0.0,0.0]], "tile_max_corners": [[1.0,1.0,1.0],[1.0,1.0,1.0]],
       "track_names": ["a", "b"], "groups": [{"centroid": [0.0,0.0,0.0]}, {"centroid": [0.0,0.0,0.0]}]});
-    ClientBuffer::new(&cat, limit, Policy::Lru, 1.0, None).unwrap()
+    ClientBuffer::new(&cat, limit, Policy::Lru, 1.0, (1600, 1600), None).unwrap()
   }
 
   fn trace() -> NeRfDatasetJson {
@@ -532,7 +547,7 @@ mod tests {
 
   fn batch(pose_frame: u32, tiles: Vec<usize>) -> Units {
     let n = tiles.len();
-    Units::Batch { pose_frame, positions: (0..n as u32).collect(), tiles, group: 0, subgroup: 0, object: 0, bytes: 8 + 4 * n as u64 }
+    Units::Batch { pose_frame, positions: (0..n as u32).collect(), tiles, group: 0, subgroup: 0, object: 0, bytes: 12 + 4 * n as u64 }
   }
 
   #[test]
@@ -545,7 +560,7 @@ mod tests {
 
   #[test]
   fn counted_bytes_exclude_the_batch_header() {
-    assert_eq!(batch(0, vec![0, 1]).counted_bytes(), 8);
+    assert_eq!(batch(0, vec![0, 1]).counted_bytes(), 8); // the two positions
     let t = Units::Track { track: None, alias: 1, object: 0, rows: 0, bytes: 100 };
     assert_eq!(t.counted_bytes(), 100);
   }

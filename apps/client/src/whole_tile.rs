@@ -19,18 +19,18 @@ use crate::tile_model::tiles_in_view;
 use anyhow::{Context, Result};
 
 pub const WINDOW_MS: u64 = 500;
-/// Square image for the in-view test, as GS-MOQT config/gsmoqt.yaml render 1600 x 1600.
-const SQUARE: u32 = 1600;
 
 pub struct WholeTile {
   mn: Vec<[f32; 3]>,
   mx: Vec<[f32; 3]>,
+  /// render size (`--width`, `--height`): the in-view test's image
+  size: (u32, u32),
   /// MoQ priority of each requested track, fixed at its request (None = not requested)
   prio: Vec<Option<u8>>,
 }
 
 impl WholeTile {
-  pub fn new(catalog: &serde_json::Value) -> Result<Self> {
+  pub fn new(catalog: &serde_json::Value, size: (u32, u32)) -> Result<Self> {
     if catalog["n_layers"].as_u64() != Some(1) {
       anyhow::bail!("--delivery whole: one order per tile only (tile-based dataset)");
     }
@@ -41,7 +41,7 @@ impl WholeTile {
     };
     let mn = boxes("tile_min_corners")?;
     let n = mn.len();
-    Ok(WholeTile { mn, mx: boxes("tile_max_corners")?, prio: vec![None; n] })
+    Ok(WholeTile { mn, mx: boxes("tile_max_corners")?, size, prio: vec![None; n] })
   }
 
   /// A buffer eviction cancelled tile `i`: it counts as never requested and may be requested again.
@@ -63,7 +63,7 @@ impl WholeTile {
         pose[i][j] = c2w[i][j] as f64;
       }
     }
-    let vis = tiles_in_view(&self.mn, &self.mx, &pose, fov_x, SQUARE, SQUARE);
+    let vis = tiles_in_view(&self.mn, &self.mx, &pose, fov_x, self.size.0, self.size.1);
     let mut cand: Vec<usize> = (0..self.prio.len()).filter(|&g| vis[g] && self.prio[g].is_none()).collect();
     cand.sort_by_key(|&g| rank_prio[g]);
     for g in cand {
@@ -87,7 +87,7 @@ mod tests {
       "tile_min_corners": [[-1.0, -1.0, -6.0], [-1.0, -1.0, -12.0], [-1.0, -1.0, 4.0]],
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, -10.0], [1.0, 1.0, 6.0]],
     });
-    WholeTile::new(&cat).unwrap()
+    WholeTile::new(&cat, (1600, 1600)).unwrap()
   }
   const EYE: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
 

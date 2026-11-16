@@ -6,7 +6,7 @@
 //!   f64 bytes/s (0 = none) (96 B), then the buffer report: full u32 (1 = buffer at 95 % of its limit), n u32, n x u32
 //!   tiles evicted since the previous pose object (`encode_pose`; always present, n = 0 without a buffer)
 //! - subscribes `edge`/`<sid>`; every object is a batch: pose_frame u32 (newest pose object the server had read when it
-//!   planned the batch), count u32, count x u32 flat positions, count x rows
+//!   planned the batch), count u32, tiling hash u32 (checked against `--catalog`), count x u32 flat positions, count x rows
 //! - with `--buffer-mb` (`--catalog` = the server dataset's catalog): a tile is the buffer's unit; the pose objects carry the
 //!   core's `BufferReport`; the core drops rows of a tile in batches planned before the server read its eviction
 //! - tells the core its one SUBSCRIBE for `subscribes.csv` (t_s negative = before the arrivals clock starts)
@@ -62,6 +62,8 @@ fn encode_pose(t: f64, frame: u32, c2w: &[[f32; 4]; 4], fov_x: f32, bytes_rx: u6
 struct BatchDecoder {
   /// flat position of each tile's first Gaussian, then the total; empty without a buffer
   offsets: Arc<Vec<u64>>,
+  /// `predictors::tiling_hash` of the `--catalog` dataset's tile offsets (None without one)
+  tiling: Option<u32>,
 }
 
 impl Decoder for BatchDecoder {
@@ -71,26 +73,24 @@ impl Decoder for BatchDecoder {
 
   fn decode(&self, obj: &Object) -> Option<Units> {
     let p = obj.payload.as_ref()?;
-    if p.len() < 8 {
+    if p.len() < 12 {
       return None;
     }
-    let pose_frame = u32::from_le_bytes(p[0..4].try_into().unwrap());
-    let n = u32::from_le_bytes(p[4..8].try_into().unwrap()) as usize;
-    if p.len() < 8 + 4 * n {
+    let word = |i: usize| u32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap());
+    let (pose_frame, n, server_tiling) = (word(0), word(1) as usize, word(2));
+    if p.len() < 12 + 4 * n {
       warn!("[view] short batch: {} bytes for {} Gaussians", p.len(), n);
       return None;
     }
-    let positions: Vec<u32> = p[8..8 + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    if self.tiling.is_some_and(|t| t != server_tiling) {
+      // the buffer would map positions to the wrong tiles (or panic under its lock): stop here with the cause
+      tracing::error!("server's tiling hash {server_tiling:08x}, the --catalog's {:08x}: client and server read different datasets", self.tiling.unwrap());
+      std::process::exit(2);
+    }
+    let positions: Vec<u32> = p[12..12 + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let tiles = if self.offsets.is_empty() {
       vec![]
     } else {
-      let total = *self.offsets.last().unwrap();
-      if let Some(&q) = positions.iter().find(|&&q| q as u64 >= total) {
-        // such a position maps to a tile the buffer does not have: the buffer would panic under its lock and the client
-        // die on the poisoned lock with an unrelated message; stop here with the cause
-        tracing::error!("server sent position {q}, the --catalog has {total} Gaussians: client and server read different datasets");
-        std::process::exit(2);
-      }
       positions.iter().map(|&q| self.offsets.partition_point(|&o| o <= q as u64) - 1).collect()
     };
     Some(Units::Batch {
@@ -108,6 +108,8 @@ impl Decoder for BatchDecoder {
 pub struct ServerRanked {
   sid: u32,
   offsets: Arc<Vec<u64>>,
+  /// `predictors::tiling_hash` of the `--catalog` dataset: every batch's must equal it
+  tiling: Option<u32>,
   /// tile quality model for `--buffer-policy quality`
   quality: Option<TileModel>,
   t_subscribe: Instant,
@@ -120,7 +122,7 @@ pub struct ServerRanked {
 impl ServerRanked {
   /// Publishes `pose/<sid>`, subscribes `edge/<sid>`; the pose objects start with `start`. `offsets`: the tile offsets of
   /// the core's catalog read (`Prepared::tile_offsets`, empty without a buffer); `quality`: the tile quality model.
-  pub async fn connect(conn: &Arc<TransportConnection>, sid: u32, offsets: Arc<Vec<u64>>, quality: Option<TileModel>) -> Result<Self> {
+  pub async fn connect(conn: &Arc<TransportConnection>, sid: u32, offsets: Arc<Vec<u64>>, tiling: Option<u32>, quality: Option<TileModel>) -> Result<Self> {
     let ns = PublishNamespace::new(0, Tuple::from_utf8_path(&format!("pose/{sid}")), &[]);
     let (send, recv) = conn.open_bi().await?;
     let mut ns_stream = ControlStreamHandler::new(send, recv);
@@ -167,7 +169,7 @@ impl ServerRanked {
       Ok(ControlMessage::SubscribeOk(m)) => info!("[view] edge/{} subscribed (track_alias={})", sid, m.track_alias),
       other => anyhow::bail!("SUBSCRIBE edge/{}: {:?}", sid, other),
     }
-    Ok(Self { sid, offsets, quality, t_subscribe, pose_alias: Some(alias_rx), pose_task: None, _delivery_request: delivery_request })
+    Ok(Self { sid, offsets, tiling, quality, t_subscribe, pose_alias: Some(alias_rx), pose_task: None, _delivery_request: delivery_request })
   }
 }
 
@@ -194,7 +196,7 @@ async fn send_poses(
 
 impl DeliveryPolicy for ServerRanked {
   fn decoder(&self) -> Arc<dyn Decoder> {
-    Arc::new(BatchDecoder { offsets: self.offsets.clone() })
+    Arc::new(BatchDecoder { offsets: self.offsets.clone(), tiling: self.tiling })
   }
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
@@ -234,10 +236,11 @@ mod tests {
   #[test]
   fn batch_decoder_makes_batches() {
     use moqtail::model::common::location::Location;
-    let d = BatchDecoder { offsets: Arc::new(vec![0, 10, 20]) };
+    let offsets = vec![0, 10, 20];
+    let d = BatchDecoder { offsets: Arc::new(offsets.clone()), tiling: Some(predictors::tiling_hash(&offsets)) };
     assert!(d.batches());
     let mut payload = vec![];
-    for v in [3u32, 2, 4, 15] {
+    for v in [3u32, 2, predictors::tiling_hash(&offsets), 4, 15] {
       payload.extend_from_slice(&v.to_le_bytes());
     }
     let mut obj = Object::try_from_subgroup(

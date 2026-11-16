@@ -44,6 +44,12 @@ pub fn initial_bytes_per_s(initial_window: u64) -> f64 {
 
 impl LinkRate {
   pub const BYTES: usize = 40;
+  /// Columns of `csv`, after the receiver's own clock column (edge `link_rate_<sid>.csv`, client `link_rate.csv`).
+  pub const CSV_COLUMNS: &'static str = "t_relay_s,bytes_per_s,rtt_s,cwnd,source";
+
+  pub fn csv(&self) -> String {
+    format!("{:.4},{:.0},{:.5},{},{:?}", self.t_s, self.bytes_per_s, self.rtt_s, self.cwnd, self.source)
+  }
 
   pub fn encode(&self) -> [u8; Self::BYTES] {
     let mut b = [0u8; Self::BYTES];

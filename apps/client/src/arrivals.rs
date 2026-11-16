@@ -19,7 +19,7 @@ impl Units {
   pub fn counted_bytes(&self) -> u64 {
     match self {
       Units::Track { bytes, .. } => *bytes,
-      Units::Batch { bytes, .. } => bytes - 8, // without pose_frame and count
+      Units::Batch { bytes, .. } => bytes - 12, // without the header: pose_frame, count, tiling hash
     }
   }
 }
@@ -34,10 +34,11 @@ pub enum Kept {
 
 pub struct ArrivalLog {
   csv: std::io::BufWriter<std::fs::File>,
-  /// batches only: `arrivals.bin` (t_us u64, count u32, count x u32 positions) and `dropped.bin` (same layout, only the
-  /// dropped rows, only batches that dropped any)
+  /// batches only: `arrivals.bin` (t_us u64, count u32, count x u32 positions) and `dropped.bin` (batch u64 = its record
+  /// index in arrivals.bin, count u32, count x u32 dropped positions; only batches that dropped any)
   bin: Option<std::io::BufWriter<std::fs::File>>,
   dropped_bin: Option<std::io::BufWriter<std::fs::File>>,
+  batches: u64,
   with_kept: bool,
 }
 
@@ -57,6 +58,7 @@ impl ArrivalLog {
       csv,
       bin: if batches { Some(file("arrivals.bin")?) } else { None },
       dropped_bin: if batches && with_kept { Some(file("dropped.bin")?) } else { None },
+      batches: 0,
       with_kept,
     })
   }
@@ -87,12 +89,13 @@ impl ArrivalLog {
           }
         }
         if let (Some(d), false) = (&mut self.dropped_bin, dropped.is_empty()) {
-          let _ = d.write_all(&t_us.to_le_bytes());
+          let _ = d.write_all(&self.batches.to_le_bytes());
           let _ = d.write_all(&(dropped.len() as u32).to_le_bytes());
           for q in &dropped {
             let _ = d.write_all(&q.to_le_bytes());
           }
         }
+        self.batches += 1;
         let _ = writeln!(self.csv, "{t:.6},{group},{subgroup},{object},{},{bytes}{}", positions.len(), kept_col(positions.len() - dropped.len()));
       }
     }

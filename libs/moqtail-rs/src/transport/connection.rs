@@ -25,6 +25,14 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use wtransport::quinn;
 
+/// BBR's initial congestion window at a 1200-byte MTU, bytes: with the initial RTT, the rate a connection starts at
+/// (`predictors::link_rate::initial_bytes_per_s`).
+pub fn bbr_initial_window() -> u64 {
+  use quinn::congestion::{BbrConfig, ControllerFactory};
+  static W: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+  *W.get_or_init(|| std::sync::Arc::new(BbrConfig::default()).build(std::time::Instant::now(), 1200).initial_window())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
   WebTransport,

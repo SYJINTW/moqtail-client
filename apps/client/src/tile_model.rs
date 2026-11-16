@@ -271,8 +271,8 @@ pub struct Plan {
 }
 
 impl TileModel {
-  /// spec: `<dataset>/tile_model_online.json`; catalog: the dataset's catalog.json; trace: the camera path.
-  pub fn load(spec_path: &str, catalog_path: &str, trace_path: &str) -> Result<Self> {
+  /// spec: `<dataset>/tile_model_online.json`; cat: the dataset's catalog.json, parsed; trace: the camera path.
+  pub fn load(spec_path: &str, cat: &serde_json::Value, trace_path: &str) -> Result<Self> {
     let raw: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
       std::fs::File::open(spec_path).with_context(|| format!("{spec_path} (GS-MOQT data/export_tile_model.py)"))?,
     ))?;
@@ -285,7 +285,6 @@ impl TileModel {
     if gbdt.n_features != spec.cols.len() {
       bail!("{}: {} model inputs, spec lists {}", spec.model_txt, gbdt.n_features, spec.cols.len());
     }
-    let cat: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(catalog_path)?))?;
     let centroid: Vec<[f64; 3]> =
       cat["groups"].as_array().context("catalog groups")?.iter().map(|g| serde_json::from_value(g["centroid"].clone())).collect::<Result<_, _>>()?;
     let n_layers = cat["n_layers"].as_u64().context("catalog n_layers")? as usize;
@@ -529,7 +528,7 @@ mod tests {
   #[ignore]
   fn dump_plans() {
     let a: Vec<String> = std::env::var("TILE_MODEL_DUMP").unwrap().split(',').map(String::from).collect();
-    let m = TileModel::load(&a[0], &a[1], &a[2]).unwrap();
+    let m = TileModel::load(&a[0], &crate::client_core::read_json(&a[1]).unwrap(), &a[2]).unwrap();
     let mut w = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
     writeln!(w, "t_s,frame,tile,q_hat,prio,dir").unwrap();
     for f in 0..m.trace.frames.len() {

@@ -164,6 +164,25 @@ async fn forward_subscribe_upstream(
   upstream.reset_and_stop(StreamResetCode::Cancelled.to_u64());
 }
 
+/// Groups from `start` up to the largest object the relay has received on the track that its cache does not hold
+/// (expired or evicted). Before the first object arrived there is nothing to refill: the publisher's own delivery
+/// fills the cache, and a FETCH on top of it would put every object into the cache twice.
+async fn groups_to_refill(track: &Track, start: Location) -> Vec<u64> {
+  let Some(largest) = track.largest_object().await else {
+    return Vec::new();
+  };
+  if start > largest {
+    return Vec::new();
+  }
+  let mut missing = Vec::new();
+  for g in start.group..=largest.group {
+    if !track.cache.contains_group(g).await {
+      missing.push(g);
+    }
+  }
+  missing
+}
+
 /// A late subscriber whose absolute start lies inside what the track already delivered is served from the cache
 /// (Subscription::new replays it). Groups missing from the cache (expired after the cache TTL, or evicted) are fetched
 /// from the publisher first; the replies land in the cache (session.rs, FETCH objects), so the replay then serves
@@ -179,23 +198,13 @@ async fn refill_cache_gaps(
   let Some(start) = state.start_location.filter(|_| state.filter_type == moqtail::model::control::constant::FilterType::AbsoluteStart) else {
     return;
   };
-  let (largest, cache) = {
+  let missing = {
     let track = track_arc.read().await;
     if !matches!(track.get_status().await, TrackStatus::Confirmed { .. }) {
       return;
     }
-    let ll = track.largest_location.read().await;
-    (Location::new(ll.group, ll.object), track.cache.clone())
+    groups_to_refill(&track, start).await
   };
-  if start > largest {
-    return;
-  }
-  let mut missing = Vec::new();
-  for g in start.group..=largest.group {
-    if !cache.contains_group(g).await {
-      missing.push(g);
-    }
-  }
   let mut i = 0;
   while i < missing.len() {
     // contiguous run of missing groups -> one upstream FETCH
@@ -1122,5 +1131,54 @@ pub async fn handle(
       // no-op
       Ok(())
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::server::config::tests::test_config;
+  use crate::server::stream_id::StreamId;
+  use moqtail::model::data::constant::{ObjectForwardingPreference, ObjectStatus};
+  use moqtail::model::data::full_track_name::FullTrackName;
+  use moqtail::model::data::object::Object;
+
+  fn new_track() -> Track {
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    Track::new(1, FullTrackName::try_new("ns", "tile").unwrap(), config, TrackStatus::Pending)
+  }
+
+  async fn receive(track: &Track, group: u64, object_id: u64) {
+    let object = Object {
+      track_alias: 1,
+      location: Location::new(group, object_id),
+      publisher_priority: 0,
+      forwarding_preference: ObjectForwardingPreference::Subgroup,
+      subgroup_id: Some(0),
+      status: ObjectStatus::Normal,
+      properties: None,
+      payload: Some(bytes::Bytes::from_static(b"x")),
+    };
+    track
+      .new_subgroup_object(&StreamId::new_subgroup(1, group, Some(0)), &object, None)
+      .await
+      .unwrap();
+  }
+
+  // A joiner arriving after the track was confirmed but before its first object must not FETCH group 0: the objects
+  // then arrive live and again by FETCH, and the cache replays both copies to the joiner.
+  #[tokio::test]
+  async fn no_refill_before_the_first_object() {
+    let track = new_track();
+    assert_eq!(groups_to_refill(&track, Location::new(0, 0)).await, Vec::<u64>::new());
+  }
+
+  #[tokio::test]
+  async fn no_refill_while_the_group_is_arriving() {
+    let track = new_track();
+    for o in 0..3 {
+      receive(&track, 0, o).await;
+    }
+    assert_eq!(groups_to_refill(&track, Location::new(0, 0)).await, Vec::<u64>::new());
   }
 }

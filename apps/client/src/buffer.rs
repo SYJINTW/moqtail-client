@@ -13,12 +13,16 @@
 //!   Decisions 2026-11-10), then nearest to the predicted positions first;
 //!   `quality`: the tile quality model's q̂ of its tile, the maximum over the current pose and the viewport
 //!   predictor's poses 0.25, 0.5, 0.75, 1 x the horizon ahead (poses `tick`'s `future_poses`, q̂ computed by the request loop, `tick`'s `q_future`),
-//!   divided by the Gaussians held on the track: the least predicted quality per byte freed goes first.
+//!   divided by the Gaussians held on the track: the least predicted quality per byte freed goes first;
+//!   `visibility-quality` (user 2026-11-16, their reading of v_k x q_k: "Visibility first, then quality"): tracks whose
+//!   tile is not in view now or soon go first, farthest first (as `visibility`); among the rest the least q̂ per
+//!   Gaussian held (as `quality`).
 //! - Admission (every policy): full = 95 % of the limit (eviction keeps the buffer just under the limit); while full, a
 //!   track not held is subscribed only if it scores above the lowest track held (else it would be the next victim),
 //!   and a track evicted less than the horizon ago is not subscribed again (without both, the track evicted last is
 //!   requested again at once because eviction just made room: the link carries data that is dropped next tick).
-//!   `quality` also needs a 25 % better score than the victim, scored per Gaussian of its whole track.
+//!   `quality` also needs a 25 % better score than the victim, scored per Gaussian of its whole track; so does
+//!   `visibility-quality` when both are in view now or soon.
 //! - Each tick evicts down to the limit minus what arrived during the last tick, so the next tick's arrivals fit.
 //!   Arrivals between ticks can still pass the limit: logged as `over_limit` in buffer.csv, warned once.
 //! - Objects of a track that is not subscribed now (evicted, still in flight) are dropped; an object already held is
@@ -30,8 +34,8 @@
 //! not sent), and a batch whose `pose_frame` is older than the pose object that reported a tile's eviction is dropped
 //! for that tile: the server chose it before it knew.
 //!
-//! Logs: `<out>/buffer.csv` per tick (column `dropped_objects`: objects dropped since the previous tick for client-ranked
-//! methods, (batch, tile) pairs for server-ranked ones; the dropped rows themselves are in `dropped.bin`), `<out>/evictions.csv` per evicted track; arrivals.csv gets a `kept` column
+//! Logs: `<out>/buffer.csv` per tick (column `dropped_gaussians`: Gaussians that arrived since the previous tick and were
+//! dropped; server-ranked: the dropped rows themselves are in `dropped.bin`), `<out>/evictions.csv` per evicted track; arrivals.csv gets a `kept` column
 //! (0 = dropped). GS-MOQT `edge/eval_scene.py` replays both to score what the client held at each time.
 
 use crate::nerf_trace::NeRfDatasetJson;
@@ -53,10 +57,21 @@ pub enum Policy {
   Visibility,
   /// Least predicted tile quality (q̂ at the poses of the next horizon) per Gaussian held goes first
   Quality,
+  /// Visibility first (not in view now nor soon, farthest first), then the least q̂ per Gaussian held
+  VisibilityQuality,
 }
 
-/// The in-view test assumes a square image (fov_y = fov_x), as GS-MOQT config/gsmoqt.yaml render 1600 x 1600.
-const SQUARE: u32 = 1600;
+impl Policy {
+  /// Needs the tile quality model's q̂ of the next horizon (`tick`'s `q_future`).
+  pub fn uses_quality(self) -> bool {
+    matches!(self, Policy::Quality | Policy::VisibilityQuality)
+  }
+
+  fn uses_visibility(self) -> bool {
+    matches!(self, Policy::Visibility | Policy::VisibilityQuality)
+  }
+}
+
 /// Admission: share of the limit that counts as full (every policy), score margin a quality candidate must beat. A
 /// track evicted stays out for the horizon (every policy).
 const FULL_SHARE: f64 = 0.95;
@@ -70,6 +85,8 @@ pub struct ClientBuffer {
   horizon_s: f64,
   row_bytes: u64,
   n_layers: usize,
+  /// render size (`--width`, `--height`): the in-view test's image
+  size: (u32, u32),
   mn: Vec<[f32; 3]>,
   mx: Vec<[f32; 3]>,
   centre: Vec<[f64; 3]>,
@@ -88,14 +105,14 @@ pub struct ClientBuffer {
   drop_before: Vec<u32>,
   now: f64,
   total: u64,
-  /// per tile: last tick in view, ticks in view, visibility: in view soon, distance to the predicted positions
+  /// per tile: last tick in view, ticks in view; visibility, visibility-quality: in view soon, distance to the predicted positions
   last_used: Vec<f64>,
   uses: Vec<u64>,
   soon: Vec<bool>,
   dist: Vec<f64>,
-  /// quality: q̂ of the tile, maximum over the poses of the next horizon
+  /// quality, visibility-quality: q̂ of the tile, maximum over the poses of the next horizon
   q_future: Vec<f64>,
-  /// since the last tick: Gaussians kept, objects dropped, re-requests
+  /// since the last tick: Gaussians kept, Gaussians dropped, re-requests
   tick_rows: u64,
   dropped: u64,
   rerequests: u64,
@@ -104,8 +121,9 @@ pub struct ClientBuffer {
 }
 
 impl ClientBuffer {
-  /// `limit` in Gaussians; tile boxes (`tile_min_corners`, `tile_max_corners`) from the dataset catalog.
-  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, horizon_s: f64, out_dir: Option<&str>) -> Result<Self> {
+  /// `limit` in Gaussians; tile boxes (`tile_min_corners`, `tile_max_corners`) from the dataset catalog; `size` = render
+  /// width x height.
+  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, horizon_s: f64, size: (u32, u32), out_dir: Option<&str>) -> Result<Self> {
     let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
       let v: Vec<[f64; 3]> = serde_json::from_value(catalog[k].clone())
         .with_context(|| format!("--buffer-mb needs tile boxes: catalog has no {k}"))?;
@@ -121,7 +139,7 @@ impl ClientBuffer {
     let log = match out_dir {
       Some(d) => {
         let mut b = std::io::BufWriter::new(std::fs::File::create(format!("{d}/buffer.csv"))?);
-        writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_objects")?;
+        writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_gaussians")?;
         let mut e = std::io::BufWriter::new(std::fs::File::create(format!("{d}/evictions.csv"))?);
         writeln!(e, "t_s,track,gaussians,objects")?;
         Some((b, e))
@@ -137,6 +155,7 @@ impl ClientBuffer {
       horizon_s,
       row_bytes: catalog["row_bytes"].as_u64().context("catalog row_bytes")?,
       n_layers,
+      size,
       mn,
       mx,
       centre,
@@ -168,7 +187,7 @@ impl ClientBuffer {
   /// An object of track i arrived at t: kept (true) unless the track is not subscribed now or the object is held.
   pub fn on_object(&mut self, t: f64, i: usize, obj: u64, rows: u64, bytes: u64) -> bool {
     if !self.active[i] || self.held[i].contains_key(&obj) {
-      self.dropped += 1;
+      self.dropped += rows;
       return false;
     }
     self.held[i].insert(obj, (rows, bytes));
@@ -184,7 +203,7 @@ impl ClientBuffer {
   /// unless the tile was evicted and the batch is older than the pose object that reported it.
   pub fn on_rows(&mut self, t: f64, i: usize, pose_frame: u32, rows: u64) -> bool {
     if self.unreported[i] || pose_frame < self.drop_before[i] {
-      self.dropped += 1;
+      self.dropped += rows;
       return false;
     }
     self.rows[i] += rows;
@@ -244,11 +263,16 @@ impl ClientBuffer {
       Policy::Lru => (self.last_used[g], self.last_arrival[i]),
       Policy::Lfu => (self.uses[g] as f64, self.last_used[g]),
       Policy::Visibility => (if self.soon[g] { 1.0 } else { 0.0 }, -self.dist[g]),
-      Policy::Quality => {
-        let rows = if self.rows[i] > 0 { self.rows[i] } else { self.track_rows[i] };
-        (self.q_future[g] / rows.max(1) as f64, -(self.rows[i] as f64))
-      }
+      Policy::Quality => (self.q_per_gaussian(i), -(self.rows[i] as f64)),
+      Policy::VisibilityQuality if self.soon[g] => (1.0, self.q_per_gaussian(i)),
+      Policy::VisibilityQuality => (0.0, -self.dist[g]),
     }
+  }
+
+  /// q̂ of the track's tile per Gaussian held (a track not held: per Gaussian of the whole track)
+  fn q_per_gaussian(&self, i: usize) -> f64 {
+    let rows = if self.rows[i] > 0 { self.rows[i] } else { self.track_rows[i] };
+    self.q_future[i / self.n_layers] / rows.max(1) as f64
   }
 
   fn victim(&self, evictable: &[bool]) -> Option<usize> {
@@ -260,17 +284,20 @@ impl ClientBuffer {
   /// May track i (not held) be subscribed now? Always while the buffer has room; when full only if it scores above
   /// the lowest track held.
   pub fn admit(&self, i: usize, evictable: &[bool]) -> bool {
-    let quality = self.policy == Policy::Quality;
     if self.now - self.evicted_at[i] < self.horizon_s {
       return false;
     }
     if (self.total as f64) < FULL_SHARE * self.limit as f64 {
       return true;
     }
-    match self.victim(evictable) {
-      Some(v) if quality => self.score(i).0 > MARGIN * self.score(v).0,
-      Some(v) => self.score(i) > self.score(v),
-      None => true,
+    let (a, b) = match self.victim(evictable) {
+      Some(v) => (self.score(i), self.score(v)),
+      None => return true,
+    };
+    match self.policy {
+      Policy::Quality => a.0 > MARGIN * b.0,
+      Policy::VisibilityQuality if a.0 == 1.0 && b.0 == 1.0 => a.1 > MARGIN * b.1,
+      _ => a > b,
     }
   }
 
@@ -286,18 +313,19 @@ impl ClientBuffer {
     let f = frame.min(trace.frames.len() - 1);
     let fov = trace.camera_angle_x as f64;
     let pose = to_f64(&trace.frames[f].transform_matrix);
-    let now = tiles_in_view(&self.mn, &self.mx, &pose, fov, SQUARE, SQUARE);
+    let (w, h) = self.size;
+    let now = tiles_in_view(&self.mn, &self.mx, &pose, fov, w, h);
     for (g, &v) in now.iter().enumerate() {
       if v {
         self.last_used[g] = t;
         self.uses[g] += 1;
       }
     }
-    if self.policy == Policy::Visibility {
+    if self.policy.uses_visibility() {
       let preds: Vec<Mat> = future_poses.iter().skip(1).map(to_f64).collect();
       self.soon = now.clone();
       for p in &preds {
-        for (g, v) in tiles_in_view(&self.mn, &self.mx, p, fov, SQUARE, SQUARE).into_iter().enumerate() {
+        for (g, v) in tiles_in_view(&self.mn, &self.mx, p, fov, w, h).into_iter().enumerate() {
           self.soon[g] |= v;
         }
       }
@@ -354,7 +382,7 @@ impl ClientBuffer {
 
 /// The viewport predictor's poses the buffer policy looks at (`None` for policies that need none).
 pub fn future_poses_for(policy: Policy, horizon_s: f64) -> Option<crate::estimates::FuturePoses> {
-  matches!(policy, Policy::Quality | Policy::Visibility).then(|| crate::estimates::FuturePoses::new(horizon_s))
+  (policy.uses_quality() || policy.uses_visibility()).then(|| crate::estimates::FuturePoses::new(horizon_s))
 }
 
 fn to_f64(m: &[[f32; 4]; 4]) -> Mat {
@@ -386,7 +414,7 @@ mod tests {
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, 6.0], [22.0, 1.0, -4.0]],
       "index_offsets": [0, 100, 200, 300],
     });
-    ClientBuffer::new(&cat, limit, policy, 1.0, None).unwrap()
+    ClientBuffer::new(&cat, limit, policy, 1.0, (1600, 1600), None).unwrap()
   }
 
   fn pose(x: f32, z: f32) -> [[f32; 4]; 4] {
@@ -493,6 +521,34 @@ mod tests {
   }
 
   #[test]
+  fn visibility_quality_evicts_the_unseen_farthest_then_least_quality_per_gaussian() {
+    let mut b = buffer(Policy::VisibilityQuality, 25);
+    let tr = trace(vec![pose(0., 0.)]); // tile 0 in view, tiles 1 and 2 not
+    fill(&mut b, 0.0, 0, 1);
+    fill(&mut b, 0.0, 1, 1);
+    fill(&mut b, 0.0, 2, 1); // 30 held
+    b.tick_rows = 0;
+    // tile 0 has the least q̂ but is in view: an unseen tile goes first, the farther of 1 and 2
+    let ev = b.tick(0.5, 0, &tr, &ALL, &FuturePoses::new(1.0).at(&tr.frames, 15, 0), Some(&[0.1, 5.0, 5.0])).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0] != 0 && b.dist[ev[0]] >= b.dist[3 - ev[0]]);
+  }
+
+  #[test]
+  fn visibility_quality_among_tiles_in_view_evicts_the_least_quality_per_gaussian() {
+    let mut b = buffer(Policy::VisibilityQuality, 15);
+    let tr = trace(vec![pose(0., 0.)]);
+    fill(&mut b, 0.0, 0, 2); // tile 0: 20 Gaussians held
+    b.tick_rows = 0;
+    b.soon = vec![true; 3]; // every tile in view soon: the quality tier decides
+    b.q_future = vec![1.0, 0.0, 0.0];
+    assert_eq!(b.score(0), (1.0, 1.0 / 20.0));
+    fill(&mut b, 0.0, 1, 1); // tile 1: 10 held at q̂ 3.0 -> 0.3 per Gaussian beats tile 0's 0.05
+    b.q_future = vec![1.0, 3.0, 0.0];
+    assert_eq!(b.victim(&ALL), Some(0));
+  }
+
+  #[test]
   fn admission_when_full() {
     let mut b = buffer(Policy::Lru, 20);
     let tr = trace(vec![pose(0., 0.)]);
@@ -511,7 +567,7 @@ mod tests {
 
   #[test]
   fn evicted_track_is_not_requested_again_at_once_under_any_policy() {
-    for policy in [Policy::Lru, Policy::Lfu, Policy::Visibility] {
+    for policy in [Policy::Lru, Policy::Lfu, Policy::Visibility, Policy::VisibilityQuality] {
       let mut b = buffer(policy, 25);
       let tr = trace(vec![pose(0., 0.)]);
       fill(&mut b, 0.0, 1, 1);

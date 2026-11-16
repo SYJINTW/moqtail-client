@@ -7,6 +7,7 @@
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
 //! `--batch` Gaussians dealt round-robin. Batch payload: pose_frame u32 (the newest pose object this sender had read when the tick was planned; the
 //! client drops rows of a tile it evicted from batches older than the pose object that reported the eviction), count u32,
+//! tiling hash u32 (`predictors::tiling_hash` of the server's tile offsets: the client checks it reads the same dataset),
 //! count x u32 flat positions, then the rows: count x row bytes (codec raw) or one SPZ blob of the batch's Gaussians
 //! (codec spz; self-contained, positions stay raw).
 //! The relay's QUIC rate toward the viewer (`--bw-source relay`): track `rate/<sid>`, objects of `predictors::link_rate::LinkRate`.
@@ -35,7 +36,6 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
 use predictors::link_rate::LinkRate;
-use wtransport::quinn::congestion::{BbrConfig, ControllerFactory};
 use predictors::viewport::{ErrorLog, PosePredictor};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -131,19 +131,21 @@ async fn subscribe(
   ns: &str,
   track: &str,
   request_id: u64,
+  from_start: bool,
 ) -> Result<(ControlStreamHandler, mpsc::UnboundedReceiver<Bytes>)> {
-  // from the first object: another edge may have the track mid-transfer at the relay, which then replays its cache
-  let sub = Subscribe::new_absolute_start(
-    request_id,
-    Tuple::from_utf8_path(ns),
-    TupleField::from_utf8(track),
-    Location::new(0, 0),
-    vec![
-      MessageParameter::new_subscriber_priority(128),
-      MessageParameter::new_group_order(GroupOrder::Ascending),
-      MessageParameter::new_forward(true),
-    ],
-  );
+  let params = vec![
+    MessageParameter::new_subscriber_priority(128),
+    MessageParameter::new_group_order(GroupOrder::Ascending),
+    MessageParameter::new_forward(true),
+  ];
+  let (tns, tname) = (Tuple::from_utf8_path(ns), TupleField::from_utf8(track));
+  // from_start: another edge may have the track mid-transfer at the relay, which then replays its cache. Else only
+  // objects published from now on (a pose is state: a replay of the old ones is stale input)
+  let sub = if from_start {
+    Subscribe::new_absolute_start(request_id, tns, tname, Location::new(0, 0), params)
+  } else {
+    Subscribe::new_latest_object(request_id, tns, tname, params)
+  };
   let (send, recv) = conn.open_bi().await?;
   let mut rs = ControlStreamHandler::new(send, recv);
   rs.send(&ControlMessage::Subscribe(Box::new(sub)))
@@ -177,7 +179,7 @@ impl TileCache {
         let t = Instant::now();
         let track = format!("tile_{}_0_0_0", k);
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (rs, mut rx) = subscribe(&self.conn, &self.routes, "mymoqtail", &track, id).await?;
+        let (rs, mut rx) = subscribe(&self.conn, &self.routes, "mymoqtail", &track, id, true).await?;
         // the publisher sends the file as 1 MB objects on one stream, then closes the stream: collect until
         // the byte count in the PLY header is reached
         let mut buf: Vec<u8> = Vec::new();
@@ -295,7 +297,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   // scheduler handshake: tile offsets
   let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
   probe.write_all(&handshake(cfg.bw_source)).await?;
-  let n_tiles = probe.read_u32_le().await? as usize;
+  let n_tiles = probe.read_u32_le().await.map_err(|e| anyhow::anyhow!("selector closed the handshake (its log says why): {e}"))? as usize;
   let mut offsets = vec![0u64; n_tiles + 1];
   for o in offsets.iter_mut() {
     *o = probe.read_u64_le().await?;
@@ -370,9 +372,18 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
             return;
           }
           info!("[edge] subscriber {} joined (track_alias={})", sid, alias);
-          let r = session(&conn, &routes, &cache, &offsets, &cfg, &sid, alias, request_ids, t0).await;
-          if let Err(e) = r {
-            error!("[edge] session {} ended: {:?}", sid, e);
+          // the session lives as long as the subscription: the relay resets this request stream when the viewer
+          // unsubscribes or leaves, also before its first pose (the session and its selector connection go with it)
+          let ended = async {
+            while rs.next_message().await.is_ok() {}
+          };
+          tokio::select! {
+            r = session(&conn, &routes, &cache, &offsets, &cfg, &sid, alias, request_ids, t0) => {
+              if let Err(e) = r {
+                error!("[edge] session {} ended: {:?}", sid, e);
+              }
+            }
+            _ = ended => info!("[edge] subscriber {} left", sid),
           }
           drop(rs);
         }
@@ -432,11 +443,7 @@ fn known_or_initial(bytes_per_s: f64) -> f64 {
   if bytes_per_s > 0.0 {
     return bytes_per_s;
   }
-  static INITIAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-  *INITIAL.get_or_init(|| {
-    let window = Arc::new(BbrConfig::default()).build(Instant::now(), 1200).initial_window();
-    predictors::link_rate::initial_bytes_per_s(window)
-  })
+  predictors::link_rate::initial_bytes_per_s(moqtail::transport::connection::bbr_initial_window())
 }
 
 /// Subscribes to the relay's `rate/<sid>` track (relay `rate_track.rs`): the latest sample is on the returned channel,
@@ -450,14 +457,14 @@ async fn subscribe_link_rate(
   log_dir: &str,
   t0: Instant,
 ) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
-  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id).await?;
+  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id, false).await?;
   let mut log = std::fs::File::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
-  writeln!(log, "t_edge_s,t_relay_s,bytes_per_s,rtt_s,cwnd,source")?;
+  writeln!(log, "t_edge_s,{}", LinkRate::CSV_COLUMNS)?;
   let (tx, watch) = watch::channel(None);
   tokio::spawn(async move {
     while let Some(p) = rx.recv().await {
       let Some(r) = LinkRate::decode(&p) else { continue };
-      let _ = writeln!(log, "{:.4},{:.4},{:.0},{:.5},{},{:?}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd, r.source);
+      let _ = writeln!(log, "{:.4},{}", t0.elapsed().as_secs_f64(), r.csv());
       let _ = tx.send(Some(r));
     }
   });
@@ -478,7 +485,7 @@ async fn session(
 ) -> Result<()> {
   let sid_num: u32 = sid.parse().map_err(|_| anyhow::anyhow!("track name {} is not a numeric sid", sid))?;
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
-  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
+  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id, false).await?;
   let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
   // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay), the prediction
@@ -544,12 +551,13 @@ async fn session(
   };
   let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
   sched.write_all(&handshake(cfg.bw_source)).await?;
-  let n_tiles = sched.read_u32_le().await? as usize;
+  let n_tiles = sched.read_u32_le().await.map_err(|e| anyhow::anyhow!("selector closed the handshake (its log says why): {e}"))? as usize;
   let mut skip = vec![0u8; (n_tiles + 1) * 8];
   sched.read_exact(&mut skip).await?;
 
   let mut log = std::fs::File::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
-  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes")?;
+  // the server's own connection to the relay (QUIC congestion state at the tick): a slow ramp shows up here
+  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes,up_rtt_ms,up_cwnd,up_bw_bps,up_pacing_bps,up_lost")?;
   // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
   let mut pos_log = std::fs::File::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
   // the first tick fires when the first pose is here: a tick without a pose would delay the first Gaussians by a whole tick
@@ -658,12 +666,14 @@ async fn session(
         tiles[k] = Some(cache.get(k).await?);
       }
     }
+    let tiling = predictors::tiling_hash(offsets);
     let mut batches: Vec<Bytes> = Vec::with_capacity(n.div_ceil(cfg.batch));
     let mut spz_jobs = Vec::new();
     for chunk in pos.chunks(cfg.batch) {
-      let mut b = Vec::with_capacity(8 + chunk.len() * (4 + cfg.row_bytes));
+      let mut b = Vec::with_capacity(12 + chunk.len() * (4 + cfg.row_bytes));
       b.extend_from_slice(&pose.frame.to_le_bytes());
       b.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+      b.extend_from_slice(&tiling.to_le_bytes());
       for p in chunk {
         b.extend_from_slice(&p.to_le_bytes());
       }
@@ -723,9 +733,10 @@ async fn session(
       rec.extend_from_slice(&p.to_le_bytes());
     }
     pos_log.write_all(&rec)?;
+    let up = conn.quic_stats().map(|s| s.path);
     writeln!(
       log,
-      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{}",
+      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{},{:.2},{},{},{},{}",
       t0.elapsed().as_secs_f64(),
       group,
       pose.t,
@@ -734,7 +745,12 @@ async fn session(
       write_ms,
       n,
       bytes,
-      queued_bytes
+      queued_bytes,
+      up.map_or(f64::NAN, |p| p.rtt.as_secs_f64() * 1e3),
+      up.map_or(0, |p| p.cwnd),
+      up.and_then(|p| p.delivery_rate).unwrap_or(0),
+      up.and_then(|p| p.pacing_rate).unwrap_or(0),
+      up.map_or(0, |p| p.lost_packets)
     )?;
     group += 1;
   }

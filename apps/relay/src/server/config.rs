@@ -340,10 +340,10 @@ fn bind_dual_stack_udp_socket(port: u16) -> Result<UdpSocket> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
 
-  fn test_config(max_request_streams: u64) -> AppConfig {
+  pub(crate) fn test_config(max_request_streams: u64) -> AppConfig {
     AppConfig {
       port: 4433,
       host: "localhost".to_string(),

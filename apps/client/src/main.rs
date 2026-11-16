@@ -137,18 +137,21 @@ async fn main() -> Result<(), anyhow::Error> {
       let mut quality = None;
       if let Some(b) = prepared.buffer() {
         anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "vcuts-view buffer: one layer per tile");
-        if prepared.cfg().buffer_policy == buffer::Policy::Quality {
-          let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("vcuts-view --buffer-policy quality needs --tile-quality-dir"))?;
+        if prepared.cfg().buffer_policy.uses_quality() {
+          let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("vcuts-view --buffer-policy {:?} needs --tile-quality-dir", prepared.cfg().buffer_policy))?;
           let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog);
+          let catalog = client_core::read_json(&catalog)?;
           let trace = prepared.cfg().trace.as_deref().expect("checked above");
           let model = tile_model::TileModel::load(&spec, &catalog, trace)?;
           let tiles = prepared.tile_offsets().len() - 1;
           anyhow::ensure!(model.n_tiles() == tiles, "--tile-quality-dir has {} tiles, --catalog {tiles}", model.n_tiles());
-          policy::client_ranked::ensure_same_tile_boxes(&cli.catalog, &catalog)?;
+          policy::client_ranked::ensure_same_tile_boxes(prepared.catalog()?, &catalog)?;
           quality = Some(model);
         }
       }
-      let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets(), quality).await?;
+      let offsets: Vec<u64> = serde_json::from_value(prepared.catalog()?["index_offsets"].clone())?;
+      let tiling = Some(predictors::tiling_hash(&offsets));
+      let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets(), tiling, quality).await?;
       client_core::run(moq_conn, prepared, policy).await
     }
     Command::MoqsplatView => {
@@ -174,7 +177,7 @@ async fn main() -> Result<(), anyhow::Error> {
         guard: cli.guard,
       };
       let prepared = client_core::prepare(core)?;
-      let policy = policy::client_ranked::ClientRanked::new(config, &prepared.cfg().out_dir)?;
+      let policy = policy::client_ranked::ClientRanked::new(config, prepared.catalog()?, &prepared.cfg().out_dir)?;
       client_core::run(moq_conn, prepared, policy).await
     }
     Command::Fetch => {

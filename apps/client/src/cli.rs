@@ -285,11 +285,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 15)]
     pub fps: u32,
 
-    /// Render width in pixels (subscribe; moqsplat-view --tile-model visibility-distance: the in-view test's image width)
+    /// Render width in pixels (subscribe; moqsplat-view, vcuts-view: the in-view tests' image: visibility-distance ranking, buffer, whole tiles)
     #[arg(long, default_value_t = 800)]
     pub width: u32,
 
-    /// Render height in pixels (subscribe; moqsplat-view --tile-model visibility-distance: the in-view test's image height)
+    /// Render height in pixels (subscribe; moqsplat-view, vcuts-view: the in-view tests' image, as --width)
     #[arg(long, default_value_t = 800)]
     pub height: u32,
 
@@ -305,7 +305,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 0)]
     pub sid: u32,
 
-    /// moqsplat-view: catalog.json of the MoQSplat dataset (data/<scene>_moqsplat); vcuts-view with --buffer-mb: of the server dataset (data/<scene>_equal_count)
+    /// moqsplat-view: catalog.json of the dataset it streams; vcuts-view: of the server dataset (data/<scene>_equal_count; its tile offsets are checked against every batch)
     #[arg(long, default_value = "")]
     pub catalog: String,
 
