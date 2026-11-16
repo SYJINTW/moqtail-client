@@ -32,6 +32,7 @@ use predictors::viewport::C2w;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -271,7 +272,7 @@ pub struct ClientRanked {
   chosen: Vec<Option<usize>>,
   reply_tx: mpsc::UnboundedSender<SubReply>,
   reply_rx: mpsc::UnboundedReceiver<SubReply>,
-  next_req: u64,
+  next_req: Arc<AtomicU64>,
   updates: u64,
 }
 
@@ -354,7 +355,7 @@ impl ClientRanked {
       chosen: vec![None; groups],
       reply_tx,
       reply_rx,
-      next_req: 1,
+      next_req: Arc::new(AtomicU64::new(1)),
       updates: 0,
     })
   }
@@ -548,11 +549,9 @@ impl DeliveryPolicy for ClientRanked {
           if let Some(w) = &mut self.prio_csv {
             writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
           }
-          let req = self.next_req;
-          self.next_req += 1;
           // from the first object: the relay serves a late joiner the cached track
-          let sub = Subscribe::new_absolute_start(
-            req,
+          let mut sub = Subscribe::new_absolute_start(
+            0, // set per attempt below
             Tuple::from_utf8_path(&cfg.namespace),
             TupleField::from_utf8(&cat.track_names[i]),
             Location::new(0, 0),
@@ -563,14 +562,20 @@ impl DeliveryPolicy for ClientRanked {
             ],
           );
           // the guard can start before the publisher announced its namespace: retry for up to 60 s
-          let (conn, stx, name, guard) = (ctx.conn.clone(), self.reply_tx.clone(), cat.track_names[i].clone(), cfg.guard);
+          let (conn, stx, name, guard, next_req) =
+            (ctx.conn.clone(), self.reply_tx.clone(), cat.track_names[i].clone(), cfg.guard, self.next_req.clone());
           let name_log = name.clone();
           let (track_of, subs_csv) = (self.track_of.clone(), ctx.subscribes.clone());
           tokio::spawn(async move {
             let t_sub = t0.elapsed().as_secs_f64();
+            let mut req = 0;
             let reply: Result<(u64, ControlStreamHandler)> = async {
               let mut tries = 0;
               loop {
+                // every attempt is a new request (MoQT: request ids are unique in a session): the relay keeps
+                // per-request state by id, so a reused id lets its cleanup of the earlier attempt remove the new one's
+                req = next_req.fetch_add(1, Ordering::Relaxed);
+                sub.request_id = req;
                 let (send, recv) = conn.open_bi().await?;
                 let mut rs = ControlStreamHandler::new(send, recv);
                 rs.send(&ControlMessage::Subscribe(Box::new(sub.clone()))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
@@ -596,8 +601,7 @@ impl DeliveryPolicy for ClientRanked {
           // changed priority on a track still downloading: REQUEST_UPDATE
           if got_now.get(&*alias).copied().unwrap_or(0) < self.size[i] {
             if prio != *old {
-              let up = RequestUpdate::new(self.next_req, *req, vec![MessageParameter::new_subscriber_priority(prio)]);
-              self.next_req += 1;
+              let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
               let _ = utx.send(up);
               *old = prio;
               self.updates += 1;
