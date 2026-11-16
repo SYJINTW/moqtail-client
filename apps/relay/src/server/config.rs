@@ -15,8 +15,7 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use moqtail::model::control::constant::SUPPORTED_VERSIONS;
-use socket2::{Domain, Socket, Type};
-use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::Ipv6Addr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::{error, info};
@@ -252,15 +251,7 @@ impl AppConfig {
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto_config));
     server_config.transport_config(Arc::new(self.transport_config(Arc::new(RateProbe::default()))?));
 
-    let socket = bind_dual_stack_udp_socket(port)?;
-    let runtime = quinn::default_runtime()
-      .ok_or_else(|| anyhow::anyhow!("no async runtime found for QUIC endpoint"))?;
-    let endpoint = quinn::Endpoint::new(
-      quinn::EndpointConfig::default(),
-      Some(server_config.clone()),
-      socket,
-      runtime,
-    )?;
+    let endpoint = moqtail::transport::udp::quic_endpoint((Ipv6Addr::UNSPECIFIED, port).into(), Some(server_config.clone()))?;
 
     Ok((endpoint, server_config))
   }
@@ -324,19 +315,6 @@ impl AppConfig {
   pub fn is_cache_tti(&self) -> bool {
     matches!(self.cache_expiration_type, CacheExpirationType::Tti)
   }
-}
-
-/// Binds a UDP socket on `[::]:port` with IPv6 dual-stack explicitly enabled, matching
-/// `wtransport`'s own `with_bind_default()` (`IpBindConfig::InAddrAnyDual`) semantics.
-/// `quinn::Endpoint::server`'s plain `UdpSocket::bind` leaves dual-stack to the OS
-/// default, which isn't guaranteed across platforms, so this is done explicitly.
-fn bind_dual_stack_udp_socket(port: u16) -> Result<UdpSocket> {
-  let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
-  socket.set_only_v6(false)?;
-  let addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, port).into();
-  socket.bind(&addr.into())?;
-  socket.set_nonblocking(true)?;
-  Ok(socket.into())
 }
 
 #[cfg(test)]

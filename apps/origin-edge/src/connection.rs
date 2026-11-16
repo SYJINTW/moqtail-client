@@ -159,7 +159,7 @@ impl MoqConnection {
     server: &str,
     no_cert_validation: bool,
   ) -> Result<TransportConnection> {
-    let c = ClientConfig::builder().with_bind_default();
+    let c = ClientConfig::builder().with_bind_socket(moqtail::transport::udp::quic_socket((std::net::Ipv6Addr::UNSPECIFIED, 0).into())?);
 
     let tls_config = if no_cert_validation {
       tls::client::build_default_tls_config(
@@ -259,7 +259,7 @@ impl MoqConnection {
     } else {
       "0.0.0.0:0".parse()?
     };
-    let endpoint = quinn::Endpoint::client(bind_addr)?;
+    let endpoint = moqtail::transport::udp::quic_endpoint(bind_addr, None)?;
 
     info!("Connecting via raw QUIC to {}:{}", host, port);
     let remote_addr = resolve_host_port(host, port).await?;
