@@ -379,7 +379,7 @@ impl Session {
         stream = context.connection.accept_bi() => {
           match stream {
             Ok((send, recv)) => {
-              send.set_priority(i32::MAX); // request replies (SUBSCRIBE_OK, ...) first, as on the control stream
+              send.set_priority(i32::MAX); // request replies (SUBSCRIBE_OK, ...) first, as on the control stream (in turns with lost data)
               let ctx = context.clone();
               tokio::spawn(async move {
                 Self::handle_request_stream(ctx, send, recv).await;

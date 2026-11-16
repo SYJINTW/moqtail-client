@@ -190,6 +190,11 @@ impl SendBuffer {
         self.unacked_len == 0
     }
 
+    /// Whether sent data was declared lost and waits to be sent again
+    pub(super) fn has_retransmits(&self) -> bool {
+        !self.retransmits.is_empty()
+    }
+
     /// Whether there's data to send
     ///
     /// There may be sent unacknowledged data even when this is false.

@@ -141,6 +141,17 @@ impl Send {
         self.pending.offset()
     }
 
+    /// The stream's place in the send queue: the top priority (i32::MAX, shared in turns with the application's own
+    /// top streams) while it holds lost data, its own priority otherwise. RFC 9000 §13.3: "Endpoints SHOULD prioritize
+    /// retransmission of data over sending new data, unless priorities specified by the application indicate
+    /// otherwise"; application priorities do not decide here, because the bytes after the gap have already crossed
+    /// the link and stay unreadable until it is filled. QUICHE (Chromium) sends all lost data before any new data
+    /// (`QuicSession::OnCanWrite`). A lost FIN-only frame holds no data and still waits at the stream's priority: the
+    /// peer learns of the end late, but no bytes are held.
+    pub(super) fn queue_priority(&self) -> i32 {
+        if self.pending.has_retransmits() { i32::MAX } else { self.priority }
+    }
+
     pub(super) fn is_pending(&self) -> bool {
         self.pending.has_unsent_data() || self.fin_pending
     }

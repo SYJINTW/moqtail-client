@@ -365,9 +365,10 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
-        if stream.priority != priority {
-            stream.priority = priority;
-            self.state.pending.reprioritize(self.id, priority);
+        let before = stream.queue_priority();
+        stream.priority = priority;
+        if stream.queue_priority() != before {
+            self.state.pending.reprioritize(self.id, stream.queue_priority());
         }
         Ok(())
     }

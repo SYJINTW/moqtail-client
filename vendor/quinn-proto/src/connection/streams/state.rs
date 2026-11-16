@@ -647,9 +647,9 @@ impl StreamsState {
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
                 if fair {
-                    self.pending.push_pending(id, stream.priority);
+                    self.pending.push_pending(id, stream.queue_priority());
                 } else {
-                    self.pending.reinsert_pending(id, stream.priority);
+                    self.pending.reinsert_pending(id, stream.queue_priority());
                 }
             }
 
@@ -738,11 +738,16 @@ impl StreamsState {
         if stream.is_reset() {
             return;
         }
-        if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
-        }
+        let (queued, before) = (stream.is_pending(), stream.queue_priority());
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
+        if !queued {
+            self.pending.push_pending(frame.id, stream.queue_priority());
+        } else if stream.queue_priority() != before {
+            // re-sort only when the stream's place changes: a re-sort costs O(queued streams) and one loss burst
+            // declares many frames lost
+            self.pending.reprioritize(frame.id, stream.queue_priority());
+        }
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {
@@ -1718,6 +1723,113 @@ mod tests {
         let mut buf = Vec::with_capacity(1000);
         let meta = server.write_stream_frames(&mut buf, 40, true);
         assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_b);
+    }
+
+    #[test]
+    fn lost_data_goes_before_new_data_of_higher_priority() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_low = streams.open(Dir::Bi).unwrap();
+        let id_high = streams.open(Dir::Bi).unwrap();
+
+        // The low-priority stream sends its data alone, then the packet carrying it is lost
+        let mut low = SendStream {
+            id: id_low,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        assert_eq!(low.write(&[0; 100]).unwrap(), 100);
+        let mut buf = Vec::with_capacity(1000);
+        let sent = server.write_stream_frames(&mut buf, 1000, true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(server.pending.len(), 0);
+
+        // The high-priority stream has new data queued when the loss is declared
+        let mut high = SendStream {
+            id: id_high,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        high.set_priority(1).unwrap();
+        assert_eq!(high.write(&[0; 200]).unwrap(), 200);
+        server.retransmit(sent[0].clone());
+        assert_eq!(server.pending.len(), 2);
+
+        // The lost range is sent first, then the new data
+        buf.clear();
+        let meta = server.write_stream_frames(&mut buf, 1000, true);
+        assert_eq!(meta.len(), 2);
+        assert_eq!((meta[0].id, meta[0].offsets.clone()), (id_low, 0..100));
+        assert_eq!(meta[1].id, id_high);
+    }
+
+    #[test]
+    fn lost_data_keeps_its_place_when_the_priority_drops() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+
+        // a sends, still has unsent data queued, and its first packet is lost
+        let mut a = SendStream {
+            id: id_a,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        a.set_priority(1).unwrap();
+        assert_eq!(a.write(&[0; 300]).unwrap(), 300);
+        let mut buf = Vec::with_capacity(1000);
+        let sent = server.write_stream_frames(&mut buf, 120, true);
+        assert_eq!((sent.len(), sent[0].id), (1, id_a));
+        let mut b = SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        b.set_priority(2).unwrap();
+        assert_eq!(b.write(&[0; 200]).unwrap(), 200);
+        server.retransmit(sent[0].clone());
+
+        // The application then lowers a below b: the lost range still goes first
+        let mut a = SendStream {
+            id: id_a,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        a.set_priority(0).unwrap();
+        buf.clear();
+        let meta = server.write_stream_frames(&mut buf, 120, true);
+        assert_eq!((meta.len(), meta[0].id, meta[0].offsets.clone()), (1, id_a, sent[0].offsets.clone()));
+        buf.clear();
+        let meta = server.write_stream_frames(&mut buf, 1000, true);
         assert_eq!(meta[0].id, id_b);
     }
 

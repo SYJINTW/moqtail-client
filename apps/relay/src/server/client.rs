@@ -422,7 +422,7 @@ impl MOQTClient {
   }
 
   /// Re-prioritise an open send stream (REQUEST_UPDATE with a new subscriber priority); quinn moves the data it has
-  /// queued on the stream to the new place in its send order at once.
+  /// queued on the stream to the new place in its send order at once, once the stream's lost data, sent first, is out.
   pub async fn set_stream_priority(&self, stream_id: &StreamId, priority: i32) {
     let key = stream_id.get_stream_id().to_string();
     let stream = self.get_stream_map(stream_id).read().await.get(key.as_str()).cloned();
