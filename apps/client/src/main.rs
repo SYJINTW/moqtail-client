@@ -170,7 +170,6 @@ async fn main() -> Result<(), anyhow::Error> {
         tile_quality_dir: cli.tile_quality_dir,
         width: cli.width,
         height: cli.height,
-        known_mbps: cli.known_mbps,
         trace: core.trace.clone(),
         guard: cli.guard,
       };

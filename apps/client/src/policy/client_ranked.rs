@@ -52,7 +52,6 @@ pub struct ClientRankedConfig {
   pub tile_model: TileModelSource,
   pub buffer_policy: crate::buffer::Policy,
   pub tile_quality_dir: Option<String>,
-  pub known_mbps: f64,
   pub width: u32,
   pub height: u32,
   pub trace: Option<String>,
@@ -283,7 +282,7 @@ impl ClientRanked {
     let cat_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg.catalog)?)?;
     let n = cat.track_names.len();
     let size = (0..n).map(|i| cat.track_bytes(i)).collect();
-    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json, cfg.known_mbps)?) } else { None };
+    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(&cat_json)?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
     let (spec, catalog) = tile_quality_files(None, &cfg.catalog);
     let online = match cfg.tile_model {
@@ -364,7 +363,6 @@ impl ClientRanked {
     use clap::ValueEnum;
     serde_json::json!({
       "delivery": self.cfg.delivery.to_possible_value().unwrap().get_name(),
-      "known_mbps": self.cfg.known_mbps,
     })
   }
 }
@@ -372,6 +370,10 @@ impl ClientRanked {
 impl DeliveryPolicy for ClientRanked {
   fn client_json(&self) -> Option<serde_json::Value> {
     Some(self.json())
+  }
+
+  fn link_rate(&self) -> bool {
+    self.whole.is_some()
   }
 
   fn decoder(&self) -> Arc<dyn Decoder> {
@@ -461,7 +463,10 @@ impl DeliveryPolicy for ClientRanked {
         let track: Vec<usize> = (0..cat.groups.len()).map(|g| g * cat.n_layers + self.chosen[g].unwrap_or(p.dir[g])).collect();
         let got_i: Vec<u64> = (0..n).map(|i| self.subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
         Some(match (&mut self.whole, &ctx.trace) {
-          (Some(w), Some(t)) => w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64()),
+          (Some(w), Some(t)) => {
+            let rate = Some(ctx.link_rate.bytes_per_s()).filter(|&r| r > 0.0).unwrap_or_else(initial_rate);
+            w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64(), rate)
+          }
           _ => delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_i, &self.asked),
         })
       }
@@ -697,4 +702,15 @@ mod tests {
     assert_eq!(priority(&EYE, &[0.0, 0.0, -50.0], 0.5, 0.5, 50.0), 128); // at D_max ahead: ΔP = 0.5
     assert_eq!(priority(&EYE, &[25.0, 0.0, 0.0], 0.5, 0.5, 50.0), 191); // half D_max, 90° off: ΔP = 0.25
   }
+}
+
+/// QUIC's initial rate (BBR's initial window over the initial RTT), bytes/s: the whole-tile budget until the relay's
+/// first rate sample arrives.
+fn initial_rate() -> f64 {
+  use wtransport::quinn::congestion::{BbrConfig, ControllerFactory};
+  static INITIAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+  *INITIAL.get_or_init(|| {
+    let window = Arc::new(BbrConfig::default()).build(std::time::Instant::now(), 1200).initial_window();
+    predictors::link_rate::initial_bytes_per_s(window)
+  })
 }

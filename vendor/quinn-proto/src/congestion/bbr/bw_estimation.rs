@@ -15,6 +15,8 @@ struct SentMark {
     acked_time: Option<Instant>,
     /// send time of the packet acked last when this one was sent
     first_sent_time: Instant,
+    /// sent in an app-limited phase: its rate sample shows what the sender offered, not what the path carries
+    app_limited: bool,
 }
 
 /// Delivery rate per packet (draft-cheng-iccrg-delivery-rate-estimation): bytes delivered between a packet's
@@ -27,9 +29,24 @@ pub(crate) struct BandwidthEstimation {
     sent_marks: VecDeque<SentMark>,
     max_filter: MinMax,
     acked_at_last_window: u64,
+    /// app-limited phase (draft-cheng-iccrg-delivery-rate-estimation 3.4, Chromium BandwidthSampler): it ends when a
+    /// packet sent after `app_limited_end` (the last packet sent at the latest `on_app_limited`; None: none sent) is acked
+    app_limited: bool,
+    app_limited_end: Option<Instant>,
+    last_sample_app_limited: bool,
 }
 
 impl BandwidthEstimation {
+    pub(crate) fn on_app_limited(&mut self) {
+        self.app_limited = true;
+        self.app_limited_end = self.sent_marks.back().map(|m| m.sent);
+    }
+
+    /// whether the latest rate sample came from a packet sent in an app-limited phase
+    pub(crate) fn last_sample_app_limited(&self) -> bool {
+        self.last_sample_app_limited
+    }
+
     pub(crate) fn on_sent(&mut self, now: Instant, _bytes: u64) {
         if self.sent_marks.len() == MAX_TRACKED_PACKETS {
             self.sent_marks.pop_front();
@@ -39,6 +56,7 @@ impl BandwidthEstimation {
             total_acked: self.total_acked,
             acked_time: self.acked_time,
             first_sent_time: *self.first_sent_time.get_or_insert(now),
+            app_limited: self.app_limited,
         });
     }
 
@@ -48,10 +66,12 @@ impl BandwidthEstimation {
         sent: Instant,
         bytes: u64,
         round: u64,
-        app_limited: bool,
     ) {
         self.total_acked += bytes;
         self.acked_time = Some(now);
+        if self.app_limited && self.app_limited_end.is_none_or(|end| sent > end) {
+            self.app_limited = false;
+        }
 
         while self.sent_marks.front().is_some_and(|m| m.sent < sent) {
             self.sent_marks.pop_front();
@@ -69,7 +89,8 @@ impl BandwidthEstimation {
         ) else {
             return;
         };
-        if !app_limited || bandwidth > self.max_filter.get() {
+        self.last_sample_app_limited = mark.app_limited;
+        if !mark.app_limited || bandwidth > self.max_filter.get() {
             self.max_filter.update_max(round, bandwidth);
         }
     }
@@ -78,7 +99,7 @@ impl BandwidthEstimation {
         self.total_acked - self.acked_at_last_window
     }
 
-    pub(crate) fn end_acks(&mut self, _current_round: u64, _app_limited: bool) {
+    pub(crate) fn end_acks(&mut self) {
         self.acked_at_last_window = self.total_acked;
     }
 
@@ -129,7 +150,7 @@ mod tests {
                 let (sent, ack) = inflight.pop_front().unwrap();
                 now = ack;
                 let round = first_round + (ack - t0).as_nanos() as u64 / RTT.as_nanos() as u64;
-                est.on_ack(ack, sent, PACKET, round, false);
+                est.on_ack(ack, sent, PACKET, round);
             } else {
                 now = next_send;
                 est.on_sent(now, PACKET);
@@ -189,7 +210,7 @@ mod tests {
                 sent_iter.next();
             }
             let round = (ack - t0).as_nanos() as u64 / RTT.as_nanos() as u64;
-            est.on_ack(ack, sent, PACKET, round, false);
+            est.on_ack(ack, sent, PACKET, round);
             max_seen = max_seen.max(est.get_estimate());
         }
         assert!(max_seen as f64 <= rate as f64 * 1.25, "estimate {} above 1.25 x {}", max_seen, rate);
@@ -206,34 +227,51 @@ mod tests {
         for &s in &early {
             est.on_sent(s, PACKET);
         }
-        est.on_ack(at(19_800), at(0), PACKET, 0, false);
+        est.on_ack(at(19_800), at(0), PACKET, 0);
         est.on_sent(at(19_900), PACKET); // sent right after an ack ...
         let before = est.get_estimate();
         for (i, &s) in early.iter().enumerate() {
-            est.on_ack(at(20_000 + i as u64), s, PACKET, 1, false); // ... acked in a bunch with 20 older packets
+            est.on_ack(at(20_000 + i as u64), s, PACKET, 1); // ... acked in a bunch with 20 older packets
         }
-        est.on_ack(at(20_020), at(19_900), PACKET, 1, false);
+        est.on_ack(at(20_020), at(19_900), PACKET, 1);
         // 25 kB over 0.2 ms would be 110 MB/s; the packets left 20 ms apart: about 1.3 MB/s
         assert!(est.get_estimate() <= before.max(3_000_000), "estimate {}", est.get_estimate());
     }
 
     #[test]
-    fn app_limited_samples_below_the_max_are_ignored() {
+    fn samples_of_an_idle_sender_never_replace_the_estimate() {
+        // A sender that runs out of data between packets (a reused server waiting for its next viewer): its slow samples
+        // are app-limited per packet, so they cannot replace the estimate even after the max filter's window has passed.
         let mut est = BandwidthEstimation::default();
         let t0 = Instant::now();
-        let send = |est: &mut BandwidthEstimation, i: u64, gap_ms: u64, app_limited: bool| {
-            let sent = t0 + Duration::from_millis(i * gap_ms);
-            est.on_sent(sent, PACKET);
-            est.on_ack(sent + RTT, sent, PACKET, i, app_limited);
-        };
-        for i in 0..50 {
-            send(&mut est, i, 1, false);
-        }
+        let t = run_link(&mut est, t0, 12_500_000, 30, 0) + RTT; // after the link's last packet
         let before = est.get_estimate();
-        assert!(before > 0);
-        for i in 50..60 {
-            send(&mut est, i, 500, true);
+        for i in 0..40u64 {
+            est.on_app_limited();
+            let sent = t + Duration::from_millis(100 * i);
+            est.on_sent(sent, PACKET);
+            est.on_ack(sent + RTT, sent, PACKET, 30 + 5 * i);
+            assert!(est.last_sample_app_limited());
         }
         assert_eq!(est.get_estimate(), before);
+    }
+
+    #[test]
+    fn the_app_limited_phase_ends_with_the_ack_of_a_packet_sent_in_it() {
+        let mut est = BandwidthEstimation::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        est.on_sent(at(0), PACKET);
+        est.on_app_limited(); // phase ends once a packet sent after at(0) is acked
+        est.on_sent(at(1), PACKET);
+        est.on_ack(at(20), at(0), PACKET, 0);
+        est.on_sent(at(21), PACKET); // still in the phase: at(1) not yet acked
+        est.on_ack(at(21), at(1), PACKET, 1);
+        assert!(est.last_sample_app_limited());
+        est.on_sent(at(22), PACKET); // phase over
+        est.on_ack(at(41), at(21), PACKET, 2);
+        assert!(est.last_sample_app_limited());
+        est.on_ack(at(42), at(22), PACKET, 2);
+        assert!(!est.last_sample_app_limited());
     }
 }

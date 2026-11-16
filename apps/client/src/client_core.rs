@@ -8,7 +8,7 @@
 //! the evicted tiles wait for the next report (`BufferReport`, the policy's pose reporter takes it); the policy hears
 //! which tracks went (`DeliveryPolicy::evicted`), then `DeliveryPolicy::tick`.
 //! Writes `arrivals.csv` (`arrivals.rs`), `subscribes.csv`, `link_log.csv`, `bw_estimate.csv`, `pose_error.csv`,
-//! `buffer.csv`, `evictions.csv`.
+//! `buffer.csv`, `evictions.csv`, and with `link_rate` `link_rate.csv` (the relay's QUIC rate toward this client).
 
 use crate::arrivals::{ArrivalLog, Kept, Units};
 use crate::buffer::{ClientBuffer, Policy};
@@ -17,9 +17,16 @@ use crate::connection::MoqConnection;
 use crate::estimates::PoseSource;
 use crate::nerf_trace::NeRfDatasetJson;
 use anyhow::Result;
+use moqtail::model::common::tuple::{Tuple, TupleField};
+use moqtail::model::control::constant::GroupOrder;
+use moqtail::model::control::control_message::ControlMessage;
+use moqtail::model::control::subscribe::Subscribe;
 use moqtail::model::data::object::Object;
+use moqtail::model::parameter::message_parameter::MessageParameter;
+use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::data_stream_handler::RecvDataStream;
+use predictors::link_rate::LinkRate;
 use predictors::viewport::C2w;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -136,6 +143,8 @@ pub struct Ctx {
   pub received: Arc<AtomicU64>,
   /// client bandwidth estimate, f64 bits of bytes/s (0 = none yet); None = `--bw-estimator off`
   pub bw_estimate: Option<Arc<AtomicU64>>,
+  /// the relay's QUIC rate toward this client (`CoreConfig::link_rate`)
+  pub link_rate: Arc<LinkRateCell>,
   /// this loop turn: seconds since `t0`, trace frame, turn number from 1
   pub t_tick: f64,
   pub frame: usize,
@@ -169,6 +178,10 @@ pub trait DeliveryPolicy {
     None
   }
   fn decoder(&self) -> Arc<dyn Decoder>;
+  /// Whether the policy reads the relay's QUIC rate toward this client (`Ctx::link_rate`); subscribed before the clock starts.
+  fn link_rate(&self) -> bool {
+    false
+  }
   /// Once, with the clock running and the receive loop up.
   async fn start(&mut self, ctx: &Ctx) -> Result<()>;
   /// Per track or tile: may the buffer evict it now.
@@ -229,14 +242,74 @@ fn keep(buffer: &mut ClientBuffer, t: f64, units: &Units) -> Kept {
   }
 }
 
+/// The relay's QUIC rate toward this client: the track's alias once subscribed, the latest rate (f64 bits, bytes/s; 0 = none
+/// yet) and its log.
+pub struct LinkRateCell {
+  alias: AtomicU64,
+  bytes_per_s: AtomicU64,
+  log: Mutex<Option<std::fs::File>>,
+}
+
+impl LinkRateCell {
+  fn new() -> Self {
+    Self { alias: AtomicU64::new(u64::MAX), bytes_per_s: AtomicU64::new(0), log: Mutex::new(None) }
+  }
+
+  /// bytes/s; 0 until the first sample
+  pub fn bytes_per_s(&self) -> f64 {
+    f64::from_bits(self.bytes_per_s.load(Ordering::Relaxed))
+  }
+
+  /// true if `obj` is a sample of the rate track (taken), false for any other track
+  fn take(&self, obj: &Object, t0: Instant) -> bool {
+    if obj.track_alias != self.alias.load(Ordering::Relaxed) {
+      return false;
+    }
+    if let Some(r) = obj.payload.as_deref().and_then(LinkRate::decode) {
+      self.bytes_per_s.store(r.bytes_per_s.to_bits(), Ordering::Relaxed);
+      if let Some(f) = self.log.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{:.4},{:.4},{:.0},{:.5},{},{:?}", t0.elapsed().as_secs_f64(), r.t_s, r.bytes_per_s, r.rtt_s, r.cwnd, r.source);
+      }
+    }
+    true
+  }
+}
+
+/// SUBSCRIBE `rate/self.<pid>`; the returned handler keeps the subscription open.
+async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCell, out_dir: &str) -> Result<ControlStreamHandler> {
+  let track = format!("self.{}", std::process::id());
+  let mut f = std::fs::File::create(format!("{out_dir}/link_rate.csv"))?;
+  writeln!(f, "t_s,t_relay_s,bytes_per_s,rtt_s,cwnd,source")?;
+  *cell.log.lock().unwrap() = Some(f);
+  let sub = Subscribe::new_latest_object(
+    1 << 40, // far above the policy's request ids, which count from 1
+    Tuple::from_utf8_path("rate"),
+    TupleField::from_utf8(&track),
+    vec![
+      MessageParameter::new_subscriber_priority(0),
+      MessageParameter::new_group_order(GroupOrder::Ascending),
+      MessageParameter::new_forward(true),
+    ],
+  );
+  let (send, recv) = conn.open_bi().await?;
+  let mut rs = ControlStreamHandler::new(send, recv);
+  rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE rate/{track}: {e:?}"))?;
+  match rs.next_message().await {
+    Ok(ControlMessage::SubscribeOk(m)) => cell.alias.store(m.track_alias, Ordering::Relaxed),
+    other => anyhow::bail!("SUBSCRIBE rate/{track}: {other:?}"),
+  }
+  Ok(rs)
+}
+
 fn spawn_receive_loop(
   conn: Arc<TransportConnection>, decoder: Arc<dyn Decoder>, received: Arc<AtomicU64>, buffer: Option<Arc<Mutex<ClientBuffer>>>,
-  log: Arc<tokio::sync::Mutex<ArrivalLog>>, t0: Instant,
+  log: Arc<tokio::sync::Mutex<ArrivalLog>>, t0: Instant, link_rate: Arc<LinkRateCell>,
 ) {
   tokio::spawn(async move {
     let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = conn.accept_uni().await {
-      let (decoder, received, buffer, log, pending) = (decoder.clone(), received.clone(), buffer.clone(), log.clone(), pending.clone());
+      let (decoder, received, buffer, log, pending, link_rate) =
+        (decoder.clone(), received.clone(), buffer.clone(), log.clone(), pending.clone(), link_rate.clone());
       tokio::spawn(async move {
         let h = RecvDataStream::new(stream, pending);
         let mut handler = &h;
@@ -244,6 +317,9 @@ fn spawn_receive_loop(
           let (next, obj) = handler.next_object().await;
           let Some(obj) = obj else { break };
           handler = next;
+          if link_rate.take(&obj, t0) {
+            continue;
+          }
           let Some(units) = decoder.decode(&obj) else { continue };
           received.fetch_add(units.counted_bytes(), Ordering::Relaxed);
           let mut t_us = t0.elapsed().as_micros() as u64;
@@ -319,6 +395,11 @@ fn evict<P: DeliveryPolicy>(
 pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut policy: P) -> Result<()> {
   let Prepared { cfg, trace, buffer, .. } = prepared;
   let mut future = buffer.as_ref().and_then(|_| crate::buffer::future_poses_for(cfg.buffer_policy, cfg.buffer_horizon_s));
+  // before the clock: the policy then starts as soon as the others; the rate track's objects wait in accept_uni until the
+  // receive loop, which knows the track's alias by then
+  let link_rate = Arc::new(LinkRateCell::new());
+  let _link_rate_sub =
+    if policy.link_rate() { Some(subscribe_link_rate(&moq.connection, &link_rate, &cfg.out_dir).await?) } else { None };
   let t0 = Instant::now();
   let t0_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
   if let Some(mut j) = policy.client_json() {
@@ -335,7 +416,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
   let decoder = policy.decoder();
   let log = Arc::new(tokio::sync::Mutex::new(ArrivalLog::new(&cfg.out_dir, decoder.batches(), buffer.is_some())?));
   let conn = moq.connection.clone();
-  spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0);
+  spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0, link_rate.clone());
   spawn_link_log(conn.clone(), received.clone(), &cfg.out_dir, t0)?;
   let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
   let bw_estimate = match bw_kind {
@@ -356,6 +437,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     subscribes: SubscribeLog::create(&cfg.out_dir)?,
     received,
     bw_estimate,
+    link_rate,
     t_tick: 0.0,
     frame: 0,
     ticks: 0,

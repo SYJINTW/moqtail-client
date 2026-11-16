@@ -102,7 +102,7 @@ pub enum Delivery {
   Weight,
   /// --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot takes the best quality per byte
   Window,
-  /// LTS-like: whole tiles in view, by rank, as many as one 500 ms window's budget (--known-mbps) holds
+  /// LTS-like: whole tiles in view, by rank, as many as one 500 ms window's budget holds at the relay's QUIC rate toward the client
   Whole,
 }
 
@@ -379,8 +379,4 @@ pub struct Cli {
     /// (data/export_tile_model.py); default the --catalog's folder (moqsplat-view). vcuts-view: required, with the same tiles as --catalog
     #[arg(long)]
     pub tile_quality_dir: Option<String>,
-
-    /// moqsplat-view --delivery whole: link rate in Mbit/s the whole-tile request budget assumes
-    #[arg(long, default_value_t = 0.0)]
-    pub known_mbps: f64,
 }

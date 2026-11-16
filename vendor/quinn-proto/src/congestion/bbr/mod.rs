@@ -62,7 +62,7 @@ pub struct Bbr {
 
 impl Bbr {
     /// Construct a state using the given `config` and current time `now`
-    pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
+    pub fn new(config: Arc<BbrConfig>, now: Instant, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
         Self {
             config,
@@ -85,7 +85,7 @@ impl Bbr {
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
+            probe_rtt_last_started_at: Some(now), // the min RTT filter's 10 s start at init (draft-cardwell-iccrg-bbr)
             min_rtt: Default::default(),
             exiting_quiescence: false,
             pacing_rate: 0,
@@ -324,7 +324,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
@@ -392,6 +392,10 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
+    fn on_app_limited(&mut self) {
+        self.max_bandwidth.on_app_limited();
+    }
+
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
         self.max_bandwidth.on_sent(now, bytes);
@@ -406,7 +410,7 @@ impl Controller for Bbr {
         rtt: &RttEstimator,
     ) {
         self.max_bandwidth
-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+            .on_ack(now, sent, bytes, self.round_count);
         self.acked_bytes += bytes;
         // BBR's own min RTT filter: the smallest sample since the last ProbeRtt, the latest sample while expired. The
         // connection's lifetime minimum would keep a round trip from before a rise of the path's delay for good, and with
@@ -431,7 +435,7 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
+        self.max_bandwidth.end_acks();
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -453,7 +457,7 @@ impl Controller for Bbr {
         }
 
         if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(app_limited);
+            self.check_if_full_bw_reached(self.max_bandwidth.last_sample_app_limited());
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
@@ -542,8 +546,8 @@ impl Default for BbrConfig {
 }
 
 impl ControllerFactory for BbrConfig {
-    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(Bbr::new(self, current_mtu))
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Bbr::new(self, now, current_mtu))
     }
 }
 
@@ -661,12 +665,13 @@ mod tests {
 
     #[test]
     fn min_rtt_follows_a_path_delay_that_rose_after_the_handshake() {
-        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         let t0 = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), t0, 1200);
         let mut rtt = RttEstimator::new(Duration::from_millis(3));
         // as in Connection: the controller sees the RTT estimator before this ACK's sample is added
         bbr.on_ack(t0, t0, 1200, false, &rtt);
         bbr.on_end_acks(t0, 0, false, Some(1));
+        assert_ne!(bbr.mode, Mode::ProbeRtt); // a new connection does not start with a ProbeRtt
         rtt.update(Duration::ZERO, Duration::from_millis(3)); // a round trip before the path's delay rose to 40 ms
         assert_eq!(bbr.min_rtt, Duration::from_millis(3));
         for i in 1..=24u64 {
@@ -677,5 +682,33 @@ mod tests {
         }
         assert_eq!(rtt.min(), Duration::from_millis(3)); // the connection's lifetime minimum stays
         assert_eq!(bbr.min_rtt, Duration::from_millis(42)); // BBR's own filter moved on
+    }
+
+    #[test]
+    fn control_traffic_alone_does_not_end_startup() {
+        // a server-relay connection that only carries control messages over 130 ms for 20 rounds
+        let t0 = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), t0, 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(130));
+        for pn in 1..=20u64 {
+            let sent = t0 + Duration::from_millis(130 * pn);
+            bbr.on_app_limited();
+            bbr.on_sent(sent, 100, pn);
+            let now = sent + Duration::from_millis(130);
+            bbr.on_ack(now, sent, 100, true, &rtt);
+            bbr.on_end_acks(now, 0, true, Some(pn));
+        }
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert!(!bbr.is_at_full_bandwidth);
+    }
+
+    #[test]
+    fn startup_window_stops_at_its_target() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), Instant::now(), 1200);
+        bbr.acked_bytes = bbr.init_cwnd; // past the initial window; no bandwidth sample: target = initial window
+        for _ in 0..100 {
+            bbr.calculate_cwnd(1200, 0);
+        }
+        assert!(bbr.cwnd <= bbr.get_target_cwnd(bbr.cwnd_gain) + 1200, "cwnd {}", bbr.cwnd);
     }
 }

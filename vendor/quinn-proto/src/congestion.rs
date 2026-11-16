@@ -19,6 +19,10 @@ pub trait Controller: Send + Sync {
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}
 
+    /// The sender has nothing to send while the window and the pacer would allow it: packets sent from now on, until
+    /// one of them is acked, cannot show the path's rate (draft-cheng-iccrg-delivery-rate-estimation, `C.app_limited`)
+    fn on_app_limited(&mut self) {}
+
     /// Packet deliveries were confirmed
     ///
     /// `app_limited` indicates whether the connection was blocked on outgoing

@@ -5,6 +5,8 @@
 //! every `SAMPLE_INTERVAL`, group 0, one subgroup, none before BBR's first delivery-rate sample (`PathStats::delivery_rate` is `None` until then).
 //! The rate is what the viewer connection's congestion controller sends at: the oracle's rate (`rate_probe.rs`), or BBR's own bandwidth estimate (`PathStats::delivery_rate` of the vendored quinn-proto); the object says which
 //! (`RateSource`). Only raw-QUIC viewers have a probe.
+//! A client asks for its own connection's rate with `rate/self.<id>` (`<id>` unique per client, so the track is its own):
+//! the LTS-like client budgets its whole-tile requests with it.
 use crate::server::client::MOQTClient;
 use crate::server::rate_probe;
 use crate::server::session_context::{PendingRequest, SessionContext};
@@ -33,6 +35,8 @@ use tracing::{info, warn};
 /// Namespace a viewer SUBSCRIBEs its data in (`edge/<sid>`, the server's namespace).
 const VIEWER_NAMESPACE: &str = "edge";
 pub const RATE_NAMESPACE: &str = "rate";
+/// Track-name prefix for the subscriber's own connection.
+const SELF_PREFIX: &str = "self.";
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const PUBLISHER_PRIORITY: u8 = 128;
 
@@ -63,7 +67,8 @@ pub fn connection_closed(stable_id: usize) {
   viewers().lock().unwrap().retain(|_, c| c.stable_id() != stable_id);
 }
 
-/// Answers SUBSCRIBE `rate/<sid>` from the edge sender: the first one starts the track and its sampler.
+/// Answers SUBSCRIBE `rate/<sid>` from the edge sender, or `rate/self.<id>` from a client for its own connection: the
+/// first one starts the track and its sampler.
 pub async fn serve(
   client: Arc<MOQTClient>,
   stream_handler: &mut ControlStreamHandler,
@@ -71,7 +76,7 @@ pub async fn serve(
   context: Arc<SessionContext>,
 ) -> Result<(), TerminationCode> {
   let sid = sub.track_name.to_string();
-  let viewer = viewers().lock().unwrap().get(&sid).cloned();
+  let viewer = if sid.starts_with(SELF_PREFIX) { Some(client.connection.clone()) } else { viewers().lock().unwrap().get(&sid).cloned() };
   let probe = viewer.as_ref().and_then(|c| rate_probe::get(c.stable_id()));
   let quic = match viewer.as_deref() {
     Some(TransportConnection::Quic(q)) => Some(q.clone()),
@@ -97,7 +102,7 @@ pub async fn serve(
       Ok(subscription) => {
         client.subscriptions.add_subscription(full_track_name.clone(), Arc::downgrade(&subscription)).await;
       }
-      Err(_) => warn!("[rate] rate/{}: the edge subscribed twice", sid),
+      Err(_) => warn!("[rate] rate/{}: subscribed twice", sid),
     }
     track.relay_track_id
   };

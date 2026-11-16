@@ -950,6 +950,9 @@ impl Connection {
         }
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
+        if self.app_limited && self.path.in_flight.bytes < self.path.congestion.window() {
+            self.path.congestion.on_app_limited();
+        }
 
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
