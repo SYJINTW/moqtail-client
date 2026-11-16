@@ -19,7 +19,7 @@
 //! Spec: cs5262_tile_quic/dlapisgs-utility/.claude/spec_vcuts_moq.md; choices: GS-MOQT/.claude/vcuts_moq_decisions.md.
 
 use crate::connection::MoqConnection;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -67,7 +67,7 @@ pub struct EdgeConfig {
   pub upstream: String,
   pub no_cert_validation: bool,
   pub transport: crate::cli::Transport,
-  pub scheduler_socket: String,
+  pub selector_sockets: Vec<String>,
   pub tick_ms: u64,
   pub streams: usize,
   pub batch: usize,
@@ -285,15 +285,13 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   let up_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
   let mut up_closed = spawn_object_dispatcher(up_conn.clone(), up_routes.clone());
 
-  // scheduler handshake: tile offsets
-  let mut probe = UnixStream::connect(&cfg.scheduler_socket).await?;
-  probe.write_all(&handshake(cfg.bw_source)).await?;
-  let n_tiles = probe.read_u32_le().await.map_err(|e| anyhow::anyhow!("selector closed the handshake (its log says why): {e}"))? as usize;
-  let mut offsets = vec![0u64; n_tiles + 1];
-  for o in offsets.iter_mut() {
-    *o = probe.read_u64_le().await?;
+  // every selector at start-up: a dead one or one on another tiling fails here, not when its first viewer joins
+  let (_, offsets) = selector_handshake(&cfg.selector_sockets[0], cfg.bw_source).await?;
+  for path in &cfg.selector_sockets[1..] {
+    let (_, offs) = selector_handshake(path, cfg.bw_source).await?;
+    anyhow::ensure!(offs == offsets, "selector {path} serves another tiling than {}", cfg.selector_sockets[0]);
   }
-  drop(probe);
+  let n_tiles = offsets.len() - 1;
   info!("[edge] scheduler: {} tiles, {} Gaussians", n_tiles, offsets[n_tiles]);
 
   let t0 = Instant::now();
@@ -409,6 +407,22 @@ fn handshake(bw_source: crate::cli::BwSource) -> [u8; 8] {
   h[..4].copy_from_slice(&REQUEST_VERSION.to_le_bytes());
   h[4..].copy_from_slice(&request_size(bw_source).to_le_bytes());
   h
+}
+
+/// Connects to a Gaussian selector: the handshake, then its tile offsets (n_tiles + 1 prefix sums of Gaussians per tile).
+async fn selector_handshake(path: &str, bw_source: crate::cli::BwSource) -> Result<(UnixStream, Vec<u64>)> {
+  async {
+    let mut s = UnixStream::connect(path).await?;
+    s.write_all(&handshake(bw_source)).await?;
+    let n_tiles = s.read_u32_le().await.context("closed the handshake (its log says why)")? as usize;
+    let mut offsets = vec![0u64; n_tiles + 1];
+    for o in offsets.iter_mut() {
+      *o = s.read_u64_le().await?;
+    }
+    Ok::<_, anyhow::Error>((s, offsets))
+  }
+  .await
+  .with_context(|| format!("selector {path}"))
 }
 
 /// Bytes of the fixed part of one request to the Gaussian selector (edge/scheduler.py REQ / REQ_BW; the client buffer report follows it).
@@ -550,11 +564,9 @@ async fn session(
   } else {
     None
   };
-  let mut sched = UnixStream::connect(&cfg.scheduler_socket).await?;
-  sched.write_all(&handshake(cfg.bw_source)).await?;
-  let n_tiles = sched.read_u32_le().await.map_err(|e| anyhow::anyhow!("selector closed the handshake (its log says why): {e}"))? as usize;
-  let mut skip = vec![0u8; (n_tiles + 1) * 8];
-  sched.read_exact(&mut skip).await?;
+  let path = &cfg.selector_sockets[sid_num as usize % cfg.selector_sockets.len()];
+  let (mut sched, _) = selector_handshake(path, cfg.bw_source).await?; // its offsets were checked at start-up (run)
+  let n_tiles = offsets.len() - 1;
 
   let mut log = moqtail::log::LogFile::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
   // the server's own connection to the relay (QUIC congestion state at the tick: a slow ramp shows up here; datagrams

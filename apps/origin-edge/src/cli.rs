@@ -235,9 +235,11 @@ pub struct Cli {
   #[arg(long, default_value = "moqt://127.0.0.1:4433")]
   pub upstream: String,
 
-  /// Edge only: Unix socket of edge/scheduler.py
-  #[arg(long, default_value = "/tmp/vcuts_scheduler.sock")]
-  pub scheduler_socket: String,
+  /// Edge only: Unix sockets of edge/scheduler.py processes on the same catalog (comma separated); subscriber sid
+  /// is ranked by the socket at sid mod n, so several selectors share the subscribers; the first gives the tile offsets, which
+  /// every other must match
+  #[arg(long, value_delimiter = ',', default_value = "/tmp/vcuts_scheduler.sock")]
+  pub selector_sockets: Vec<String>,
 
   /// Edge only: scheduler tick in ms (must match scheduler.py --tick)
   #[arg(long, default_value_t = 300)]
