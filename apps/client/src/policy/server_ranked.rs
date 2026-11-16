@@ -73,12 +73,13 @@ impl Decoder for BatchDecoder {
 
   fn decode(&self, obj: &Object) -> Option<Units> {
     let p = obj.payload.as_ref()?;
-    if p.len() < 12 {
+    let h = predictors::BATCH_HEADER_BYTES;
+    if p.len() < h {
       return None;
     }
     let word = |i: usize| u32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap());
     let (pose_frame, n, server_tiling) = (word(0), word(1) as usize, word(2));
-    if p.len() < 12 + 4 * n {
+    if p.len() < h + 4 * n {
       warn!("[view] short batch: {} bytes for {} Gaussians", p.len(), n);
       return None;
     }
@@ -87,7 +88,7 @@ impl Decoder for BatchDecoder {
       tracing::error!("server's tiling hash {server_tiling:08x}, the --catalog's {:08x}: client and server read different datasets", self.tiling.unwrap());
       std::process::exit(2);
     }
-    let positions: Vec<u32> = p[12..12 + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let positions: Vec<u32> = p[h..h + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let tiles = if self.offsets.is_empty() {
       vec![]
     } else {

@@ -19,7 +19,7 @@ impl Units {
   pub fn counted_bytes(&self) -> u64 {
     match self {
       Units::Track { bytes, .. } => *bytes,
-      Units::Batch { bytes, .. } => bytes - 12, // without the header: pose_frame, count, tiling hash
+      Units::Batch { bytes, .. } => bytes - predictors::BATCH_HEADER_BYTES as u64,
     }
   }
 }

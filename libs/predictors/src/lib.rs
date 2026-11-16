@@ -5,6 +5,10 @@ pub mod bandwidth;
 pub mod viewport;
 pub mod link_rate;
 
+/// Header of a server batch (edge.rs): pose_frame u32, count u32, tiling hash u32. Bytes counted on both sides
+/// (bandwidth, the selector's backlog) leave it out.
+pub const BATCH_HEADER_BYTES: usize = 12;
+
 /// FNV-1a (32 bit) of a dataset's tile offsets (catalog `index_offsets`, little-endian u64): the server writes it into
 /// every batch, the client compares it with its own catalog's, so both read the same dataset and tiling.
 pub fn tiling_hash(offsets: &[u64]) -> u32 {

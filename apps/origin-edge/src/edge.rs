@@ -670,7 +670,7 @@ async fn session(
     let mut batches: Vec<Bytes> = Vec::with_capacity(n.div_ceil(cfg.batch));
     let mut spz_jobs = Vec::new();
     for chunk in pos.chunks(cfg.batch) {
-      let mut b = Vec::with_capacity(12 + chunk.len() * (4 + cfg.row_bytes));
+      let mut b = Vec::with_capacity(predictors::BATCH_HEADER_BYTES + chunk.len() * (4 + cfg.row_bytes));
       b.extend_from_slice(&pose.frame.to_le_bytes());
       b.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
       b.extend_from_slice(&tiling.to_le_bytes());
@@ -708,6 +708,7 @@ async fn session(
     // one group per tick; subgroup s gets batches s, s+T, s+2T, ... (round-robin in send order). The writes run in
     // their own task so the next tick starts on time; only a full backlog makes the tick wait.
     let bytes: usize = batches.iter().map(|b| b.len()).sum();
+    let payload = bytes - predictors::BATCH_HEADER_BYTES * batches.len(); // what the client counts as received
     if let Ok(e) = write_err_rx.try_recv() {
       return Err(e);
     }
@@ -724,7 +725,7 @@ async fn session(
       drop(slot);
     });
     if matches!(cfg.codec, Codec::Spz { .. }) {
-      last_coded_bytes = bytes as u64;
+      last_coded_bytes = payload as u64;
     }
     let mut rec = Vec::with_capacity(12 + 4 * pos.len());
     rec.extend_from_slice(&group.to_le_bytes());

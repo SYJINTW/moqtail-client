@@ -547,7 +547,7 @@ mod tests {
 
   fn batch(pose_frame: u32, tiles: Vec<usize>) -> Units {
     let n = tiles.len();
-    Units::Batch { pose_frame, positions: (0..n as u32).collect(), tiles, group: 0, subgroup: 0, object: 0, bytes: 12 + 4 * n as u64 }
+    Units::Batch { pose_frame, positions: (0..n as u32).collect(), tiles, group: 0, subgroup: 0, object: 0, bytes: (predictors::BATCH_HEADER_BYTES + 4 * n) as u64 }
   }
 
   #[test]
