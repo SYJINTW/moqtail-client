@@ -73,19 +73,93 @@ impl Drop for LogFile {
   }
 }
 
-/// tracing to stdout through a writer thread (INFO unless `RUST_LOG` says otherwise). Keep the guard in main: dropping
-/// it writes the queued lines (waiting up to about a second). Lines are dropped while 128 000 are queued, and lines
-/// logged after the guard drops or before `std::process::exit` are lost.
+/// tracing to stdout through a writer thread (INFO unless `RUST_LOG` says otherwise; the `freeze` target always at
+/// INFO), and the freeze log (`spawn_freeze_log`, one line a second). Call it inside the tokio runtime. Keep the
+/// guard in main: dropping it writes the queued lines (waiting up to about a second). Lines are dropped while 128 000
+/// are queued, and lines logged after the guard drops or before `std::process::exit` are lost.
 pub fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
   use tracing_subscriber::{EnvFilter, filter::LevelFilter};
   let (stdout, guard) = tracing_appender::non_blocking(std::io::stdout());
+  let filter = EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).from_env_lossy();
   tracing_subscriber::fmt()
     .with_target(true)
     .with_level(true)
-    .with_env_filter(EnvFilter::builder().with_default_directive(LevelFilter::INFO.into()).from_env_lossy())
+    .with_env_filter(filter.add_directive("freeze=info".parse().expect("static directive")))
     .with_writer(stdout)
     .init();
+  spawn_freeze_log(tokio::runtime::Handle::current(), std::time::Duration::from_secs(1), |h| {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    tracing::info!(target: "freeze","worker_stuck_ms_max={:.1} thread_late_ms_max={:.1} tick_late_ms_max={:.1}",
+      ms(h.worker_stuck), ms(h.thread_late), ms(h.tick_late))
+  });
   guard
+}
+
+/// One window (`every`) of the freeze log, each the most in that window.
+#[derive(Debug, Clone, Copy)]
+pub struct Freezes {
+  /// How long a tokio worker stayed active without parking or publishing its counters (tokio publishes them when a
+  /// worker parks and every 61 scheduler ticks, sampled here every 10 ms): one poll lasting X (a disk write or std lock
+  /// on a runtime thread) reads about X; a healthy busy worker reads up to the length of 61 ticks. A worker the
+  /// operating system took off its core mid-poll reads as stuck too; `thread_late` tells the two apart.
+  pub worker_stuck: std::time::Duration,
+  /// How late the freeze-log thread's own 10 ms sleep returned: the operating system's scheduling delay, so machine
+  /// load (a woken worker still waiting for a core looks parked to `worker_stuck`).
+  pub thread_late: std::time::Duration,
+  /// How long a main-thread tick's work ran past the later of its due time and the previous tick's end
+  /// (`note_tick_late`; `#[tokio::main]` runs its future there, not on a worker): the client's tick loop, so a stall
+  /// of S in its body or in waking it reads S, in the window the stall ends, and a loop behind its period reads one
+  /// tick's work, not its backlog. Always 0 in the relay and server, whose main threads only accept connections.
+  pub tick_late: std::time::Duration,
+}
+
+static TICK_LATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A main-thread loop reports how long its tick's work ran past the later of its due time (`Interval::tick` returns
+/// it) and the previous tick's end.
+pub fn note_tick_late(late: std::time::Duration) {
+  TICK_LATE_US.fetch_max(late.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wall-clock ms since 1970 (0 if the clock is before 1970): the time column of the relay and server logs and
+/// client.json's t0.
+pub fn epoch_ms() -> u64 {
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Runtime freezes in every run's own log (the freezes that spoiled runs, `.claude/fixed_bugs.md`): a thread of its
+/// own samples tokio's worker metrics every 10 ms and hands `report` a `Freezes` every `every`. Per worker, because on
+/// a multi-threaded runtime a timer checking for lag runs on an idle worker and fires on time, so one blocked worker
+/// never shows in a timer.
+pub fn spawn_freeze_log(handle: tokio::runtime::Handle, every: std::time::Duration, mut report: impl FnMut(Freezes) + Send + 'static) {
+  use std::time::{Duration, Instant};
+  let period = Duration::from_millis(10);
+  let monitor = move || {
+    let m = handle.metrics();
+    let snap = |i| (m.worker_park_unpark_count(i), m.worker_total_busy_duration(i));
+    let mut workers: Vec<_> = (0..m.num_workers()).map(|i| (snap(i), Instant::now())).collect();
+    let mut window = Instant::now();
+    let (mut stuck, mut late) = (Duration::ZERO, Duration::ZERO);
+    loop {
+      let slept = Instant::now();
+      std::thread::sleep(period);
+      let now = Instant::now();
+      late = late.max((now - slept).saturating_sub(period));
+      for (i, (prev, since)) in workers.iter_mut().enumerate() {
+        let s = snap(i);
+        if s != *prev || s.0 % 2 == 1 {
+          (*prev, *since) = (s, now); // parked (odd count) or progressing
+        }
+        stuck = stuck.max(now - *since);
+      }
+      if now - window >= every {
+        let tick_late = Duration::from_micros(TICK_LATE_US.swap(0, std::sync::atomic::Ordering::Relaxed));
+        report(Freezes { worker_stuck: stuck, thread_late: late, tick_late });
+        (window, stuck, late) = (now, Duration::ZERO, Duration::ZERO);
+      }
+    }
+  };
+  std::thread::Builder::new().name("freeze-log".into()).spawn(monitor).expect("spawn the freeze-log thread");
 }
 
 #[cfg(test)]
@@ -105,6 +179,26 @@ mod tests {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(text.lines().count(), 100_000);
     assert_eq!(text.lines().last(), Some("99999,row"));
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn a_worker_blocked_in_one_poll_shows_in_the_freeze_log() {
+    let ms = std::time::Duration::from_millis;
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_freeze_log(tokio::runtime::Handle::current(), ms(200), move |h| {
+      let _ = tx.send(h);
+    });
+    for _ in 0..50 {
+      tokio::spawn(async move { loop { tokio::time::sleep(ms(1)).await } }); // other workers stay busy and healthy
+    }
+    let (idle, rx) = tokio::task::spawn_blocking(move || (rx.recv().unwrap(), rx)).await.unwrap();
+    tokio::spawn(async move { std::thread::sleep(ms(300)) }); // one worker blocked, as by a disk write on a runtime thread
+    let (blocked, rx) = tokio::task::spawn_blocking(move || ((0..3).map(|_| rx.recv().unwrap().worker_stuck).max().unwrap(), rx)).await.unwrap();
+    note_tick_late(ms(120)); // as the client's tick loop on the main thread reports a late tick
+    let tick = tokio::task::spawn_blocking(move || (0..2).map(|_| rx.recv().unwrap().tick_late).max().unwrap()).await.unwrap();
+    assert!(idle.worker_stuck < ms(50) && idle.tick_late == ms(0), "healthy runtime: {idle:?}");
+    assert!(blocked >= ms(250), "one worker blocked 300 ms: {blocked:?}");
+    assert_eq!(tick, ms(120), "a late main-thread tick");
   }
 
   #[test]

@@ -410,7 +410,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
   let _link_rate_sub =
     if policy.link_rate() { Some(subscribe_link_rate(&moq.connection, &link_rate, &cfg.out_dir).await?) } else { None };
   let t0 = Instant::now();
-  let t0_epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+  let t0_epoch_ms = moqtail::log::epoch_ms();
   if let Some(mut j) = policy.client_json() {
     use clap::ValueEnum;
     j["buffer_mb"] = cfg.buffer_mb.into();
@@ -454,8 +454,9 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
   policy.start(&ctx).await?;
 
   let mut tick = tokio::time::interval(Duration::from_millis(cfg.loop_ms));
+  let mut prev_end = tokio::time::Instant::now();
   loop {
-    tick.tick().await;
+    let due = tick.tick().await;
     ctx.ticks += 1;
     ctx.t_tick = t0.elapsed().as_secs_f64();
     ctx.frame = ((ctx.t_tick * cfg.fps as f64) as usize).min(ctx.n_frames() - 1);
@@ -465,6 +466,11 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     }
     let flow = policy.tick(&mut ctx).await?;
     log.lock().await.flush();
+    // this loop runs on the main thread, where the freeze log's worker counters cannot see it; from the previous tick's
+    // end when the loop is behind its period, so catch-up ticks read their own work, not the backlog
+    let now = tokio::time::Instant::now();
+    moqtail::log::note_tick_late(now - due.max(prev_end));
+    prev_end = now;
     if flow == Flow::Done {
       break;
     }

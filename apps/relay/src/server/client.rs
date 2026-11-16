@@ -852,7 +852,7 @@ fn spawn_send_log(
     let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
     while !closed.load(std::sync::atomic::Ordering::Relaxed) {
       std::thread::sleep(std::time::Duration::from_millis(50));
-      let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+      let ms = moqtail::log::epoch_ms();
       let mut out = String::new();
       {
         let priorities = priorities.lock().unwrap();

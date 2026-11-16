@@ -557,8 +557,9 @@ async fn session(
   sched.read_exact(&mut skip).await?;
 
   let mut log = moqtail::log::LogFile::create(format!("{}/edge_ticks_{}.csv", cfg.log_dir, sid))?;
-  // the server's own connection to the relay (QUIC congestion state at the tick): a slow ramp shows up here
-  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes,up_rtt_ms,up_cwnd,up_bw_bps,up_pacing_bps,up_lost")?;
+  // the server's own connection to the relay (QUIC congestion state at the tick: a slow ramp shows up here; datagrams
+  // sent, against the relay's conn_log udp_rx_datagrams on the same wall clock, epoch_ms)
+  writeln!(log, "t_s,group,pose_t,scheduler_ms,tile_wait_ms,write_ms,n_gaussians,bytes,queued_bytes,up_rtt_ms,up_cwnd,up_bw_bps,up_pacing_bps,up_lost,up_tx_datagrams,epoch_ms")?;
   // per tick: group u64, count u32, count x u32 flat positions, in send order (little endian)
   let mut pos_log = moqtail::log::LogFile::create(format!("{}/edge_positions_{}.bin", cfg.log_dir, sid))?;
   // the first tick fires when the first pose is here: a tick without a pose would delay the first Gaussians by a whole tick
@@ -735,10 +736,11 @@ async fn session(
       rec.extend_from_slice(&p.to_le_bytes());
     }
     pos_log.write_all(&rec)?;
-    let up = conn.quic_stats().path;
+    let up_stats = conn.quic_stats();
+    let up = up_stats.path;
     writeln!(
       log,
-      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{},{:.2},{},{},{},{}",
+      "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{},{:.2},{},{},{},{},{},{}",
       t0.elapsed().as_secs_f64(),
       group,
       pose.t,
@@ -752,7 +754,9 @@ async fn session(
       up.cwnd,
       up.delivery_rate.unwrap_or(0),
       up.pacing_rate.unwrap_or(0),
-      up.lost_packets
+      up.lost_packets,
+      up_stats.udp_tx.datagrams,
+      moqtail::log::epoch_ms()
     )?;
     group += 1;
   }
