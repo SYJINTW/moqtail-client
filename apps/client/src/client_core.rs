@@ -223,7 +223,7 @@ fn spawn_link_log(conn: Arc<TransportConnection>, total: Arc<AtomicU64>, out_dir
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
       tick.tick().await;
-      let Some(s) = conn.quic_stats() else { return };
+      let s = conn.quic_stats();
       let _ = writeln!(
         log,
         "{:.3},{},{},{},{},{:.2},{}",

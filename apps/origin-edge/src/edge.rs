@@ -733,7 +733,7 @@ async fn session(
       rec.extend_from_slice(&p.to_le_bytes());
     }
     pos_log.write_all(&rec)?;
-    let up = conn.quic_stats().map(|s| s.path);
+    let up = conn.quic_stats().path;
     writeln!(
       log,
       "{:.4},{},{:.4},{:.2},{:.2},{:.2},{},{},{},{:.2},{},{},{},{}",
@@ -746,11 +746,11 @@ async fn session(
       n,
       bytes,
       queued_bytes,
-      up.map_or(f64::NAN, |p| p.rtt.as_secs_f64() * 1e3),
-      up.map_or(0, |p| p.cwnd),
-      up.and_then(|p| p.delivery_rate).unwrap_or(0),
-      up.and_then(|p| p.pacing_rate).unwrap_or(0),
-      up.map_or(0, |p| p.lost_packets)
+      up.rtt.as_secs_f64() * 1e3,
+      up.cwnd,
+      up.delivery_rate.unwrap_or(0),
+      up.pacing_rate.unwrap_or(0),
+      up.lost_packets
     )?;
     group += 1;
   }

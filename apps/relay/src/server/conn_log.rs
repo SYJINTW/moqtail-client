@@ -21,7 +21,7 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
       tick.tick().await;
-      let Some(stats) = connection.quic_stats() else { return };
+      let stats = connection.quic_stats();
       let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
       let p = stats.path;
       let opt = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();

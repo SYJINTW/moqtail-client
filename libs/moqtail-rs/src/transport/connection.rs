@@ -283,11 +283,11 @@ impl TransportConnection {
     }
   }
 
-  /// QUIC counters of a raw-QUIC connection; None for WebTransport.
-  pub fn quic_stats(&self) -> Option<quinn::ConnectionStats> {
+  /// QUIC counters of the connection (for WebTransport: of the QUIC connection under it).
+  pub fn quic_stats(&self) -> quinn::ConnectionStats {
     match self {
-      Self::Quic(c) => Some(c.stats()),
-      Self::WebTransport(_) => None,
+      Self::Quic(c) => c.stats(),
+      Self::WebTransport(c) => c.quic_connection().stats(),
     }
   }
 
