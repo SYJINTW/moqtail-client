@@ -59,6 +59,37 @@ pub type SendStreamList = Vec<SendStreamLock>;
 // Per-request response channels, sharded like the send-stream map so a
 // register/lookup only locks one partition.
 pub type ResponseSenderMap = HashMap<u64, mpsc::UnboundedSender<ControlMessage>>;
+/// Times of one REQUEST_UPDATE (epoch ms): the subscription took the priority, the send log could see it, quinn re-sorted
+/// the streams (the last two None without an open stream).
+pub struct UpdateWaits {
+  pub taken_ms: u64,
+  pub seen_ms: Option<u64>,
+  pub sorted_ms: Option<u64>,
+}
+
+/// A connection's requests by request id. Its std lock is held for one map operation, never across an await (the
+/// guards are not Send, so the compiler refuses that) and never while taking another lock. A tokio RwLock hands a released lock to the next waiter's task, which
+/// owns it until the runtime polls that task again: on a runtime busy with a fast-sending connection every request update
+/// then waits one such scheduling delay per update ahead of it (tens of ms at 3,000 updates a second).
+#[derive(Debug)]
+pub struct RequestMap<V>(std::sync::RwLock<BTreeMap<u64, V>>);
+
+impl<V> Default for RequestMap<V> {
+  fn default() -> Self {
+    Self(Default::default())
+  }
+}
+
+impl<V> RequestMap<V> {
+  pub fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<u64, V>> {
+    self.0.read().unwrap()
+  }
+
+  pub fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<u64, V>> {
+    self.0.write().unwrap()
+  }
+}
+
 pub type ResponseSenderList = Vec<Arc<RwLock<ResponseSenderMap>>>;
 
 #[derive(Debug, Clone)]
@@ -90,9 +121,9 @@ pub(crate) struct MOQTClient {
 
   // this contains the requests made by the client and the corresponding request.
   // The key value is the original request id.
-  pub subscribe_requests: Arc<RwLock<BTreeMap<u64, SubscribeRequest>>>,
+  pub subscribe_requests: Arc<RequestMap<SubscribeRequest>>,
 
-  pub inbound_requests: Arc<RwLock<BTreeMap<u64, PendingRequest>>>,
+  pub inbound_requests: Arc<RequestMap<PendingRequest>>,
 
   // Senders for cancelling active fetch tasks, keyed by request_id.
   pub fetch_cancel_senders: Arc<RwLock<HashMap<u64, watch::Sender<FetchStop>>>>,
@@ -162,8 +193,8 @@ impl MOQTClient {
       ),
       incoming_fetch_requests: Arc::new(RwLock::new(BTreeMap::new())),
       outgoing_fetch_requests: Arc::new(RwLock::new(BTreeMap::new())),
-      subscribe_requests: Arc::new(RwLock::new(BTreeMap::new())),
-      inbound_requests: Arc::new(RwLock::new(BTreeMap::new())),
+      subscribe_requests: Default::default(),
+      inbound_requests: Default::default(),
       fetch_cancel_senders: Arc::new(RwLock::new(HashMap::new())),
       subscriptions: TrackSubscriptionMap::new(),
       switch_context: SwitchContext::new(),
@@ -173,11 +204,17 @@ impl MOQTClient {
     }
   }
 
-  /// --send-log: the subscriber priority of `track` as the relay received it at `epoch_ms` (SUBSCRIBE or REQUEST_UPDATE);
-  /// the send-log thread writes it out. The priority check judges the relay against what it had received.
-  pub fn log_priority(&self, epoch_ms: u64, track: &str, priority: u8) {
+  /// --send-log: one update_log.csv row, the subscriber priority of `track` as the relay read it off its stream at
+  /// `received_ms` (SUBSCRIBE or REQUEST_UPDATE); the send-log thread writes it out. The priority check judges the relay
+  /// against what it had received. A REQUEST_UPDATE row also has the `UpdateWaits`, so a late update shows which wait held it.
+  pub fn log_priority(&self, received_ms: u64, track: &str, priority: u8, update: Option<UpdateWaits>) {
     if let Some(log) = &self.priority_log {
-      log.lock().unwrap().push_str(&format!("{epoch_ms},{},{track},{priority}\n", self.connection_id));
+      let cell = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
+      let waits = update
+        .map(|w| format!(",{},{},{}", w.taken_ms, cell(w.seen_ms), cell(w.sorted_ms)))
+        .unwrap_or_default();
+      let row = format!("{received_ms},{},{track},{priority}{waits}\n", self.connection_id);
+      log.lock().unwrap().push_str(&row);
     }
   }
 
@@ -437,13 +474,14 @@ impl MOQTClient {
 
   /// Re-prioritise an open send stream (REQUEST_UPDATE with a new subscriber priority); quinn moves the data it has
   /// queued on the stream to the new place in its send order at once, once the stream's lost data, sent first, is out.
-  pub async fn set_stream_priority(&self, stream_id: &StreamId, priority: i32) {
+  /// Returns when the send log could see the new priority (epoch ms); None without an open stream.
+  pub async fn set_stream_priority(&self, stream_id: &StreamId, priority: i32) -> Option<u64> {
     let key = stream_id.get_stream_id().to_string();
-    let stream = self.get_stream_map(stream_id).read().await.get(key.as_str()).cloned();
-    if let Some(s) = stream {
-      self.stream_priorities.lock().unwrap().insert(key, priority);
-      s.lock().await.set_priority(priority);
-    }
+    let s = self.get_stream_map(stream_id).read().await.get(key.as_str()).cloned()?;
+    self.stream_priorities.lock().unwrap().insert(key, priority);
+    let seen_ms = moqtail::log::epoch_ms();
+    s.lock().await.set_priority(priority);
+    Some(seen_ms)
   }
 
   pub async fn write_stream_object(
@@ -535,6 +573,7 @@ impl MOQTClient {
 mod tests {
   use super::*;
   use crate::server::stream_id::{StreamId, StreamType};
+  use std::time::{Duration, Instant};
 
   /// Test helper struct that exposes the partition logic for testing
   struct PartitionTester;
@@ -591,6 +630,105 @@ mod tests {
       fetch_request_id: None,
       subscriber_request_id: None,
     }
+  }
+
+  /// Longest wait of a request update's three lock takes (read, write, write: `MessageHandler::handle`,
+  /// `handle_request_update`) while 100 viewer tracks update at about 3,000 a second beside 256 tasks that keep the
+  /// runtime's four workers busy like a fast-sending connection's per-stream tasks. Each track updates its own request id in place, holding the guard about 20 us like the real sites' work under it.
+  async fn longest_update_wait<F: Future<Output = ()> + Send + 'static>(take: impl Fn(u64) -> F + Send + Sync + 'static) -> Duration {
+    let take = Arc::new(take);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let senders: Vec<_> = (0..256)
+      .map(|_| {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+          while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(200) {}
+            tokio::task::yield_now().await;
+          }
+        })
+      })
+      .collect();
+    let updaters: Vec<_> = (0..100u64)
+      .map(|track| {
+        let take = take.clone();
+        tokio::spawn(async move {
+          let mut longest = Duration::ZERO;
+          for _ in 0..100 {
+            let t = Instant::now();
+            take(track).await;
+            longest = longest.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(30)).await;
+          }
+          longest
+        })
+      })
+      .collect();
+    let mut longest = Duration::ZERO;
+    for u in updaters {
+      longest = longest.max(u.await.unwrap());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for s in senders {
+      s.await.unwrap();
+    }
+    longest
+  }
+
+  fn hold_guard() {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_micros(20) {}
+  }
+
+  const UPDATE_WAIT_LIMIT: Duration = Duration::from_millis(10);
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn request_updates_do_not_wait_for_the_runtime() {
+    let map: Arc<RequestMap<u8>> = Default::default();
+    let longest = longest_update_wait(move |id| {
+      let map = map.clone();
+      async move {
+        let guard = map.read();
+        let _ = guard.get(&id);
+        hold_guard();
+        drop(guard);
+        let mut guard = map.write();
+        guard.insert(id, 0);
+        hold_guard();
+        drop(guard);
+        let mut guard = map.write();
+        guard.insert(id, 1);
+        hold_guard();
+      }
+    })
+    .await;
+    assert!(longest < UPDATE_WAIT_LIMIT, "longest update wait {longest:?}");
+  }
+
+  /// The tokio RwLock the maps had, same load: its waits exceed the bound (run with --ignored; fails by design).
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  #[ignore]
+  async fn old_tokio_lock_made_request_updates_wait() {
+    let map: Arc<RwLock<BTreeMap<u64, u8>>> = Default::default();
+    let longest = longest_update_wait(move |id| {
+      let map = map.clone();
+      async move {
+        let guard = map.read().await;
+        let _ = guard.get(&id);
+        hold_guard();
+        drop(guard);
+        let mut guard = map.write().await;
+        guard.insert(id, 0);
+        hold_guard();
+        drop(guard);
+        let mut guard = map.write().await;
+        guard.insert(id, 1);
+        hold_guard();
+      }
+    })
+    .await;
+    assert!(longest < UPDATE_WAIT_LIMIT, "longest update wait {longest:?}");
   }
 
   #[test]

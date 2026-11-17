@@ -117,7 +117,7 @@ pub async fn handle_subscribe_namespace(
 
   // Track in inbound_requests so cancel() can find it
   {
-    let mut map = client.inbound_requests.write().await;
+    let mut map = client.inbound_requests.write();
     map.insert(
       sub_ns.request_id,
       PendingRequest::SubscribeNamespace {
@@ -187,7 +187,7 @@ async fn send_namespace_catchup(
 /// Remove the namespace subscription when the subscriber closes or resets the bi-stream.
 pub async fn cancel(client: Arc<MOQTClient>, request_id: u64, context: &Arc<SessionContext>) {
   let target = {
-    let mut map = client.inbound_requests.write().await;
+    let mut map = client.inbound_requests.write();
     match map.remove(&request_id) {
       Some(PendingRequest::SubscribeNamespace { message, .. }) => {
         Some((message.track_namespace_prefix, SubscribeKind::Namespace))
@@ -223,26 +223,27 @@ pub async fn handle(
       let update_msg = *m;
       let existing_req_id = update_msg.existing_request_id;
 
-      let target_prefix = {
-        let mut map = client.inbound_requests.write().await;
+      let applied = {
+        let mut map = client.inbound_requests.write();
         match map.get_mut(&existing_req_id) {
           Some(PendingRequest::SubscribeNamespace { message, .. }) => {
             apply_message_parameter_update(&mut message.parameters, update_msg.parameters.clone());
-            message.track_namespace_prefix.clone()
+            Some(message.track_namespace_prefix.clone())
           }
           Some(PendingRequest::SubscribeTracks { message, .. }) => {
             apply_message_parameter_update(&mut message.parameters, update_msg.parameters.clone());
-            message.track_namespace_prefix.clone()
+            Some(message.track_namespace_prefix.clone())
           }
-          _ => {
-            warn!(
-              "REQUEST_UPDATE for prefix subscription request {} cannot be applied; closing the stream",
-              existing_req_id
-            );
-            handler.reset(StreamResetCode::Cancelled.to_u64());
-            return Ok(());
-          }
+          _ => None,
         }
+      };
+      let Some(target_prefix) = applied else {
+        warn!(
+          "REQUEST_UPDATE for prefix subscription request {} cannot be applied; closing the stream",
+          existing_req_id
+        );
+        handler.reset(StreamResetCode::Cancelled.to_u64());
+        return Ok(());
       };
 
       info!(

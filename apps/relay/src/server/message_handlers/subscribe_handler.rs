@@ -524,13 +524,11 @@ async fn handle_subscribe_message(
 
   // Store in client's subscribe requests on success
   if res.is_ok() {
-    let mut requests = client.subscribe_requests.write().await;
     let orig_req = SubscribeRequest::new(original_request_id, context.connection_id, sub, None);
-    requests.insert(original_request_id, orig_req.clone());
+    client.subscribe_requests.write().insert(original_request_id, orig_req.clone());
 
     // dual bookkeeping here, necessary evil
-    let mut inbound = client.inbound_requests.write().await;
-    inbound.insert(
+    client.inbound_requests.write().insert(
       original_request_id,
       PendingRequest::Subscribe(orig_req.clone()),
     );
@@ -727,7 +725,7 @@ pub(crate) async fn cancel_subscription(
   );
   // find the track alias by using the request id
   let full_track_name = {
-    let requests = client.subscribe_requests.read().await;
+    let requests = client.subscribe_requests.read();
     let request = requests.get(&request_id);
     if request.is_none() {
       warn!("request not found for request id: {:?}", request_id);
@@ -753,11 +751,8 @@ pub(crate) async fn cancel_subscription(
 
   // Remove the request from the client's request map so it doesn't leak
   {
-    let mut requests = client.subscribe_requests.write().await;
-    requests.remove(&request_id);
-
-    let mut inbound = client.inbound_requests.write().await;
-    inbound.remove(&request_id);
+    client.subscribe_requests.write().remove(&request_id);
+    client.inbound_requests.write().remove(&request_id);
 
     debug!(
       "Cleaned up client subscribe request {} on cancel",
@@ -776,7 +771,7 @@ pub async fn handle_request_update(
   let existing_req_id = update_msg.existing_request_id;
 
   let full_track_name = {
-    let mut client_requests = client.subscribe_requests.write().await;
+    let mut client_requests = client.subscribe_requests.write();
     match client_requests.get_mut(&existing_req_id) {
       Some(req) => {
         apply_message_parameter_update(
@@ -796,7 +791,7 @@ pub async fn handle_request_update(
   };
 
   {
-    let mut inbound = client.inbound_requests.write().await;
+    let mut inbound = client.inbound_requests.write();
     if let Some(PendingRequest::Subscribe(req)) = inbound.get_mut(&existing_req_id) {
       apply_message_parameter_update(
         &mut req.original_subscribe_request.subscribe_parameters,
@@ -984,26 +979,21 @@ async fn handle_switch_message(
 
   // now different from a normal subscribe, we need to
   // check whether there is a related track to switch from
-  let switch_from_track = {
-    let requests = client.subscribe_requests.read().await;
-
-    let req = requests.get(&switch_message.subscription_request_id);
-    match req {
-      Some(req) => {
-        let track_name = req.original_subscribe_request.get_full_track_name();
-        if let Some(track) = context.track_manager.get_track(&track_name).await {
-          info!(
-            "found old track request, original request id: {:?}",
-            req.original_request_id
-          );
-          Some(track.clone())
-        } else {
-          warn!("old track not found for track name: {:?}", track_name);
-          None
-        }
+  let switch_from_name = client
+    .subscribe_requests
+    .read()
+    .get(&switch_message.subscription_request_id)
+    .map(|req| (req.original_request_id, req.original_subscribe_request.get_full_track_name()));
+  let switch_from_track = match switch_from_name {
+    Some((original_request_id, track_name)) => {
+      let track = context.track_manager.get_track(&track_name).await;
+      match &track {
+        Some(_) => info!("found old track request, original request id: {:?}", original_request_id),
+        None => warn!("old track not found for track name: {:?}", track_name),
       }
-      None => None,
+      track
     }
+    None => None,
   };
 
   if switch_from_track.is_none() {

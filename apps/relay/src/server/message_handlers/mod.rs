@@ -108,7 +108,7 @@ impl MessageHandler {
         };
 
         let route = {
-          let map = client.inbound_requests.read().await;
+          let map = client.inbound_requests.read();
           determine_route(map.get(&target_req_id))
         };
 

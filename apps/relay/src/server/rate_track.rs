@@ -103,8 +103,8 @@ pub async fn serve(
     .await?;
   let request_id = sub.request_id;
   let request = SubscribeRequest::new(request_id, context.connection_id, sub, None);
-  client.subscribe_requests.write().await.insert(request_id, request.clone());
-  client.inbound_requests.write().await.insert(request_id, PendingRequest::Subscribe(request));
+  client.subscribe_requests.write().insert(request_id, request.clone());
+  client.inbound_requests.write().insert(request_id, PendingRequest::Subscribe(request));
 
   if is_creator {
     info!("[rate] publishing rate/{} every {:?}", sid, SAMPLE_INTERVAL);

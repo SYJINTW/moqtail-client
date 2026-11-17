@@ -125,7 +125,6 @@ pub async fn handle(
         client
           .inbound_requests
           .write()
-          .await
           .insert(request_id, PendingRequest::Fetch(req));
       }
 
@@ -276,8 +275,7 @@ pub async fn handle(
       {
         let track_read = track.read().await;
 
-        let mut inbound = client.inbound_requests.write().await;
-        if let Some(PendingRequest::Fetch(req)) = inbound.get_mut(&request_id) {
+        if let Some(PendingRequest::Fetch(req)) = client.inbound_requests.write().get_mut(&request_id) {
           req.track_alias = track_read.relay_track_id;
         }
         let mut fetches = client.incoming_fetch_requests.write().await;
@@ -689,7 +687,7 @@ pub async fn handle(
         }
 
         // Clean up the unified map since the fetch is done
-        client.inbound_requests.write().await.remove(&request_id);
+        client.inbound_requests.write().remove(&request_id);
         client
           .incoming_fetch_requests
           .write()
@@ -738,7 +736,7 @@ pub(crate) async fn cancel_fetch(client: Arc<MOQTClient>, request_id: u64) {
   };
 
   {
-    client.inbound_requests.write().await.remove(&request_id);
+    client.inbound_requests.write().remove(&request_id);
     client
       .incoming_fetch_requests
       .write()
@@ -934,7 +932,7 @@ async fn send_request_error(
     )
     .await;
   // Remove the request from the client maps on error
-  client.inbound_requests.write().await.remove(&request_id);
+  client.inbound_requests.write().remove(&request_id);
   client
     .incoming_fetch_requests
     .write()

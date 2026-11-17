@@ -97,7 +97,7 @@ pub async fn handle_subscribe_tracks(
     .await;
 
   {
-    let mut map = client.inbound_requests.write().await;
+    let mut map = client.inbound_requests.write();
     map.insert(
       sub_tracks.request_id,
       PendingRequest::SubscribeTracks {

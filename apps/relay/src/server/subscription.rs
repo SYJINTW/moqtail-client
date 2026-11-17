@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::server::client::MOQTClient;
+use crate::server::client::{MOQTClient, UpdateWaits};
 use crate::server::client::switch_context::SwitchStatus;
 use crate::server::config::AppConfig;
 use crate::server::object_logger::ObjectLogger;
@@ -386,7 +386,7 @@ impl Subscription {
       client_connection_id, relay_track_id, sub.subscription_state
     );
     if let Ok(st) = sub.subscription_state.try_read() {
-      sub.subscriber.log_priority(moqtail::log::epoch_ms(), &sub.full_track_name.to_string(), st.subscriber_priority);
+      sub.subscriber.log_priority(moqtail::log::epoch_ms(), &sub.full_track_name.to_string(), st.subscriber_priority, None);
     }
 
     // SUBSCRIBE with an absolute start at or before the largest cached object: replay the cache from there first
@@ -579,7 +579,7 @@ impl Subscription {
   // Returns error if the update is invalid
   // `received_ms`: when the update was read off its stream (`MessageHandler::handle`)
   pub async fn update_subscription(&self, request_update: RequestUpdate, received_ms: u64) -> Result<()> {
-    let forward_becoming_true = {
+    let (forward_becoming_true, logged_priority, taken_ms) = {
       let mut state = self.subscription_state.write().await;
 
       // Extract filter_type, start_location and end_group from SubscriptionFilter parameter
@@ -633,15 +633,13 @@ impl Subscription {
       // REQUEST_UPDATE, its value remains unchanged. There is no mechanism
       // to remove a parameter from a request.
       apply_message_parameter_update(&mut state.subscribe_parameters, request_update.parameters);
-      // under the write lock: two updates of one subscription log their own priorities in order
-      self.subscriber.log_priority(received_ms, &self.full_track_name.to_string(), state.subscriber_priority);
 
       info!(
         "update_subscription | new subscription state for relay_track_id={}: {:?}",
         self.relay_track_id, state
       );
 
-      transition
+      (transition, state.subscriber_priority, moqtail::log::epoch_ms())
       // write lock on subscription_state is dropped here
     };
 
@@ -653,10 +651,14 @@ impl Subscription {
       };
       let streams: Vec<(StreamId, u8)> =
         self.stream_pub_prio.read().await.iter().map(|(s, p)| (s.clone(), *p)).collect();
+      let mut seen_ms = None;
       for (sid, pub_prio) in streams {
         let p = compute_stream_priority(sub_prio, pub_prio, group_order, sid.group_id.unwrap_or(0));
-        self.subscriber.set_stream_priority(&sid, p).await;
+        seen_ms = self.subscriber.set_stream_priority(&sid, p).await.or(seen_ms);
       }
+      // rows of one subscription may be out of order in time: its updates come from its request stream or the control stream, handled in different tasks
+      let waits = Some(UpdateWaits { taken_ms, seen_ms, sorted_ms: seen_ms.map(|_| moqtail::log::epoch_ms()) });
+      self.subscriber.log_priority(received_ms, &self.full_track_name.to_string(), logged_priority, waits);
     }
 
     // If forward just became true, open the stream for the current mid-group header

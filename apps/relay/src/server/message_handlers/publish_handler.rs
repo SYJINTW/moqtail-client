@@ -170,7 +170,7 @@ pub async fn handle(
           .await;
 
         {
-          let mut map = client.inbound_requests.write().await;
+          let mut map = client.inbound_requests.write();
           map.insert(
             request_id,
             PendingRequest::Publish {
@@ -314,7 +314,7 @@ pub async fn handle(
 
       // Remove the request from the unified map to avoid memory leak
       {
-        let mut map = client.inbound_requests.write().await;
+        let mut map = client.inbound_requests.write();
         map.remove(&m.request_id);
         debug!(
           "Removed terminated PUBLISH request {} from pending requests map",
@@ -330,7 +330,7 @@ pub async fn handle(
       let publisher_req_id = update_msg.existing_request_id;
 
       {
-        let mut map = client.inbound_requests.write().await;
+        let mut map = client.inbound_requests.write();
         match map.get_mut(&publisher_req_id) {
           Some(PendingRequest::Publish { message, .. }) => {
             apply_message_parameter_update(&mut message.parameters, update_msg.parameters.clone());

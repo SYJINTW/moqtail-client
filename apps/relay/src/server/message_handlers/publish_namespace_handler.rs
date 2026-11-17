@@ -116,22 +116,23 @@ pub async fn handle(
       let update_msg = *m;
       let existing_req_id = update_msg.existing_request_id;
 
-      let target_namespace = {
-        let mut map = client.inbound_requests.write().await;
+      let applied = {
+        let mut map = client.inbound_requests.write();
         match map.get_mut(&existing_req_id) {
           Some(PendingRequest::PublishNamespace { message, .. }) => {
             apply_message_parameter_update(&mut message.parameters, update_msg.parameters.clone());
-            message.track_namespace.clone()
+            Some(message.track_namespace.clone())
           }
-          _ => {
-            warn!(
-              "REQUEST_UPDATE for PUBLISH_NAMESPACE request {} cannot be applied; closing the stream",
-              existing_req_id
-            );
-            stream_handler.reset(StreamResetCode::Cancelled.to_u64());
-            return Ok(());
-          }
+          _ => None,
         }
+      };
+      let Some(target_namespace) = applied else {
+        warn!(
+          "REQUEST_UPDATE for PUBLISH_NAMESPACE request {} cannot be applied; closing the stream",
+          existing_req_id
+        );
+        stream_handler.reset(StreamResetCode::Cancelled.to_u64());
+        return Ok(());
       };
 
       info!(
