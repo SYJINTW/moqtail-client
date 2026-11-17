@@ -136,11 +136,22 @@ pub(crate) struct MOQTClient {
   // --send-log: QUIC priority of each open send stream
   stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>>,
 
-  // --send-log: track name and bytes handed to QUIC of each open send stream
-  stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>>,
+  // --send-log: per open send stream, keyed by MoQT stream id: track name, bytes handed to QUIC, QUIC stream id, and
+  // the last read count of its bytes QUIC sent again after loss
+  stream_log: StreamLog,
 
   // --send-log: subscriber priorities as they arrive (SUBSCRIBE, REQUEST_UPDATE), lines for update_log.csv beside it
   priority_log: Option<Arc<std::sync::Mutex<String>>>,
+}
+
+type StreamLog = Arc<std::sync::Mutex<HashMap<String, StreamEntry>>>;
+
+#[derive(Debug)]
+struct StreamEntry {
+  track: String,
+  written: u64,
+  quic_id: u64,
+  retransmitted: u64,
 }
 
 impl MOQTClient {
@@ -166,11 +177,11 @@ impl MOQTClient {
       send_streams.push(Arc::new(RwLock::new(HashMap::new())));
     }
 
-    let stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>> = Default::default();
+    let stream_log: StreamLog = Default::default();
     let stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>> = Default::default();
     let priority_log = send_log.map(|path| {
       let received: Arc<std::sync::Mutex<String>> = Default::default();
-      spawn_send_log(path, connection_id, stream_log.clone(), stream_priorities.clone(), received.clone(), closed);
+      spawn_send_log(path, connection_id, connection.clone(), stream_log.clone(), stream_priorities.clone(), received.clone(), closed);
       received
     });
 
@@ -216,10 +227,6 @@ impl MOQTClient {
       let row = format!("{received_ms},{},{track},{priority}{waits}\n", self.connection_id);
       log.lock().unwrap().push_str(&row);
     }
-  }
-
-  pub fn name_stream(&self, stream_id: &StreamId, track: String) {
-    self.stream_log.lock().unwrap().insert(stream_id.get_stream_id().to_string(), (track, 0));
   }
 
   pub(crate) async fn add_announced_track_namespace(&self, track_namespace: Tuple) {
@@ -350,6 +357,7 @@ impl MOQTClient {
     stream_id: &StreamId,
     header_payload: Bytes,
     priority: i32, // Priority for the stream
+    track: Option<String>, // --send-log: the track the stream carries (fetch streams are not logged)
   ) -> Result<Arc<Mutex<TransportSendStream>>> {
     let send_stream = {
       let send_stream_map = self.get_stream_map(stream_id);
@@ -364,6 +372,10 @@ impl MOQTClient {
 
           send_stream.set_priority(priority);
           self.stream_priorities.lock().unwrap().insert(stream_id.get_stream_id().to_string(), priority);
+          if let Some(track) = track {
+            let entry = StreamEntry { track, written: 0, quic_id: send_stream.quic_id(), retransmitted: 0 };
+            self.stream_log.lock().unwrap().insert(stream_id.get_stream_id().to_string(), entry);
+          }
           let s = Arc::new(Mutex::new(send_stream));
           entry.insert(s.clone());
           info!(
@@ -449,7 +461,8 @@ impl MOQTClient {
     }
   }
 
-  // Remove the stream from the stream map, with its priority and send-log rows
+  // Remove the stream from the stream map, with its priority. Its send-log row stays until QUIC has dropped the stream,
+  // so the data QUIC still resends after `finish` is logged.
   // The caller finishes the stream and calls this to remove it from the map
   pub async fn remove_stream_by_stream_id(
     &self,
@@ -458,7 +471,6 @@ impl MOQTClient {
     let send_stream_map = self.get_stream_map(stream_id);
     let mut send_streams = send_stream_map.write().await;
     self.stream_priorities.lock().unwrap().remove(stream_id.get_stream_id().as_str());
-    self.stream_log.lock().unwrap().remove(stream_id.get_stream_id().as_str());
     send_streams.remove(stream_id.get_stream_id().as_str())
   }
 
@@ -531,7 +543,7 @@ impl MOQTClient {
       match written {
         Ok(..) => {
           if let Some(e) = self.stream_log.lock().unwrap().get_mut(stream_id.get_stream_id().as_str()) {
-            e.1 += n_bytes;
+            e.written += n_bytes;
           }
         }
         Err(e) => {
@@ -994,7 +1006,8 @@ mod tests {
 fn spawn_send_log(
   path: String,
   connection_id: usize,
-  streams: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>>,
+  connection: Arc<TransportConnection>,
+  streams: StreamLog,
   priorities: Arc<std::sync::Mutex<HashMap<String, i32>>>,
   received: Arc<std::sync::Mutex<String>>,
   closed: Arc<std::sync::atomic::AtomicBool>,
@@ -1015,12 +1028,19 @@ fn spawn_send_log(
       std::thread::sleep(std::time::Duration::from_millis(50));
       let ms = moqtail::log::epoch_ms();
       let mut out = String::new();
+      // Read before taking the maps: it takes quinn's connection lock.
+      let retransmitted = connection.retransmitted_bytes();
       {
         let priorities = priorities.lock().unwrap();
-        for (key, (track, written)) in streams.lock().unwrap().iter() {
+        let mut streams = streams.lock().unwrap();
+        // A row's last sample is the one before QUIC no longer lists its stream, so that sample repeats the last count.
+        streams.retain(|key, e| {
+          let listed = retransmitted.get(&e.quic_id);
+          e.retransmitted = listed.copied().unwrap_or(e.retransmitted);
           let priority = priorities.get(key).copied().unwrap_or(0);
-          out.push_str(&format!("{ms},{connection_id},{track},{priority},{written}\n"));
-        }
+          out.push_str(&format!("{ms},{connection_id},{},{priority},{},{}\n", e.track, e.written, e.retransmitted));
+          listed.is_some()
+        });
       }
       let _ = std::io::Write::write_all(&mut file, out.as_bytes());
       let lines = std::mem::take(&mut *received.lock().unwrap());

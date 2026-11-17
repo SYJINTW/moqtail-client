@@ -197,6 +197,14 @@ impl TransportSendStream {
     result.map_err(|e| TransportWriteError::Other(e.to_string()))
   }
 
+  /// QUIC stream id (both transports), the key of `TransportConnection::retransmitted_bytes`.
+  pub fn quic_id(&self) -> u64 {
+    match self {
+      Self::WebTransport(s) => s.quic_stream().id().into(),
+      Self::Quic(s) => s.id().into(),
+    }
+  }
+
   /// Best-effort: if the stream is already closed, setting priority is a no-op.
   pub fn set_priority(&self, priority: i32) {
     match self {
@@ -283,12 +291,22 @@ impl TransportConnection {
     }
   }
 
+  /// The QUIC connection (for WebTransport: the one under it).
+  fn quic(&self) -> &quinn::Connection {
+    match self {
+      Self::Quic(c) => c,
+      Self::WebTransport(c) => c.quic_connection(),
+    }
+  }
+
   /// QUIC counters of the connection (for WebTransport: of the QUIC connection under it).
   pub fn quic_stats(&self) -> quinn::ConnectionStats {
-    match self {
-      Self::Quic(c) => c.stats(),
-      Self::WebTransport(c) => c.quic_connection().stats(),
-    }
+    self.quic().stats()
+  }
+
+  /// Bytes of lost data QUIC sent again so far, by QUIC stream id of each open send stream.
+  pub fn retransmitted_bytes(&self) -> std::collections::HashMap<u64, u64> {
+    self.quic().stream_retransmitted_bytes().into_iter().map(|(id, n)| (id.into(), n)).collect()
   }
 
   /// Smoothed round-trip time of the connection's QUIC path (both transports).
@@ -606,6 +624,19 @@ mod tests {
     ] {
       let rtt = client.rtt();
       assert!(rtt > std::time::Duration::ZERO && rtt < std::time::Duration::from_secs(5), "{:?}: {rtt:?}", client.kind());
+      drop(server);
+    }
+  }
+
+  #[tokio::test]
+  async fn quic_id_is_the_key_of_retransmitted_bytes_on_both_backends() {
+    for (client, server) in [
+      webtransport_pair().await.expect("webtransport_pair"),
+      quic_pair().await.expect("quic_pair"),
+    ] {
+      let mut send = client.open_uni().await.expect("open_uni");
+      send.write_all(&[0; 100]).await.expect("write");
+      assert_eq!(client.retransmitted_bytes().get(&send.quic_id()), Some(&0), "{:?}", client.kind());
       drop(server);
     }
   }

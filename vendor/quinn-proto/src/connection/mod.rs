@@ -1293,6 +1293,11 @@ impl Connection {
         Datagrams { conn: self }
     }
 
+    /// Bytes of lost data sent again so far, per open send stream (a stream's count ends when it is closed)
+    pub fn stream_retransmitted_bytes(&self) -> Vec<(StreamId, u64)> {
+        self.streams.retransmitted_bytes()
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         let mut stats = self.stats;

@@ -8,3 +8,4 @@ wtransport = { version = "0.7.1", features = ["quinn"] }
 
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
+quinn = { path = "vendor/quinn" }

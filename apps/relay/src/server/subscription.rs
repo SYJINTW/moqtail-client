@@ -1276,13 +1276,10 @@ impl Subscription {
 
       let send_stream = match self
         .subscriber
-        .open_stream(&stream_id, header_payload, priority)
+        .open_stream(&stream_id, header_payload, priority, Some(self.full_track_name.to_string()))
         .await
       {
-        Ok(send_stream) => {
-          self.subscriber.name_stream(&stream_id, self.full_track_name.to_string());
-          send_stream
-        }
+        Ok(send_stream) => send_stream,
         Err(e) => {
           error!(
             "Failed to open stream {}: {:?} subscriber={} relay_track_id={}",

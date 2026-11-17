@@ -356,7 +356,7 @@ pub async fn handle(
 
         let stream_fn = async move |client: Arc<MOQTClient>, stream_id: &StreamId| {
           let stream_result = client
-            .open_stream(stream_id, fetch_header.serialize().unwrap(), 0)
+            .open_stream(stream_id, fetch_header.serialize().unwrap(), 0, None)
             .await;
 
           match stream_result {

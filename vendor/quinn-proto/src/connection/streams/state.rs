@@ -144,6 +144,14 @@ pub struct StreamsState {
 }
 
 impl StreamsState {
+    /// Bytes of lost data sent again, per open send stream
+    pub(crate) fn retransmitted_bytes(&self) -> Vec<(StreamId, u64)> {
+        self.send
+            .iter()
+            .filter_map(|(id, s)| Some((*id, s.as_ref()?.pending.retransmitted())))
+            .collect()
+    }
+
     #[allow(unreachable_pub)] // fuzzing only
     pub fn new(
         side: Side,
@@ -1775,6 +1783,54 @@ mod tests {
         assert_eq!(meta.len(), 2);
         assert_eq!((meta[0].id, meta[0].offsets.clone()), (id_low, 0..100));
         assert_eq!(meta[1].id, id_high);
+    }
+
+    #[test]
+    fn retransmitted_bytes_count_only_resent_lost_data() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_lossy = streams.open(Dir::Bi).unwrap();
+        let id_clean = streams.open(Dir::Bi).unwrap();
+        for id in [id_lossy, id_clean] {
+            let mut s = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            assert_eq!(s.write(&[0; 100]).unwrap(), 100);
+        }
+        let mut buf = Vec::with_capacity(1000);
+        let sent = server.write_stream_frames(&mut buf, 1000, true);
+        assert_eq!(sent.len(), 2);
+        let count = |server: &StreamsState, id| {
+            server.retransmitted_bytes().into_iter().find(|(i, _)| *i == id).unwrap().1
+        };
+        assert_eq!((count(&server, id_lossy), count(&server, id_clean)), (0, 0));
+
+        // Only the lossy stream's frame is lost; its resend is counted, the other stream's data stays at 0
+        let lost = sent.iter().find(|m| m.id == id_lossy).unwrap().clone();
+        server.retransmit(lost);
+        assert_eq!(count(&server, id_lossy), 0, "a loss is not a resend");
+        // The resend is split over two packets: only the bytes in the frames sent so far count
+        buf.clear();
+        let first = server.write_stream_frames(&mut buf, 60, true);
+        let first_len = first[0].offsets.end - first[0].offsets.start;
+        assert!(first_len > 0 && first_len < 100, "{first_len}");
+        assert_eq!(count(&server, id_lossy), first_len);
+        buf.clear();
+        server.write_stream_frames(&mut buf, 1000, true);
+        assert_eq!((count(&server, id_lossy), count(&server, id_clean)), (100, 0));
     }
 
     #[test]

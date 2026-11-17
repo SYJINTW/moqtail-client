@@ -25,6 +25,8 @@ pub(super) struct SendBuffer {
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
+    /// Bytes of STREAM frames sent from `retransmits`, i.e. lost data sent again
+    retransmitted: u64,
 }
 
 impl SendBuffer {
@@ -111,6 +113,7 @@ impl SendBuffer {
             if end != range.end {
                 self.retransmits.insert(end..range.end);
             }
+            self.retransmitted += end - range.start;
             return (range.start..end, encode_length);
         }
 
@@ -164,6 +167,7 @@ impl SendBuffer {
         *self = Self {
             offset: self.offset,
             unsent: self.offset,
+            retransmitted: self.retransmitted,
             ..Self::default()
         };
     }
@@ -188,6 +192,11 @@ impl SendBuffer {
     /// Whether all sent data has been acknowledged
     pub(super) fn is_fully_acked(&self) -> bool {
         self.unacked_len == 0
+    }
+
+    /// Total bytes sent again after being declared lost
+    pub(super) fn retransmitted(&self) -> u64 {
+        self.retransmitted
     }
 
     /// Whether sent data was declared lost and waits to be sent again
