@@ -36,11 +36,14 @@ use super::utils;
 pub struct MessageHandler {}
 
 impl MessageHandler {
+  /// `received_ms`: when the message was read off its stream (epoch ms), before any lock the handling waits for; the
+  /// relay's --send-log reports a subscriber priority update at this time.
   pub async fn handle(
     client: Arc<MOQTClient>,
     stream_handler: &mut ControlStreamHandler,
     msg: ControlMessage,
     context: Arc<SessionContext>,
+    received_ms: u64,
   ) -> Result<(), TerminationCode> {
     let handling_result = match &msg {
       ControlMessage::PublishNamespace(_) => {
@@ -52,7 +55,7 @@ impl MessageHandler {
         Err(TerminationCode::ProtocolViolation)
       }
       ControlMessage::Subscribe(_) | ControlMessage::Switch(_) => {
-        subscribe_handler::handle(client.clone(), stream_handler, msg, context.clone()).await
+        subscribe_handler::handle(client.clone(), stream_handler, msg, context.clone(), received_ms).await
       }
 
       ControlMessage::TrackStatus(_) => {
@@ -122,7 +125,7 @@ impl MessageHandler {
               .await
           }
           Route::Subscribe => {
-            subscribe_handler::handle(client.clone(), stream_handler, msg, context.clone()).await
+            subscribe_handler::handle(client.clone(), stream_handler, msg, context.clone(), received_ms).await
           }
           Route::SubscribeNamespace => {
             subscribe_namespace_handler::handle(

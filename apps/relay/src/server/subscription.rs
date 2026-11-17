@@ -385,6 +385,9 @@ impl Subscription {
       "Created new Subscription instance for subscriber={} relay_track_id={} subscription state: {:?}",
       client_connection_id, relay_track_id, sub.subscription_state
     );
+    if let Ok(st) = sub.subscription_state.try_read() {
+      sub.subscriber.log_priority(moqtail::log::epoch_ms(), &sub.full_track_name.to_string(), st.subscriber_priority);
+    }
 
     // SUBSCRIBE with an absolute start at or before the largest cached object: replay the cache from there first
     // (static content; moq-lite subscribers get cached groups the same way)
@@ -574,7 +577,8 @@ impl Subscription {
   // This method updates the subscribe message with the new request update
   // Returns Ok if the update is successful
   // Returns error if the update is invalid
-  pub async fn update_subscription(&self, request_update: RequestUpdate) -> Result<()> {
+  // `received_ms`: when the update was read off its stream (`MessageHandler::handle`)
+  pub async fn update_subscription(&self, request_update: RequestUpdate, received_ms: u64) -> Result<()> {
     let forward_becoming_true = {
       let mut state = self.subscription_state.write().await;
 
@@ -629,6 +633,8 @@ impl Subscription {
       // REQUEST_UPDATE, its value remains unchanged. There is no mechanism
       // to remove a parameter from a request.
       apply_message_parameter_update(&mut state.subscribe_parameters, request_update.parameters);
+      // under the write lock: two updates of one subscription log their own priorities in order
+      self.subscriber.log_priority(received_ms, &self.full_track_name.to_string(), state.subscriber_priority);
 
       info!(
         "update_subscription | new subscription state for relay_track_id={}: {:?}",

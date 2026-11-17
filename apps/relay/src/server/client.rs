@@ -107,6 +107,9 @@ pub(crate) struct MOQTClient {
 
   // --send-log: track name and bytes handed to QUIC of each open send stream
   stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>>,
+
+  // --send-log: subscriber priorities as they arrive (SUBSCRIBE, REQUEST_UPDATE), lines for update_log.csv beside it
+  priority_log: Option<Arc<std::sync::Mutex<String>>>,
 }
 
 impl MOQTClient {
@@ -134,9 +137,11 @@ impl MOQTClient {
 
     let stream_log: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>> = Default::default();
     let stream_priorities: Arc<std::sync::Mutex<HashMap<String, i32>>> = Default::default();
-    if let Some(path) = send_log {
-      spawn_send_log(path, connection_id, stream_log.clone(), stream_priorities.clone(), closed);
-    }
+    let priority_log = send_log.map(|path| {
+      let received: Arc<std::sync::Mutex<String>> = Default::default();
+      spawn_send_log(path, connection_id, stream_log.clone(), stream_priorities.clone(), received.clone(), closed);
+      received
+    });
 
     MOQTClient {
       connection_id,
@@ -164,6 +169,15 @@ impl MOQTClient {
       switch_context: SwitchContext::new(),
       stream_priorities,
       stream_log,
+      priority_log,
+    }
+  }
+
+  /// --send-log: the subscriber priority of `track` as the relay received it at `epoch_ms` (SUBSCRIBE or REQUEST_UPDATE);
+  /// the send-log thread writes it out. The priority check judges the relay against what it had received.
+  pub fn log_priority(&self, epoch_ms: u64, track: &str, priority: u8) {
+    if let Some(log) = &self.priority_log {
+      log.lock().unwrap().push_str(&format!("{epoch_ms},{},{track},{priority}\n", self.connection_id));
     }
   }
 
@@ -844,12 +858,21 @@ fn spawn_send_log(
   connection_id: usize,
   streams: Arc<std::sync::Mutex<HashMap<String, (String, u64)>>>,
   priorities: Arc<std::sync::Mutex<HashMap<String, i32>>>,
+  received: Arc<std::sync::Mutex<String>>,
   closed: Arc<std::sync::atomic::AtomicBool>,
 ) {
   // A thread of its own, not a runtime task, and no lock held while writing: a write that waits for the disk stalls
   // only this log, never REQUEST_UPDATE (which takes `priorities`). Ends with the connection, as conn_log does.
   std::thread::spawn(move || {
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    let received_path = std::path::Path::new(&path).with_file_name("update_log.csv");
+    let open = |p: &std::path::Path| std::fs::OpenOptions::new().create(true).append(true).open(p);
+    let (mut file, mut received_file) = match (open(std::path::Path::new(&path)), open(&received_path)) {
+      (Ok(f), Ok(r)) => (f, r),
+      (Err(e), _) | (_, Err(e)) => {
+        warn!("send log of connection {connection_id} off: {e} ({path}, {})", received_path.display());
+        return;
+      }
+    };
     while !closed.load(std::sync::atomic::Ordering::Relaxed) {
       std::thread::sleep(std::time::Duration::from_millis(50));
       let ms = moqtail::log::epoch_ms();
@@ -862,6 +885,8 @@ fn spawn_send_log(
         }
       }
       let _ = std::io::Write::write_all(&mut file, out.as_bytes());
+      let lines = std::mem::take(&mut *received.lock().unwrap());
+      let _ = std::io::Write::write_all(&mut received_file, lines.as_bytes());
     }
   });
 }

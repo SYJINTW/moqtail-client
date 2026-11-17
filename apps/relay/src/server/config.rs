@@ -125,7 +125,8 @@ pub struct Cli {
   #[arg(long, default_value_t = 4096)]
   pub send_window_mb: u64,
   /// Append a sample of every data stream to this CSV every 50 ms (epoch ms, connection, track, QUIC priority, bytes
-  /// handed to QUIC so far). Off by default.
+  /// handed to QUIC so far), and to update_log.csv beside it every subscriber priority as received (epoch ms,
+  /// connection, track, priority; SUBSCRIBE and REQUEST_UPDATE). Off by default.
   #[arg(long)]
   pub send_log: Option<String>,
   /// Append a sample of every raw-QUIC connection to this CSV every 50 ms (epoch ms, connection, local port, peer, path RTT,

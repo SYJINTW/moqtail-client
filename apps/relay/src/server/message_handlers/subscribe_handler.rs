@@ -771,6 +771,7 @@ pub async fn handle_request_update(
   stream_handler: &mut ControlStreamHandler,
   update_msg: moqtail::model::control::request_update::RequestUpdate,
   context: Arc<SessionContext>,
+  received_ms: u64,
 ) -> Result<(), TerminationCode> {
   let existing_req_id = update_msg.existing_request_id;
 
@@ -820,7 +821,7 @@ pub async fn handle_request_update(
     // The connection's subscription of this track may already belong to a newer request
     let subscription = track_arc.read().await.get_subscription_of(client.connection_id, existing_req_id).await;
     match subscription {
-      Some(subscription) => Some(subscription.read().await.update_subscription(update_msg).await),
+      Some(subscription) => Some(subscription.read().await.update_subscription(update_msg, received_ms).await),
       None => None,
     }
   };
@@ -1104,13 +1105,14 @@ pub async fn handle(
   stream_handler: &mut ControlStreamHandler,
   msg: ControlMessage,
   context: Arc<SessionContext>,
+  received_ms: u64,
 ) -> Result<(), TerminationCode> {
   match msg {
     ControlMessage::Subscribe(m) => {
       handle_subscribe_message(client, stream_handler, *m, context, false).await
     }
     ControlMessage::RequestUpdate(m) => {
-      handle_request_update(client, stream_handler, *m, context).await
+      handle_request_update(client, stream_handler, *m, context, received_ms).await
     }
     ControlMessage::Switch(m) => handle_switch_message(client, stream_handler, *m, context).await,
     _ => {

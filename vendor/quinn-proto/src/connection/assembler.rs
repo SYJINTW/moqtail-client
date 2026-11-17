@@ -22,6 +22,9 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// Chunk count past which `insert` compacts: twice what the last compaction left, at least
+    /// `2 * MAX_CHUNKS` (0 before the first). Not from `buffered`, which counts duplicates.
+    compact_at: usize,
 }
 
 impl Assembler {
@@ -104,7 +107,10 @@ impl Assembler {
     /// We merge contiguous chunks in the process of doing so.
     fn defragment(&mut self) {
         // Chunks smaller than min_chunk_size are merged regardless of fragmentation
-        let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
+        let min_chunk_size = max(
+            self.buffered.div_ceil(max_chunks(self.buffered)),
+            MIN_RETAINED_CHUNK_SIZE,
+        );
         let new = BinaryHeap::with_capacity(self.data.len());
         let old = mem::replace(&mut self.data, new);
         let mut buffers = old.into_sorted_vec();
@@ -146,6 +152,7 @@ impl Assembler {
             self.data
                 .push(Buffer::new_defragmented(offset, buffer.split().freeze()));
         }
+        self.compact_at = 2 * self.data.len().max(MAX_CHUNKS);
     }
 
     // Note: If a packet contains many frames from the same stream, the estimated over-allocation
@@ -212,10 +219,12 @@ impl Assembler {
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
-        if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+        // Compacting only past twice the last compaction's count keeps a flood of mergeable or
+        // duplicate frames from forcing a defragmentation per frame; the bound is checked after
+        // it, on `buffered` without duplicates.
+        if over_allocation > threshold || self.data.len() > self.compact_at.max(2 * MAX_CHUNKS) {
             self.defragment();
-            // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
-            if self.data.len() > MAX_CHUNKS {
+            if self.data.len() > max_chunks(self.buffered) {
                 return Err(TooManyChunks);
             }
         }
@@ -233,6 +242,7 @@ impl Assembler {
         self.data.clear();
         self.buffered = 0;
         self.allocated = 0;
+        self.compact_at = 0;
     }
 }
 
@@ -360,17 +370,26 @@ pub(crate) struct TooManyChunks;
 /// if compaction cannot get the count back down to this.
 const MAX_CHUNKS: usize = 1024;
 
+/// Bytes buffered per distinct span above which a stream may hold more than `MAX_CHUNKS` spans
+///
+/// Loss leaves gaps between spans of about a packet's payload each, so a lossy stream with
+/// much data in flight has many spans and many bytes; a loss burst into one large stream can
+/// leave more than `MAX_CHUNKS` gaps. Tiny gapped frames, the abuse the bound is for, bring few
+/// bytes per span and stay limited by `MAX_CHUNKS`. Half a minimum-size packet's payload
+/// (1200-byte datagrams, RFC 9000 §14.1), so spans shorter than full packets still pass.
+const MIN_GAPPED_SPAN: usize = 512;
+
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
 /// Chunks below this size will be copied on every compaction. 128 bytes balances
 /// being cheap to copy while reducing the overhead of many small buffer nodes.
 const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 
-/// Chunk count past which `insert` compacts before deciding whether to reject
-///
-/// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
-/// per frame.
-const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+/// Bound on the distinct spans of a stream holding `buffered` bytes: `MAX_CHUNKS`, or one per
+/// `MIN_GAPPED_SPAN` bytes
+fn max_chunks(buffered: usize) -> usize {
+    MAX_CHUNKS.max(buffered / MIN_GAPPED_SPAN)
+}
 
 #[cfg(test)]
 mod test {
@@ -692,7 +711,7 @@ mod test {
         let mut x = Assembler::new();
         let data = Bytes::from(vec![0; FRAME_LEN]);
         let mut offset = 0u64;
-        while offset < (2 * COMPACT_THRESHOLD * FRAME_LEN) as u64 {
+        while offset < (4 * MAX_CHUNKS * FRAME_LEN) as u64 {
             x.insert(offset, data.clone(), FRAME_LEN)
                 .expect("contiguous lossless data must not be rejected");
             offset += FRAME_LEN as u64;
@@ -717,6 +736,37 @@ mod test {
     }
 
     #[test]
+    fn lossy_stream_with_many_packet_sized_gaps_is_not_rejected() {
+        // every other packet of one stream lost: more gaps than MAX_CHUNKS, each span a packet's payload
+        const PAYLOAD: usize = 1150;
+        let mut x = Assembler::new();
+        let data = Bytes::from(vec![0; PAYLOAD]);
+        for k in 0..(3 * MAX_CHUNKS) as u64 {
+            x.insert(2 * k * PAYLOAD as u64 + PAYLOAD as u64, data.clone(), PAYLOAD)
+                .expect("packet-sized spans between losses must not close the connection");
+        }
+        assert!(x.data.len() > MAX_CHUNKS);
+    }
+
+    #[test]
+    fn bounded_chunks_large_duplicate_flood() {
+        // Packet-sized duplicates after the peer set `end` at a 64 MB window edge: `buffered`
+        // grows with the duplicates, so a bound taken from it would never compact them.
+        let mut x = Assembler::new();
+        x.insert(64 << 20, Bytes::from_static(b"x"), 1).unwrap();
+        let data = Bytes::from(vec![0; 1200]);
+        for _ in 0..(16 * MAX_CHUNKS) {
+            x.insert(1, data.clone(), 1200)
+                .expect("duplicates must not be rejected");
+            assert!(
+                x.data.len() <= 2 * MAX_CHUNKS + 1,
+                "chunk count {} exceeded the bound",
+                x.data.len()
+            );
+        }
+    }
+
+    #[test]
     fn bounded_chunks_under_low_over_allocation() {
         // Gapped frames whose `allocation_size` equals their length hold
         // `over_allocation` at zero, so that trigger never fires.
@@ -733,7 +783,7 @@ mod test {
         }
         assert_matches!(result, Err(TooManyChunks));
         assert!(
-            x.data.len() <= COMPACT_THRESHOLD + 1,
+            x.data.len() <= 2 * MAX_CHUNKS + 1,
             "chunk count {} exceeded the bound",
             x.data.len()
         );
@@ -751,7 +801,7 @@ mod test {
         for k in 0..(4 * MAX_CHUNKS as u64) {
             x.insert(top - k - 1, Bytes::from_static(b"ab"), 2).unwrap();
             assert!(
-                x.data.len() <= COMPACT_THRESHOLD + 1,
+                x.data.len() <= 2 * MAX_CHUNKS + 1,
                 "chunk count {} exceeded the bound at k={k}",
                 x.data.len()
             );
@@ -773,7 +823,7 @@ mod test {
                 .expect("duplicate flood must not be rejected");
             max_len = max_len.max(x.data.len());
             assert!(
-                x.data.len() <= COMPACT_THRESHOLD + 1,
+                x.data.len() <= 2 * MAX_CHUNKS + 1,
                 "chunk count {} exceeded the bound",
                 x.data.len()
             );
