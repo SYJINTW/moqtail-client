@@ -1,0 +1,69 @@
+--- a/src/cc/load-spz.cc	2026-11-04 14:01:37.371616175 +0000
++++ b/src/cc/load-spz.cc	2026-11-18 07:25:23.110822374 +0000
+@@ -40,6 +40,7 @@
+ #include <future>
+ #include <iostream>
+ #include <limits>
++#include <memory>
+ #include <sstream>
+ #include <unordered_map>
+ #include <vector>
+@@ -224,12 +225,16 @@
+   size_t const bound = ZSTD_compressBound(size);
+   out->resize(bound);
+ 
+-  ZSTD_CCtx *cctx = ZSTD_createCCtx();
++  // One context per thread, reused (zstd manual: "allocate a context just once, and re-use it for each successive
++  // compression operation"): creating one per call allocates and clears its tables each time.
++  static thread_local std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx *)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
++  if (!ctx) ctx.reset(ZSTD_createCCtx());
++  ZSTD_CCtx *cctx = ctx.get();
+   if (!cctx) return false;
++  ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+   ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, compressionLevel);
+ 
+   size_t const compressedSize = ZSTD_compress2(cctx, out->data(), bound, data, size);
+-  ZSTD_freeCCtx(cctx);
+ 
+   if (ZSTD_isError(compressedSize)) return false;
+   out->resize(compressedSize);
+@@ -722,8 +727,8 @@
+ bool compressNgspStreams(const std::vector<std::pair<const uint8_t *, size_t>> &srcs,
+                          std::vector<std::vector<uint8_t>> *chunks,
+                          std::vector<uint64_t> *uncompressedSizes) {
+-#if defined(__EMSCRIPTEN__)
+-  // TODO: Add support for parallel compression on WASM.
++  // On the caller's thread, one stream after another: the caller already runs one encode per batch on a thread of
++  // its own (the server: a tokio blocking thread per batch), so a thread per stream only adds thread start-ups.
+   for (const auto &s : srcs) {
+     if (s.second == 0) continue;
+     uncompressedSizes->push_back(s.second);
+@@ -734,28 +739,6 @@
+     }
+     chunks->push_back(std::move(chunk));
+   }
+-#else
+-  std::vector<std::future<std::vector<uint8_t>>> futures;
+-  for (const auto &s : srcs) {
+-    if (s.second == 0) continue;
+-    uncompressedSizes->push_back(s.second);
+-    futures.push_back(std::async(std::launch::async, [s]() -> std::vector<uint8_t> {
+-      std::vector<uint8_t> chunk;
+-      if (!compressZstd(s.first, s.second, &chunk)) {
+-        SpzLog("[SPZ ERROR] compressNgspStreams: ZSTD compression failed");
+-        return {};
+-      }
+-      return chunk;
+-    }));
+-  }
+-  for (auto &f : futures) {
+-    chunks->push_back(f.get());
+-    if (chunks->back().empty()) {
+-      SpzLog("[SPZ ERROR] compressNgspStreams: compression failed");
+-      return false;
+-    }
+-  }
+-#endif
+   return true;
+ }
+ 

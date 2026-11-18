@@ -2,7 +2,7 @@
 name = "spz-sys"
 version = "0.1.0"
 edition = "2021"
-description = "Niantic's SPZ codec (C++, unmodified, third_party/spz) behind a small C shim: one object = n Gaussians of 59 floats"
+description = "Niantic's SPZ codec (C++, vendored in ../../vendor/spz) behind a small C shim: one object = n Gaussians of 59 floats"
 
 [build-dependencies]
 cc = "1.0"
