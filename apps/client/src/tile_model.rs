@@ -243,8 +243,13 @@ fn boxes_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], cam: &Cam) -> Vec<bool> {
     .collect()
 }
 
+/// The tiles' centres, from their boxes.
+pub fn tile_centres(mn: &[[f32; 3]], mx: &[[f32; 3]]) -> Vec<[f32; 3]> {
+  mn.iter().zip(mx).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]).collect()
+}
+
 /// Tiles (boxes `mn`..`mx`) in view at a NeRF camera-to-world pose (`camera_angle_x` = fov_x, image `w` x `h`).
-/// Also the client buffer's and the whole-tile request's visibility test (buffer.rs, whole_tile.rs).
+/// Also the client buffer's and the `--delivery weight` gate's and the whole-tile request's visibility test, and V of `VisibilityDistance` (buffer.rs, whole_tile.rs, policy/client_ranked.rs).
 pub fn tiles_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], c2w: &[[f64; 4]; 4], fov_x: f64, w: u32, h: u32) -> Vec<bool> {
   boxes_in_view(mn, mx, &Cam::new(c2w, fov_x, w, h))
 }
@@ -303,7 +308,7 @@ impl TileModel {
     let f32x3 = |v: &[f64; 3]| [v[0] as f32, v[1] as f32, v[2] as f32];
     let mn: Vec<[f32; 3]> = spec.tile_min.iter().map(f32x3).collect();
     let mx: Vec<[f32; 3]> = spec.tile_max.iter().map(f32x3).collect();
-    let centre = mn.iter().zip(&mx).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]).collect();
+    let centre = tile_centres(&mn, &mx);
     if centroid.len() != mn.len() || track_weight.len() != mn.len() * n_layers {
       bail!("catalog has {} tiles / {} track weights, tile model {} tiles", centroid.len(), track_weight.len(), mn.len());
     }
@@ -333,15 +338,10 @@ impl TileModel {
     self.mn.len()
   }
 
-  /// q̂ per tile: the largest over the poses (the buffer's valuation of a tile).
-  pub fn max_quality(&self, poses: &[predictors::viewport::C2w]) -> Vec<f64> {
-    let mut q = vec![0.0f64; self.n_tiles()];
-    for p in poses {
-      for (m, v) in q.iter_mut().zip(self.plan_at(&p.map(|r| r.map(|v| v as f64))).q) {
-        *m = m.max(v);
-      }
-    }
-    q
+  /// q̂ per tile over the poses, their mean or their largest as `score` says (the buffer's valuation of a tile).
+  pub fn quality(&self, poses: &[predictors::viewport::C2w], score: crate::buffer::QualityScore) -> Vec<f64> {
+    let per_pose: Vec<Vec<f64>> = poses.iter().map(|p| self.plan_at(&p.map(|r| r.map(|v| v as f64))).q).collect();
+    over_poses(&per_pose, self.n_tiles(), score.is_mean())
   }
 
   /// The tile plan at trace frame `f` (clamped to the trace).
@@ -437,69 +437,73 @@ impl TileModel {
   }
 }
 
-/// edge/utility_calculation.py `INVISIBLE_PRIORITY_EPS`, `DISTANCE_EPS`.
-const INVISIBLE_PRIORITY: f32 = 1e-2;
-const DISTANCE_EPS: f32 = 1e-3;
+/// Floor of the distance, as the selector's `Scene.vd_score` (the camera inside a tile centre).
+const MIN_DISTANCE: f32 = 1e-3;
 
-/// Tile-based baseline ranking (`--tile-model visibility-distance`), as the selector's `vd_lod_tile_order`
-/// (`edge/scheduler.py`): tiles in view (corner boxes) by (1 or 0.01 out of view) / (distance to the box centre + 1e-3)
-/// per tile byte, stable; then those in view by the enlarged boxes in that order, then the others nearest first.
-/// Reads only the dataset's catalog.json. float32 where the Python side computes in float32.
+/// Tile-based baseline ranking (`--tile-model visibility-distance`): LTS's score and order (Sun et al. 2025 §4.1) as the selector's
+/// `Scene.vd_score`: score = V_k / d_k^2; V_k = 1 iff the tile's box overlaps the view (our visibility test, the tile quality model's
+/// v_k, the buffer's and the whole-tile request's), else 0; d_k = distance from the camera to the tile centre; no per-byte term.
+/// Tiles by score, nearest first within a score, so the out-of-view tiles (score 0) follow nearest first. Reads only the dataset's
+/// catalog.json. float32 where the Python side computes in float32.
 pub struct VisibilityDistance {
   mn: Vec<[f32; 3]>,
   mx: Vec<[f32; 3]>,
-  emn: Vec<[f32; 3]>,
-  emx: Vec<[f32; 3]>,
   centre: Vec<[f32; 3]>,
-  tile_bytes: Vec<f32>,
   /// image size of the in-view test: the client's --width x --height
   width: u32,
   height: u32,
 }
 
+/// The tiles' boxes (`tile_min_corners`, `tile_max_corners`) of a dataset catalog.
+pub fn tile_boxes(cat: &serde_json::Value) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+  let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
+    let v: Vec<[f64; 3]> = serde_json::from_value(cat[k].clone()).with_context(|| format!("catalog {k}"))?;
+    Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
+  };
+  let (mn, mx) = (boxes("tile_min_corners")?, boxes("tile_max_corners")?);
+  if mx.len() != mn.len() {
+    bail!("catalog: tile boxes differ in length");
+  }
+  Ok((mn, mx))
+}
+
 impl VisibilityDistance {
   pub fn from_catalog(cat: &serde_json::Value, width: u32, height: u32) -> Result<Self> {
-    let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
-      let v: Vec<[f64; 3]> = serde_json::from_value(cat[k].clone()).with_context(|| format!("catalog {k}"))?;
-      Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
-    };
-    let (mn, mx, emn, emx) = (boxes("tile_min_corners")?, boxes("tile_max_corners")?, boxes("tile_min_enlarged")?, boxes("tile_max_enlarged")?);
-    let n: Vec<f64> = serde_json::from_value(cat["tile_n"].clone()).context("catalog tile_n")?;
-    let row_bytes = cat["row_bytes"].as_f64().context("catalog row_bytes")?;
-    if [mx.len(), emn.len(), emx.len(), n.len()].iter().any(|&l| l != mn.len()) {
-      bail!("catalog: tile boxes and tile_n differ in length");
-    }
-    let centre = mn.iter().zip(&mx).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]).collect();
-    let tile_bytes = n.iter().map(|&c| if c > 0.0 { (c * row_bytes) as f32 } else { 1.0 }).collect();
-    Ok(Self { mn, mx, emn, emx, centre, tile_bytes, width, height })
+    let (mn, mx) = tile_boxes(cat)?;
+    let centre = tile_centres(&mn, &mx);
+    Ok(Self { mn, mx, centre, width, height })
   }
 
-  /// The plan at camera-to-world pose `fr`; `q` = the score per tile byte, one order per tile.
+  /// The plan at camera-to-world pose `fr`; `q` = the score V_k / d_k^2, one order per tile.
   pub fn plan_at(&self, fr: &[[f64; 4]; 4], fov_x: f64) -> Plan {
     let (score, order) = self.rank(fr, fov_x);
     Plan { q: score.iter().map(|&s| s as f64).collect(), prio: priority_of_rank(&order), dir: vec![0; order.len()] }
   }
 
-  /// Score per tile byte and the tiles in send order.
+  /// Score per tile and the tiles in send order.
   fn rank(&self, fr: &[[f64; 4]; 4], fov_x: f64) -> (Vec<f32>, Vec<usize>) {
     let cam = Cam::new(fr, fov_x, self.width, self.height);
     let seen = boxes_in_view(&self.mn, &self.mx, &cam);
-    let seen_enlarged = boxes_in_view(&self.emn, &self.emx, &cam);
-    let nt = self.mn.len();
     let dist: Vec<f32> = self
       .centre
       .iter()
       .map(|t| ((t[0] - cam.center[0]).powi(2) + (t[1] - cam.center[1]).powi(2) + (t[2] - cam.center[2]).powi(2)).sqrt())
       .collect();
-    let score: Vec<f32> = (0..nt).map(|k| (if seen[k] { 1.0 } else { INVISIBLE_PRIORITY }) / (dist[k] + DISTANCE_EPS) / self.tile_bytes[k]).collect();
-    let mut by_score: Vec<usize> = (0..nt).collect();
-    by_score.sort_by(|&a, &b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let mut nearest: Vec<usize> = (0..nt).collect();
-    nearest.sort_by(|&a, &b| dist[a].partial_cmp(&dist[b]).unwrap_or(std::cmp::Ordering::Equal));
-    let order: Vec<usize> =
-      by_score.iter().copied().filter(|&k| seen_enlarged[k]).chain(nearest.iter().copied().filter(|&k| !seen_enlarged[k])).collect();
+    let score: Vec<f32> = (0..dist.len()).map(|k| if seen[k] { 1.0 / dist[k].max(MIN_DISTANCE).powi(2) } else { 0.0 }).collect();
+    let mut order: Vec<usize> = (0..dist.len()).collect();
+    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(dist[a].total_cmp(&dist[b])));
     (score, order)
   }
+}
+
+/// Per tile, the mean or the largest of its values over the poses (0 without poses).
+fn over_poses(per_pose: &[Vec<f64>], n_tiles: usize, mean: bool) -> Vec<f64> {
+  (0..n_tiles)
+    .map(|k| {
+      let v = per_pose.iter().map(|q| q[k]);
+      if mean { v.sum::<f64>() / per_pose.len().max(1) as f64 } else { v.fold(0.0, f64::max) }
+    })
+    .collect()
 }
 
 /// MoQ priority per tile from the tiles in rank order (best first): round-half-even(255 · rank / (T − 1)), as numpy rounds.
@@ -550,6 +554,37 @@ mod tests {
       let want: Vec<usize> = serde_json::from_value(want.clone()).unwrap();
       assert_eq!(vd.rank(&pose, fov).1, want);
     }
+  }
+
+  /// LTS score: 1 / d^2 for tiles in view, 0 for the rest, in score order, no per-byte or 0.01 term.
+  #[test]
+  fn visibility_distance_score_is_one_over_distance_squared_in_view_only() {
+    let fx: serde_json::Value = serde_json::from_str(include_str!("../testdata/vd_ranking_small_city.json")).unwrap();
+    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600).unwrap();
+    let fov = fx["fov_x"].as_f64().unwrap();
+    let mut mixed = false;
+    for pose in fx["poses"].as_array().unwrap() {
+      let pose: [[f64; 4]; 4] = serde_json::from_value(pose.clone()).unwrap();
+      let (score, order) = vd.rank(&pose, fov);
+      let cam = super::Cam::new(&pose, fov, 1600, 1600);
+      let seen = super::boxes_in_view(&vd.mn, &vd.mx, &cam);
+      for k in 0..score.len() {
+        let d2: f32 = (0..3).map(|i| (vd.centre[k][i] - cam.center[i]).powi(2)).sum();
+        let want = if seen[k] { 1.0 / d2 } else { 0.0 };
+        assert!((score[k] - want).abs() <= 1e-5 * want, "tile {k}: {} vs {want}", score[k]);
+      }
+      assert!(order.windows(2).all(|w| score[w[0]] >= score[w[1]]));
+      mixed |= seen.iter().any(|&s| s) && seen.iter().any(|&s| !s);
+    }
+    assert!(mixed, "fixture has a pose with tiles both in and out of view");
+  }
+
+  #[test]
+  fn quality_over_poses_is_the_mean_or_the_largest() {
+    let q = [vec![1.0, 4.0], vec![3.0, 0.0], vec![2.0, 2.0]];
+    assert_eq!(super::over_poses(&q, 2, false), vec![3.0, 4.0]);
+    assert_eq!(super::over_poses(&q, 2, true), vec![2.0, 2.0]);
+    assert_eq!(super::over_poses(&[], 2, true), vec![0.0, 0.0]);
   }
 
   #[test]

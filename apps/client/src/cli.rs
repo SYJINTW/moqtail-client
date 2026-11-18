@@ -98,7 +98,7 @@ pub enum Delivery {
   Rank,
   /// Every tile subscribed, priority = rank of tile quality x (next object's weight / tile weight)
   Share,
-  /// Every tile subscribed, priority = rank of the next object's weight (no tile quality model)
+  /// Every tile subscribed, priority = rank of the next object's weight (no tile quality model); tiles out of view last
   Weight,
   /// --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot takes the best quality per byte
   Window,
@@ -112,7 +112,7 @@ pub enum TileModelSource {
   File,
   /// Tile quality model run on the client from its own pose every tick
   Online,
-  /// Tile-based baseline ranking run on the client from its own pose every tick: tiles in view by visibility / distance per byte
+  /// Tile-based baseline ranking run on the client from its own pose every tick: tiles by LTS's score V/d² (in view 1, else 0; no per-byte term), nearest first
   VisibilityDistance,
 }
 
@@ -370,6 +370,17 @@ pub struct Cli {
     /// moqsplat-view, vcuts-view with --buffer-mb: seconds ahead the visibility and quality policies look
     #[arg(long, default_value_t = 1.0)]
     pub buffer_horizon_s: f64,
+
+    /// moqsplat-view, vcuts-view with --buffer-policy quality | visibility-quality: how a track is scored (buffer.rs `QualityScore`):
+    /// q̂ of its tile as the max or the mean over the current and four predicted poses, `_held`: times the share of the track's
+    /// energy the client holds. `_held` needs a client-ranked dataset (catalog `object_weight`)
+    #[arg(long, value_enum, default_value = "max")]
+    pub buffer_quality_score: crate::buffer::QualityScore,
+
+    /// moqsplat-view, vcuts-view with --buffer-mb: the buffer's four future poses are the camera path's own frames (perfect
+    /// prediction); the request loop's ranking keeps its pose source (--predict-base-s)
+    #[arg(long)]
+    pub buffer_true_future_poses: bool,
 
     /// moqsplat-view, vcuts-view with --buffer-mb: which track (vcuts-view: which tile) is evicted first when full (buffer.rs)
     #[arg(long, value_enum, default_value = "lru")]

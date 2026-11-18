@@ -11,7 +11,7 @@
 //! `buffer.csv`, `evictions.csv`, and with `link_rate` `link_rate.csv` (the relay's QUIC rate toward this client).
 
 use crate::arrivals::{ArrivalLog, Kept, Units};
-use crate::buffer::{ClientBuffer, Policy};
+use crate::buffer::{ClientBuffer, Policy, QualityScore};
 use crate::cli::{BwEstimator, Cli};
 use crate::connection::MoqConnection;
 use crate::estimates::PoseSource;
@@ -49,6 +49,8 @@ pub struct CoreConfig {
   pub predict_base_s: f64,
   pub buffer_mb: f64,
   pub buffer_policy: Policy,
+  pub buffer_quality_score: QualityScore,
+  pub buffer_true_future_poses: bool,
   pub buffer_horizon_s: f64,
   /// render size (config render width x height): the buffer's in-view test
   pub width: u32,
@@ -68,6 +70,8 @@ impl CoreConfig {
       predict_base_s: cli.predict_base_s,
       buffer_mb: cli.buffer_mb,
       buffer_policy: cli.buffer_policy,
+      buffer_quality_score: cli.buffer_quality_score,
+      buffer_true_future_poses: cli.buffer_true_future_poses,
       buffer_horizon_s: cli.buffer_horizon_s,
       width: cli.width,
       height: cli.height,
@@ -200,8 +204,8 @@ pub trait DeliveryPolicy {
   async fn start(&mut self, ctx: &Ctx) -> Result<()>;
   /// Per track or tile: may the buffer evict it now.
   fn evictable(&self) -> Vec<bool>;
-  /// `--buffer-policy quality`: q̂ per tile, the best over `poses`.
-  fn tile_quality(&self, _poses: &[C2w]) -> Option<Vec<f64>> {
+  /// `--buffer-policy quality`: q̂ per tile over `poses`, their mean or their best as `score` says.
+  fn tile_quality(&self, _poses: &[C2w], _score: QualityScore) -> Option<Vec<f64>> {
     None
   }
   /// The buffer evicted these tracks (tiles) this turn.
@@ -360,7 +364,7 @@ fn build_buffer(cfg: &CoreConfig, cat: Option<&serde_json::Value>, has_trace: bo
   let row_bytes = cat["row_bytes"].as_u64().ok_or_else(|| anyhow::anyhow!("catalog row_bytes"))?;
   let limit = (cfg.buffer_mb * 1e6 / row_bytes as f64) as u64;
   let offsets: Vec<u64> = serde_json::from_value(cat["index_offsets"].clone())?;
-  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir))?;
+  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_quality_score, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir))?;
   Ok(Some((Arc::new(Mutex::new(buffer)), offsets)))
 }
 
@@ -383,10 +387,10 @@ pub fn prepare(cfg: CoreConfig) -> Result<Prepared> {
 /// of those tiles that arrive meanwhile are dropped. The policy hears which tracks went.
 fn evict<P: DeliveryPolicy>(
   policy: &mut P, buffer: &std::sync::Mutex<ClientBuffer>, t0: Instant, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w],
-  buffer_policy: Policy, batches: bool,
+  quality: Option<QualityScore>, batches: bool,
 ) -> Result<()> {
   // before the lock: every receive task waits on it
-  let q = if buffer_policy.uses_quality() { policy.tile_quality(poses) } else { None };
+  let q = quality.and_then(|s| policy.tile_quality(poses, s));
   let evictable = policy.evictable();
   let evicted = {
     let mut b = buffer.lock().unwrap();
@@ -403,7 +407,7 @@ fn evict<P: DeliveryPolicy>(
 
 pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut policy: P) -> Result<()> {
   let Prepared { cfg, trace, buffer, .. } = prepared;
-  let mut future = buffer.as_ref().and_then(|_| crate::buffer::future_poses_for(cfg.buffer_policy, cfg.buffer_horizon_s));
+  let mut future = buffer.as_ref().and_then(|_| crate::buffer::future_poses_for(cfg.buffer_policy, cfg.buffer_horizon_s, cfg.buffer_true_future_poses));
   // before the clock: the policy then starts as soon as the others; the rate track's objects wait in accept_uni until the
   // receive loop, which knows the track's alias by then
   let link_rate = Arc::new(LinkRateCell::new());
@@ -417,6 +421,8 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     let mut j = policy.client_json().unwrap_or_else(|| serde_json::json!({}));
     j["buffer_mb"] = cfg.buffer_mb.into();
     j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
+    j["buffer_true_future_poses"] = cfg.buffer_true_future_poses.into();
+    j["buffer_quality_score"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_score.to_possible_value().unwrap().get_name().into() } else { serde_json::Value::Null };
     j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
     j["guard"] = cfg.guard.into();
     j["t0_epoch_ms"] = t0_epoch_ms.into();
@@ -470,7 +476,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     ctx.frame = ((ctx.t_tick * cfg.fps as f64) as usize).min(ctx.n_frames() - 1);
     if let (Some(b), Some(trace)) = (&ctx.buffer, &ctx.trace) {
       let poses = future.as_mut().map_or(vec![], |f| f.at(&trace.frames, cfg.fps, ctx.frame));
-      evict(&mut policy, b, t0, ctx.frame, trace, &poses, cfg.buffer_policy, decoder.batches())?;
+      evict(&mut policy, b, t0, ctx.frame, trace, &poses, cfg.buffer_policy.uses_quality().then_some(cfg.buffer_quality_score), decoder.batches())?;
     }
     let flow = policy.tick(&mut ctx).await?;
     log.lock().await.flush();
@@ -518,7 +524,7 @@ mod tests {
     let cat = serde_json::json!({"row_bytes": 236, "index_offsets": [0, 10, 20], "n_layers": 1,
       "tile_min_corners": [[0.0,0.0,0.0],[0.0,0.0,0.0]], "tile_max_corners": [[1.0,1.0,1.0],[1.0,1.0,1.0]],
       "track_names": ["a", "b"], "groups": [{"centroid": [0.0,0.0,0.0]}, {"centroid": [0.0,0.0,0.0]}]});
-    ClientBuffer::new(&cat, limit, Policy::Lru, 1.0, (1600, 1600), None).unwrap()
+    ClientBuffer::new(&cat, limit, Policy::Lru, QualityScore::Max, 1.0, (1600, 1600), None).unwrap()
   }
 
   fn trace() -> NeRfDatasetJson {
@@ -530,7 +536,7 @@ mod tests {
     let b = std::sync::Mutex::new(two_tile_buffer(5));
     keep(&mut b.lock().unwrap(), 0.0, &batch(0, vec![0, 0, 0, 1, 1, 1, 1]));
     let mut stub = Stub { evicted: vec![] };
-    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], Policy::Lru, false).unwrap();
+    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], None, false).unwrap();
     assert!(!stub.evicted.is_empty());
   }
 
@@ -539,7 +545,7 @@ mod tests {
     let b = std::sync::Mutex::new(two_tile_buffer(8));
     keep(&mut b.lock().unwrap(), 0.0, &batch(0, vec![0, 0, 0, 0, 1, 1]));
     let mut stub = Stub { evicted: vec![] };
-    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], Policy::Lru, true).unwrap();
+    evict(&mut stub, &b, Instant::now() - Duration::from_millis(100), 0, &trace(), &[], None, true).unwrap();
     assert_eq!(stub.evicted, vec![0]);
     let tile = 0;
     // rows of the evicted tile arriving before the report are dropped, the other tile's are kept

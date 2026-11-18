@@ -11,12 +11,15 @@
 //!   `visibility` (old name `predictive`): its tile is in view now or at a pose predicted 0.25, 0.5, 0.75 or 1 x the
 //!   horizon ahead (the viewport predictor, `estimates::FuturePoses`, the same poses as `quality`; L3GS §3.4; todo
 //!   Decisions 2026-11-10), then nearest to the predicted positions first;
-//!   `quality`: the tile quality model's q̂ of its tile, the maximum over the current pose and the viewport
-//!   predictor's poses 0.25, 0.5, 0.75, 1 x the horizon ahead (poses `tick`'s `future_poses`, q̂ computed by the request loop, `tick`'s `q_future`),
-//!   divided by the Gaussians held on the track: the least predicted quality per byte freed goes first;
+//!   `quality`: the tile quality model's q̂ of its tile over the current pose and the viewport predictor's poses 0.25, 0.5,
+//!   0.75, 1 x the horizon ahead (poses `tick`'s `future_poses`, q̂ computed by the request loop, `tick`'s `q_future`), the
+//!   lowest goes first. `QualityScore` (`--buffer-quality-score`, user 2026-11-19) picks the variant: q̂ as the maximum or
+//!   the mean over the five poses, and with or without the factor E_held / E (the energy of the track's objects the client
+//!   holds over the track's energy, catalog `object_weight` / `track_weight`). No division by the Gaussians held (user
+//!   2026-11-19: wrong);
 //!   `visibility-quality` (user 2026-11-16, their reading of v_k x q_k: "Visibility first, then quality"): tracks whose
-//!   tile is not in view now or soon go first, farthest first (as `visibility`); among the rest the least q̂ per
-//!   Gaussian held (as `quality`);
+//!   tile is not in view now or soon go first, farthest first (as `visibility`); among the rest the lowest quality score
+//!   (as `quality`);
 //!   `none` (the baselines, user 2026-11-18: "no eviction for the systems who don't do eviction"): nothing is evicted;
 //!   once full no track is subscribed, arrivals that would pass the limit are dropped (counted in `dropped`), and the
 //!   server-ranked selector is never told the buffer is full (the baselines have no buffer control).
@@ -24,8 +27,8 @@
 //!   track not held is subscribed only if it scores above the lowest track held (else it would be the next victim),
 //!   and a track evicted less than the horizon ago is not subscribed again (without both, the track evicted last is
 //!   requested again at once because eviction just made room: the link carries data that is dropped next tick).
-//!   `quality` also needs a 25 % better score than the victim, scored per Gaussian of its whole track; so does
-//!   `visibility-quality` when both are in view now or soon.
+//!   `quality` also needs a 25 % better score than the victim (a candidate not held is scored with the energy share it holds
+//!   after its first object, so it is not the next victim once that object is in); so does `visibility-quality` when both are in view now or soon.
 //! - Each tick evicts down to the limit minus what arrived during the last tick, so the next tick's arrivals fit.
 //!   Arrivals between ticks can still pass the limit: logged as `over_limit` in buffer.csv, warned once.
 //! - Objects of a track that is not subscribed now (evicted, still in flight) are dropped; an object already held is
@@ -43,7 +46,7 @@
 
 use crate::nerf_trace::NeRfDatasetJson;
 use predictors::viewport::C2w;
-use crate::tile_model::tiles_in_view;
+use crate::tile_model::{tile_boxes, tiles_in_view};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
@@ -58,14 +61,43 @@ pub enum Policy {
   /// Tile not in view now nor within the horizon of the extrapolated path goes first, farthest first
   #[value(alias = "predictive")]
   Visibility,
-  /// Least predicted tile quality (q̂ at the poses of the next horizon) per Gaussian held goes first
+  /// Least predicted tile quality (q̂ at the poses of the next horizon, `QualityScore`) goes first
   Quality,
-  /// Visibility first (not in view now nor soon, farthest first), then the least q̂ per Gaussian held
+  /// Visibility first (not in view now nor soon, farthest first), then the least quality score
   VisibilityQuality,
   /// No eviction, for the baselines (their papers have no buffer control; user 2026-11-18: "no eviction for the systems
   /// who don't do eviction"): once full, what is held stays and arrivals that no longer fit are dropped
   #[value(name = "none")]
   NoEviction,
+}
+
+/// How `Policy::Quality` and `VisibilityQuality` score a track (`--buffer-quality-score`): q̂ of its tile as the maximum or the
+/// mean over the five poses (the current and four predicted), times the share of the track's energy the client holds or not.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum QualityScore {
+  /// max over the poses
+  #[value(name = "max")]
+  Max,
+  /// mean over the poses
+  #[value(name = "mean")]
+  Mean,
+  /// max over the poses x E_held / E
+  #[value(name = "max-held")]
+  MaxHeld,
+  /// mean over the poses x E_held / E
+  #[value(name = "mean-held")]
+  MeanHeld,
+}
+
+impl QualityScore {
+  /// q̂ over the poses as their mean (else their maximum).
+  pub fn is_mean(self) -> bool {
+    matches!(self, QualityScore::Mean | QualityScore::MeanHeld)
+  }
+
+  fn held(self) -> bool {
+    matches!(self, QualityScore::MaxHeld | QualityScore::MeanHeld)
+  }
 }
 
 impl Policy {
@@ -89,6 +121,7 @@ type Mat = [[f64; 4]; 4];
 pub struct ClientBuffer {
   pub limit: u64,
   policy: Policy,
+  score: QualityScore,
   horizon_s: f64,
   row_bytes: u64,
   n_layers: usize,
@@ -101,7 +134,10 @@ pub struct ClientBuffer {
   active: Vec<bool>,
   held: Vec<HashMap<u64, (u64, u64)>>,
   rows: Vec<u64>,
-  track_rows: Vec<u64>,
+  /// per track, `QualityScore::MaxHeld` / `MeanHeld`: energy of each object (catalog `object_weight`), of the track, held now
+  object_energy: Vec<Vec<f64>>,
+  track_energy: Vec<f64>,
+  held_energy: Vec<f64>,
   bytes: Vec<u64>,
   last_arrival: Vec<f64>,
   evictions: Vec<u32>,
@@ -117,7 +153,7 @@ pub struct ClientBuffer {
   uses: Vec<u64>,
   soon: Vec<bool>,
   dist: Vec<f64>,
-  /// quality, visibility-quality: q̂ of the tile, maximum over the poses of the next horizon
+  /// quality, visibility-quality: q̂ of the tile over the poses of the next horizon (maximum or mean, `QualityScore`)
   q_future: Vec<f64>,
   /// since the last tick: Gaussians kept, Gaussians dropped, re-requests
   tick_rows: u64,
@@ -130,13 +166,8 @@ pub struct ClientBuffer {
 impl ClientBuffer {
   /// `limit` in Gaussians; tile boxes (`tile_min_corners`, `tile_max_corners`) from the dataset catalog; `size` = render
   /// width x height.
-  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, horizon_s: f64, size: (u32, u32), out_dir: Option<&str>) -> Result<Self> {
-    let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
-      let v: Vec<[f64; 3]> = serde_json::from_value(catalog[k].clone())
-        .with_context(|| format!("--buffer-mb needs tile boxes: catalog has no {k}"))?;
-      Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
-    };
-    let (mn, mx) = (boxes("tile_min_corners")?, boxes("tile_max_corners")?);
+  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, score: QualityScore, horizon_s: f64, size: (u32, u32), out_dir: Option<&str>) -> Result<Self> {
+    let (mn, mx) = tile_boxes(catalog).context("--buffer-mb needs tile boxes")?;
     let n_layers = catalog["n_layers"].as_u64().context("catalog n_layers")? as usize;
     let n = catalog["track_names"].as_array().context("catalog track_names")?.len();
     if mn.len() * n_layers != n {
@@ -154,11 +185,30 @@ impl ClientBuffer {
       None => None,
     };
     let nt = mn.len();
-    let offsets: Vec<u64> = serde_json::from_value(catalog["index_offsets"].clone()).context("catalog index_offsets")?;
-    let track_rows = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+    let (object_energy, track_energy) = match (policy.uses_quality() && score.held(), catalog.get("object_weight")) {
+      (false, _) => (vec![], vec![]),
+      (true, Some(w)) => {
+        let objects: Vec<Vec<f64>> = serde_json::from_value(w.clone()).context("catalog object_weight")?;
+        let tracks: Vec<f64> = serde_json::from_value(catalog["track_weight"].clone()).context("catalog track_weight")?;
+        let per_object = catalog["gaussians_per_object"].as_u64().filter(|&g| g > 0).context("catalog gaussians_per_object")?;
+        let offsets: Vec<u64> = serde_json::from_value(catalog["index_offsets"].clone()).context("catalog index_offsets")?;
+        if objects.len() != n || tracks.len() != n || offsets.len() != n + 1 {
+          anyhow::bail!("catalog: {} object_weight, {} track_weight, {} index_offsets for {n} tracks", objects.len(), tracks.len(), offsets.len());
+        }
+        for (i, o) in objects.iter().enumerate() {
+          let want = (offsets[i + 1] - offsets[i]).div_ceil(per_object) as usize;
+          if o.len() != want {
+            anyhow::bail!("catalog: track {i} has {} object_weight entries for {want} objects", o.len());
+          }
+        }
+        (objects, tracks)
+      }
+      (true, None) => anyhow::bail!("--buffer-quality-score {score:?} needs the catalog's object_weight (client-ranked datasets)"),
+    };
     Ok(ClientBuffer {
       limit,
       policy,
+      score,
       horizon_s,
       row_bytes: catalog["row_bytes"].as_u64().context("catalog row_bytes")?,
       n_layers,
@@ -169,7 +219,9 @@ impl ClientBuffer {
       active: vec![false; n],
       held: vec![HashMap::new(); n],
       rows: vec![0; n],
-      track_rows,
+      object_energy,
+      track_energy,
+      held_energy: vec![0.0; n],
       bytes: vec![0; n],
       last_arrival: vec![f64::NEG_INFINITY; n],
       evictions: vec![0; n],
@@ -199,6 +251,9 @@ impl ClientBuffer {
       return false;
     }
     self.held[i].insert(obj, (rows, bytes));
+    if let Some(e) = self.object_energy.get(i).and_then(|o| o.get(obj as usize)) {
+      self.held_energy[i] += e;
+    }
     self.rows[i] += rows;
     self.bytes[i] += bytes;
     self.total += rows;
@@ -277,17 +332,22 @@ impl ClientBuffer {
       Policy::Lru => (self.last_used[g], self.last_arrival[i]),
       Policy::Lfu => (self.uses[g] as f64, self.last_used[g]),
       Policy::Visibility => (if self.soon[g] { 1.0 } else { 0.0 }, -self.dist[g]),
-      Policy::Quality => (self.q_per_gaussian(i), -(self.rows[i] as f64)),
-      Policy::VisibilityQuality if self.soon[g] => (1.0, self.q_per_gaussian(i)),
+      Policy::Quality => (self.quality(i), -(self.rows[i] as f64)),
+      Policy::VisibilityQuality if self.soon[g] => (1.0, self.quality(i)),
       Policy::VisibilityQuality => (0.0, -self.dist[g]),
       Policy::NoEviction => unreachable!("victim() picks none under no eviction"),
     }
   }
 
-  /// q̂ of the track's tile per Gaussian held (a track not held: per Gaussian of the whole track)
-  fn q_per_gaussian(&self, i: usize) -> f64 {
-    let rows = if self.rows[i] > 0 { self.rows[i] } else { self.track_rows[i] };
-    self.q_future[i / self.n_layers] / rows.max(1) as f64
+  /// q̂ of the track's tile (`QualityScore`), times the share of the track's energy held for the `_held` variants. A track not
+  /// held (a candidate) is scored with the share it holds after its first object, the value it has when it first competes as a victim.
+  fn quality(&self, i: usize) -> f64 {
+    let q = self.q_future[i / self.n_layers];
+    if !self.score.held() {
+      return q;
+    }
+    let held = if self.rows[i] == 0 { self.object_energy[i].first().copied().unwrap_or(0.0) } else { self.held_energy[i] };
+    q * held / self.track_energy[i].max(1e-30)
   }
 
   fn victim(&self, evictable: &[bool]) -> Option<usize> {
@@ -325,7 +385,7 @@ impl ClientBuffer {
   /// Once per request-loop tick at time t (s) and trace frame `frame`: update the tile use counts from the pose,
   /// evict, log. `evictable[i]` = track i may be evicted (its subscription is set up). `future_poses` = the poses the visibility
   /// policy looks at (`estimates::FuturePoses`: the current pose, then the viewport predictor's poses ahead). `q_future` = per tile q̂,
-  /// maximum over the poses of the next horizon (quality policy). Returns the evicted tracks.
+  /// over the poses of the next horizon (quality policy). Returns the evicted tracks.
   pub fn tick(&mut self, t: f64, frame: usize, trace: &NeRfDatasetJson, evictable: &[bool], future_poses: &[C2w], q_future: Option<&[f64]>) -> Result<Vec<usize>> {
     self.now = t;
     if let Some(q) = q_future {
@@ -372,6 +432,7 @@ impl ClientBuffer {
       self.rows[i] = 0;
       self.bytes[i] = 0;
       self.held[i].clear();
+      self.held_energy[i] = 0.0;
       self.active[i] = false;
       self.evictions[i] += 1;
       self.evicted_at[i] = t;
@@ -402,8 +463,8 @@ impl ClientBuffer {
 }
 
 /// The viewport predictor's poses the buffer policy looks at (`None` for policies that need none).
-pub fn future_poses_for(policy: Policy, horizon_s: f64) -> Option<crate::estimates::FuturePoses> {
-  (policy.uses_quality() || policy.uses_visibility()).then(|| crate::estimates::FuturePoses::new(horizon_s))
+pub fn future_poses_for(policy: Policy, horizon_s: f64, true_future: bool) -> Option<crate::estimates::FuturePoses> {
+  (policy.uses_quality() || policy.uses_visibility()).then(|| crate::estimates::FuturePoses::new(horizon_s, true_future))
 }
 
 fn to_f64(m: &[[f32; 4]; 4]) -> Mat {
@@ -429,13 +490,19 @@ mod tests {
   /// Three tiles of one layer along z: tile 0 at z = -5 (ahead of a camera at the origin looking along -z), tile 1 at
   /// z = +5 (behind), tile 2 at x = +5, z = -5 (off to the right, outside a 60° view).
   fn buffer(policy: Policy, limit: u64) -> ClientBuffer {
+    buffer_scored(policy, QualityScore::Max, limit)
+  }
+
+  /// Every track: two objects of energy 3 and 1.
+  fn buffer_scored(policy: Policy, score: QualityScore, limit: u64) -> ClientBuffer {
     let cat = serde_json::json!({
       "track_names": ["a", "b", "c"], "n_layers": 1, "row_bytes": 236,
+      "object_weight": [[3.0, 1.0], [3.0, 1.0], [3.0, 1.0]], "track_weight": [4.0, 4.0, 4.0], "gaussians_per_object": 50,
       "tile_min_corners": [[-1.0, -1.0, -6.0], [-1.0, -1.0, 4.0], [20.0, -1.0, -6.0]],
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, 6.0], [22.0, 1.0, -4.0]],
       "index_offsets": [0, 100, 200, 300],
     });
-    ClientBuffer::new(&cat, limit, policy, 1.0, (1600, 1600), None).unwrap()
+    ClientBuffer::new(&cat, limit, policy, score, 1.0, (1600, 1600), None).unwrap()
   }
 
   fn pose(x: f32, z: f32) -> [[f32; 4]; 4] {
@@ -553,12 +620,12 @@ mod tests {
     fill(&mut b, 0.0, 2, 1);
     b.tick_rows = 0;
     // tile 1 (behind, never soon) goes; tiles 0 (in view now) and 2 (in view ~1 s ahead) stay
-    assert_eq!(b.tick(0.5, 7, &tr, &ALL, &FuturePoses::new(1.0).at(&tr.frames, 15, 7), None).unwrap(), vec![1]);
+    assert_eq!(b.tick(0.5, 7, &tr, &ALL, &FuturePoses::new(1.0, false).at(&tr.frames, 15, 7), None).unwrap(), vec![1]);
     assert!(b.soon[0] && b.soon[2] && !b.soon[1]);
   }
 
   #[test]
-  fn visibility_quality_evicts_the_unseen_farthest_then_least_quality_per_gaussian() {
+  fn visibility_quality_evicts_the_unseen_farthest_then_least_quality() {
     let mut b = buffer(Policy::VisibilityQuality, 25);
     let tr = trace(vec![pose(0., 0.)]); // tile 0 in view, tiles 1 and 2 not
     fill(&mut b, 0.0, 0, 1);
@@ -566,21 +633,20 @@ mod tests {
     fill(&mut b, 0.0, 2, 1); // 30 held
     b.tick_rows = 0;
     // tile 0 has the least q̂ but is in view: an unseen tile goes first, the farther of 1 and 2
-    let ev = b.tick(0.5, 0, &tr, &ALL, &FuturePoses::new(1.0).at(&tr.frames, 15, 0), Some(&[0.1, 5.0, 5.0])).unwrap();
+    let ev = b.tick(0.5, 0, &tr, &ALL, &FuturePoses::new(1.0, false).at(&tr.frames, 15, 0), Some(&[0.1, 5.0, 5.0])).unwrap();
     assert_eq!(ev.len(), 1);
     assert!(ev[0] != 0 && b.dist[ev[0]] >= b.dist[3 - ev[0]]);
   }
 
   #[test]
-  fn visibility_quality_among_tiles_in_view_evicts_the_least_quality_per_gaussian() {
+  fn visibility_quality_among_tiles_in_view_evicts_the_least_quality() {
     let mut b = buffer(Policy::VisibilityQuality, 15);
-    let tr = trace(vec![pose(0., 0.)]);
     fill(&mut b, 0.0, 0, 2); // tile 0: 20 Gaussians held
     b.tick_rows = 0;
     b.soon = vec![true; 3]; // every tile in view soon: the quality tier decides
     b.q_future = vec![1.0, 0.0, 0.0];
-    assert_eq!(b.score(0), (1.0, 1.0 / 20.0));
-    fill(&mut b, 0.0, 1, 1); // tile 1: 10 held at q̂ 3.0 -> 0.3 per Gaussian beats tile 0's 0.05
+    assert_eq!(b.score(0), (1.0, 1.0)); // not divided by the 20 Gaussians held
+    fill(&mut b, 0.0, 1, 1); // tile 1: 10 held at q̂ 3.0 beats tile 0's 1.0
     b.q_future = vec![1.0, 3.0, 0.0];
     assert_eq!(b.victim(&ALL), Some(0));
   }
@@ -618,12 +684,12 @@ mod tests {
   }
 
   #[test]
-  fn quality_evicts_least_value_per_gaussian_with_cooldown() {
+  fn quality_evicts_least_quality_with_cooldown() {
     let mut b = buffer(Policy::Quality, 25);
     let tr = trace(vec![pose(0., 0.)]);
     fill(&mut b, 0.0, 0, 1);
     fill(&mut b, 0.0, 1, 1);
-    fill(&mut b, 0.0, 2, 2); // 40 held: q 0.0 / 10, 5.0 / 10, 1.0 / 20
+    fill(&mut b, 0.0, 2, 2); // 40 held: q̂ 0.0, 5.0, 1.0
     b.tick_rows = 0;
     assert_eq!(b.tick(0.5, 0, &tr, &ALL, &[], Some(&[0.0, 5.0, 1.0])).unwrap(), vec![0, 2]);
     assert!(!b.admit(0, &ALL)); // evicted 0 s ago: stays out for the horizon (1 s)
@@ -638,11 +704,78 @@ mod tests {
     fill(&mut b, 0.0, 0, 1);
     fill(&mut b, 0.0, 1, 1); // 20 held = full
     b.tick_rows = 0;
-    // victim: track 0 at 1.0 / 10 = 0.1 per Gaussian; candidate 2 (100 Gaussians in all): 20 / 100 = 0.2 > 0.125
-    b.tick(0.1, 0, &tr, &ALL, &[], Some(&[1.0, 3.0, 20.0])).unwrap();
+    // victim: track 0 at q̂ 1.0 (not per Gaussian: tile 2 has 100 in all, tile 0 holds 10); candidate 2 needs more than 1.25
+    b.tick(0.1, 0, &tr, &ALL, &[], Some(&[1.0, 3.0, 1.3])).unwrap();
     assert!(b.admit(2, &ALL));
-    b.tick(0.2, 0, &tr, &ALL, &[], Some(&[1.0, 3.0, 11.0])).unwrap(); // 0.11 < 0.125
+    b.tick(0.2, 0, &tr, &ALL, &[], Some(&[1.0, 3.0, 1.2])).unwrap();
     assert!(!b.admit(2, &ALL));
+  }
+
+  /// Tracks 0 and 1 have q̂ 2.0; track 0 holds the object of energy 3 (3 / 4 of the track), track 1 both objects. The
+  /// victim among equal q̂ is the one with more Gaussians held (track 1); with the energy share it is track 0.
+  #[test]
+  fn held_energy_share_scales_quality() {
+    for (score, victim, q0, q2) in [(QualityScore::Max, 1, 2.0, 5.0), (QualityScore::MaxHeld, 0, 1.5, 3.75)] {
+      let mut b = buffer_scored(Policy::Quality, score, 20);
+      fill(&mut b, 0.0, 0, 1);
+      fill(&mut b, 0.0, 1, 2);
+      b.q_future = vec![2.0, 2.0, 5.0];
+      assert_eq!((b.victim(&ALL), b.quality(0), b.quality(2)), (Some(victim), q0, q2)); // track 2, not held: scored with its first object's share (3 / 4)
+    }
+    let mut b = buffer_scored(Policy::Quality, QualityScore::MeanHeld, 20);
+    fill(&mut b, 0.0, 0, 1);
+    b.q_future = vec![2.0, 0.0, 0.0];
+    assert_eq!(b.quality(0), 1.5);
+    b.tick_rows = 0;
+    b.tick(0.1, 0, &trace(vec![pose(0., 0.)]), &ALL, &[], Some(&[2.0, 0.0, 0.0])).unwrap();
+    fill(&mut b, 0.2, 1, 3); // 30 > 20: track 0 (1.5) is evicted, its held energy with it
+    b.tick_rows = 0;
+    b.tick(0.3, 0, &trace(vec![pose(0., 0.)]), &ALL, &[], Some(&[2.0, 2.0, 0.0])).unwrap();
+    assert_eq!(b.held_energy[0], 0.0);
+  }
+
+  /// A candidate is scored with the energy share it holds after its first object: when the margin admits it, it is not the next
+  /// victim once that object is in (scored with share 1 it was admitted, became the victim, was evicted and admitted again).
+  #[test]
+  fn admitted_candidate_is_not_the_victim_after_its_first_object() {
+    for q2 in [1.0, 1.3, 1.6, 1.7, 2.0, 5.0] {
+      let mut b = buffer_scored(Policy::Quality, QualityScore::MaxHeld, 40);
+      fill(&mut b, 0.0, 0, 2);
+      fill(&mut b, 0.0, 1, 2); // 40 held = full, shares 1, q̂ 1.0
+      b.q_future = vec![1.0, 1.0, q2];
+      let admitted = b.admit(2, &ALL);
+      assert_eq!(admitted, 0.75 * q2 > 1.25, "q̂ {q2}");
+      if admitted {
+        b.on_subscribe(2);
+        assert!(b.on_object(0.1, 2, 0, 10, 100));
+        assert!(b.victim(&ALL) != Some(2), "q̂ {q2}");
+        b.tick_rows = 0;
+        let ev = b.tick(0.2, 0, &trace(vec![pose(0., 0.)]), &ALL, &[], Some(&[1.0, 1.0, q2])).unwrap();
+        assert!(!ev.contains(&2), "q̂ {q2}: {ev:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn held_variants_check_the_catalogs_object_weight_against_its_tracks() {
+    let cat = |ow: serde_json::Value| serde_json::json!({
+      "track_names": ["a", "b"], "n_layers": 1, "row_bytes": 236, "gaussians_per_object": 10, "index_offsets": [0, 25, 30],
+      "tile_min_corners": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+      "object_weight": ow, "track_weight": [1.0, 1.0],
+    });
+    let new = |c| ClientBuffer::new(&c, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None);
+    assert!(new(cat(serde_json::json!([[1.0, 1.0, 1.0], [1.0]]))).is_ok()); // 25 -> 3 objects, 5 -> 1
+    assert!(new(cat(serde_json::json!([[1.0, 1.0], [1.0]]))).is_err()); // track 0: 2 entries for 3 objects
+    assert!(new(cat(serde_json::json!([[1.0, 1.0, 1.0]]))).is_err()); // one track missing
+  }
+
+  #[test]
+  fn held_variants_need_the_catalogs_object_weight() {
+    let cat = serde_json::json!({
+      "track_names": ["a"], "n_layers": 1, "row_bytes": 236, "tile_min_corners": [[0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0]], "index_offsets": [0, 10],
+    });
+    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None).is_err());
+    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::Mean, 1.0, (16, 16), None).is_ok());
   }
 
   #[test]

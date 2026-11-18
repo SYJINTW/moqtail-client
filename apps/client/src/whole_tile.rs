@@ -1,8 +1,8 @@
 //! LTS-like whole-tile requests for `-c moqsplat-view --delivery whole` (GS-MOQT todo item 14; Decisions 2026-11-10):
-//! tile-based, non-progressive. Tile value = the tile-based ranking from `--priorities` (visibility ÷ distance from the
-//! client's own pose, `data/<scene>_client_tiles_file_order`); only tiles in view are requested (LTS §4.1: "only
-//! considers visible TUs"); a requested tile is sent to its end and never re-ranked; a tile counts only once its last
-//! object is in (GS-MOQT edge/eval_scene.py; the client renders nothing, so the scorer applies it).
+//! tile-based, non-progressive. Tile value = the ranking from `--tile-model visibility-distance` (V/d² from the client's
+//! own pose, `tile_model.rs VisibilityDistance`); only tiles with V = 1 are requested (the tile's box overlaps the
+//! view, `tile_model::tiles_in_view`, the same V as the rank; LTS §4.1: "only considers visible TUs"); a requested tile is sent
+//! to its end and never re-ranked; a tile counts only once its last object is in (GS-MOQT edge/eval_scene.py; the client renders nothing, so the scorer applies it).
 //!
 //! How many in flight: the best unrequested tiles in view are requested while the bytes still outstanding plus the
 //! tile fit one window's budget = rate x `WINDOW_MS` (LTS Eq. 2b bit budget B per allocation window; LMG's
@@ -15,8 +15,8 @@
 //! estimate toward this client (`client_core::LinkRateCell`), the same rate the server's sender gets; QUIC's initial
 //! rate until it arrives.
 
-use crate::tile_model::tiles_in_view;
-use anyhow::{Context, Result};
+use crate::tile_model::{tile_boxes, tiles_in_view};
+use anyhow::Result;
 
 pub const WINDOW_MS: u64 = 500;
 
@@ -34,14 +34,9 @@ impl WholeTile {
     if catalog["n_layers"].as_u64() != Some(1) {
       anyhow::bail!("--delivery whole: one order per tile only (tile-based dataset)");
     }
-    let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
-      let v: Vec<[f64; 3]> =
-        serde_json::from_value(catalog[k].clone()).with_context(|| format!("--delivery whole: catalog has no {k}"))?;
-      Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
-    };
-    let mn = boxes("tile_min_corners")?;
+    let (mn, mx) = tile_boxes(catalog)?;
     let n = mn.len();
-    Ok(WholeTile { mn, mx: boxes("tile_max_corners")?, size, prio: vec![None; n] })
+    Ok(WholeTile { mn, mx, size, prio: vec![None; n] })
   }
 
   /// A buffer eviction cancelled tile `i`: it counts as never requested and may be requested again.

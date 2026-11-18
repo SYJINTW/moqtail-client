@@ -106,19 +106,24 @@ impl PoseSource {
 }
 
 /// The poses the buffer values tiles at: the current trace pose and the viewport predictor's poses ¼, ½, ¾ and 1 x
-/// `horizon_s` ahead, from the frames seen so far.
+/// `horizon_s` ahead, from the frames seen so far; `true_future` (`--buffer-true-future-poses`, the buffer's perfect-prediction
+/// runs): the camera path's own frames at those times instead.
 pub struct FuturePoses {
   horizon_s: f64,
+  true_future: bool,
   pred: PosePredictor,
   next: usize,
 }
 
 impl FuturePoses {
-  pub fn new(horizon_s: f64) -> Self {
-    Self { horizon_s, pred: PosePredictor::new(), next: 0 }
+  pub fn new(horizon_s: f64, true_future: bool) -> Self {
+    Self { horizon_s, true_future, pred: PosePredictor::new(), next: 0 }
   }
 
   pub fn at(&mut self, frames: &[NeRfFrameJson], fps: u32, frame: usize) -> Vec<C2w> {
+    if self.true_future {
+      return (0..=4).map(|k| frames[(frame + (self.horizon_s * k as f64 / 4.0 * fps as f64).round() as usize).min(frames.len() - 1)].transform_matrix).collect();
+    }
     while self.next <= frame {
       self.pred.push(self.next as f64 / fps as f64, &frames[self.next].transform_matrix);
       self.next += 1;
@@ -134,7 +139,24 @@ impl FuturePoses {
 
 #[cfg(test)]
 mod tests {
-  use super::{NeRfFrameJson, PoseSource};
+  use super::{FuturePoses, NeRfFrameJson, PoseSource};
+
+  /// An accelerating camera (x = frame²): the predictor extrapolates linearly, the true poses are the path's own frames, the
+  /// last frame repeats past the end.
+  #[test]
+  fn true_future_poses_are_the_paths_own_frames() {
+    let frames: Vec<NeRfFrameJson> = (0..12)
+      .map(|i| serde_json::from_value(serde_json::json!({"file_path":"f","transform_matrix":[[1.0,0.0,0.0,(i * i) as f64],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]})).unwrap())
+      .collect();
+    let xs = |p: Vec<predictors::viewport::C2w>| p.iter().map(|m| m[0][3]).collect::<Vec<_>>();
+    // fps 8, horizon 1 s: +2, +4, +6, +8 frames
+    assert_eq!(xs(FuturePoses::new(1.0, true).at(&frames, 8, 2)), vec![4.0, 16.0, 36.0, 64.0, 100.0]);
+    assert_eq!(xs(FuturePoses::new(1.0, true).at(&frames, 8, 9)), vec![81.0, 121.0, 121.0, 121.0, 121.0]);
+    let mut pred = FuturePoses::new(1.0, false);
+    let predicted = xs(pred.at(&frames, 8, 2));
+    assert_eq!(predicted[0], 4.0);
+    assert!(predicted[4] != 100.0, "linear extrapolation of x = frame²: {predicted:?}");
+  }
 
   #[test]
   fn horizon_is_base_plus_rtt_and_logged() {

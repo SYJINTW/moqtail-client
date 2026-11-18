@@ -15,7 +15,8 @@
 use crate::arrivals::Units;
 use crate::cli::{Delivery, TileModelSource};
 use crate::client_core::{Ctx, Decoder, DeliveryPolicy, Flow};
-use crate::tile_model::{Plan, TileModel, VisibilityDistance};
+use crate::buffer::QualityScore;
+use crate::tile_model::{Plan, TileModel, VisibilityDistance, tile_boxes, tiles_in_view};
 use crate::whole_tile::WholeTile;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
@@ -128,15 +129,17 @@ impl Catalog {
 
 /// MoQ priority per track for --delivery (None = not requested now). `track[g]` = the track taken for tile g,
 /// `got[i]` = bytes received on track i, `asked[i]` = SUBSCRIBE sent.
+/// `in_view[g]` (tile g in view; `--delivery weight`, which has no q̂ to hold out-of-view tiles back): out-of-view tiles go last.
 fn delivery_priorities(
-  mode: Delivery, window: usize, q: &[f64], cat: &Catalog, size: &[u64], track: &[usize], got: &[u64], asked: &[bool],
+  mode: Delivery, window: usize, q: &[f64], cat: &Catalog, size: &[u64], track: &[usize], got: &[u64], asked: &[bool], in_view: &[bool],
 ) -> Vec<Option<u8>> {
   let n = cat.track_names.len();
   let mut out = vec![None; n];
   let open: Vec<usize> = track.iter().copied().filter(|&i| got[i] < size[i]).collect();
   let rank_to_prio = |vals: Vec<(usize, f64)>, out: &mut Vec<Option<u8>>| {
     let mut v = vals;
-    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let last = |i: usize| mode == Delivery::Weight && !in_view.get(i / cat.n_layers).copied().unwrap_or(true);
+    v.sort_by(|a, b| last(a.0).cmp(&last(b.0)).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
     let m = v.len().max(2) - 1;
     for (r, (i, _)) in v.into_iter().enumerate() {
       out[i] = Some((255.0 * r as f64 / m as f64).round() as u8);
@@ -264,6 +267,8 @@ pub struct ClientRanked {
   quality: Option<Arc<TileModel>>,
   /// ranks with `--tile-model visibility-distance`
   visibility_distance: Option<VisibilityDistance>,
+  /// `--delivery weight`: the tile boxes of its in-view test
+  view_boxes: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)>,
   pri: Option<Priorities>,
   subs: Vec<Option<Sub>>,
   /// SUBSCRIBE sent
@@ -310,6 +315,12 @@ impl ClientRanked {
       TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height)?),
       _ => None,
     };
+    let view_boxes = if cfg.delivery == Delivery::Weight && !cfg.guard {
+      anyhow::ensure!(cfg.trace.is_some(), "--delivery weight needs MOQ_TRACE_PATH (out-of-view tiles go last)");
+      Some(tile_boxes(cat_json)?)
+    } else {
+      None
+    };
     let ranks_online = matches!(cfg.tile_model, TileModelSource::Online | TileModelSource::VisibilityDistance) && !cfg.guard;
     let pri = if cfg.priorities.is_empty() || cfg.guard || ranks_online {
       None
@@ -349,6 +360,7 @@ impl ClientRanked {
       online,
       quality,
       visibility_distance,
+      view_boxes,
       pri,
       subs: (0..n).map(|_| None).collect(),
       asked: vec![false; n],
@@ -395,8 +407,8 @@ impl DeliveryPolicy for ClientRanked {
     self.subs.iter().map(Option::is_some).collect()
   }
 
-  fn tile_quality(&self, poses: &[C2w]) -> Option<Vec<f64>> {
-    Some(self.quality.as_ref()?.max_quality(poses))
+  fn tile_quality(&self, poses: &[C2w], score: QualityScore) -> Option<Vec<f64>> {
+    Some(self.quality.as_ref()?.quality(poses, score))
   }
 
   /// An evicted track is unsubscribed (its request task resets the stream) and counts as never requested, so its
@@ -468,7 +480,16 @@ impl DeliveryPolicy for ClientRanked {
             let rate = Some(ctx.link_rate.bytes_per_s()).filter(|&r| r > 0.0).unwrap_or_else(initial_rate);
             w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64(), rate)
           }
-          _ => delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_i, &self.asked),
+          _ => {
+            let in_view = match (&self.view_boxes, pose_now) {
+              (Some((mn, mx)), Some(pose)) => {
+                let fov = ctx.trace.as_ref().map_or(0.0, |t| t.camera_angle_x as f64);
+                tiles_in_view(mn, mx, &pose.map(|r| r.map(|v| v as f64)), fov, cfg.width, cfg.height)
+              }
+              _ => vec![],
+            };
+            delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_i, &self.asked, &in_view)
+          }
         })
       }
       _ => None,
@@ -634,7 +655,8 @@ impl DeliveryPolicy for ClientRanked {
 
 #[cfg(test)]
 mod tests {
-  use super::{ensure_same_tile_boxes, priority, same_folder, Catalog};
+  use super::{delivery_priorities, ensure_same_tile_boxes, priority, same_folder, Catalog};
+  use crate::cli::Delivery;
 
   #[test]
   fn tile_boxes_compared_exactly() {
@@ -645,6 +667,21 @@ mod tests {
     assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001)).is_err());
     let d = std::env::temp_dir();
     assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
+  }
+
+  /// Tile 0 weighs 1.0 and is out of view, tile 1 weighs 0.1 and is in view: `--delivery weight` asks for tile 1 first
+  /// (without the view gate tile 0 goes first); `--delivery share` does not look at the view.
+  #[test]
+  fn weight_delivery_puts_tiles_out_of_view_last() {
+    let cat: Catalog = serde_json::from_str(
+      r#"{"track_names":["a","b"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[0,0],"index_offsets":[0,10,20],
+          "gaussians_per_object":10,"object_weight":[[1.0],[0.1]],"track_weight":[1.0,0.1]}"#,
+    )
+    .unwrap();
+    let prio = |mode, in_view: &[bool]| delivery_priorities(mode, 0, &[1.0, 1.0], &cat, &[100, 100], &[0, 1], &[0, 0], &[false; 2], in_view);
+    assert_eq!(prio(Delivery::Weight, &[false, true]), vec![Some(255), Some(0)]);
+    assert_eq!(prio(Delivery::Weight, &[true, true]), vec![Some(0), Some(255)]);
+    assert_eq!(prio(Delivery::Share, &[false, true]), vec![Some(0), Some(255)]);
   }
 
   #[test]

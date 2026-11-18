@@ -11,6 +11,7 @@
 //!   core's `BufferReport`; the core drops rows of a tile in batches planned before the server read its eviction
 //! - tells the core its one SUBSCRIBE for `subscribes.csv` (t_s negative = before the arrivals clock starts)
 
+use crate::buffer::QualityScore;
 use crate::client_core::{BufferReport, Ctx, Decoder, DeliveryPolicy, Flow};
 use crate::arrivals::Units;
 use crate::nerf_trace::NeRfDatasetJson;
@@ -210,8 +211,8 @@ impl DeliveryPolicy for ServerRanked {
     vec![true; self.offsets.len().saturating_sub(1)]
   }
 
-  fn tile_quality(&self, poses: &[C2w]) -> Option<Vec<f64>> {
-    Some(self.quality.as_ref()?.max_quality(poses))
+  fn tile_quality(&self, poses: &[C2w], score: QualityScore) -> Option<Vec<f64>> {
+    Some(self.quality.as_ref()?.quality(poses, score))
   }
 
   fn evicted(&mut self, _tiles: &[usize]) {}
