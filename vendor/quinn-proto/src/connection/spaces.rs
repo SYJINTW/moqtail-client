@@ -40,6 +40,11 @@ pub(super) struct PacketSpace {
     /// Transmitted but not acked
     // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
     pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    /// Reordering threshold in packets: starts at the configured packet threshold and only grows (see `on_ack_received`)
+    pub(super) packet_threshold: u64,
+    /// Packets declared lost by the packet threshold alone, with the time of the declaration; kept for one RTT (as
+    /// quiche) to recognise them when an ACK covers them
+    pub(super) packet_threshold_losses: BTreeMap<u64, Instant>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -70,7 +75,7 @@ pub(super) struct PacketSpace {
 }
 
 impl PacketSpace {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant, packet_threshold: u32) -> Self {
         Self {
             crypto: None,
             dedup: Dedup::new(),
@@ -85,6 +90,8 @@ impl PacketSpace {
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
+            packet_threshold: packet_threshold as u64,
+            packet_threshold_losses: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 

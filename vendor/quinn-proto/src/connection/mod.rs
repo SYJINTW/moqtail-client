@@ -270,7 +270,7 @@ impl Connection {
         let side = connection_side.side();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
-            ..PacketSpace::new(now)
+            ..PacketSpace::new(now, config.packet_threshold)
         };
         let state = State::Handshake(state::Handshake {
             rem_cid_set: side.is_server(),
@@ -314,7 +314,11 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
+            spaces: [
+                initial_space,
+                PacketSpace::new(now, config.packet_threshold),
+                PacketSpace::new(now, config.packet_threshold),
+            ],
             highest_space: SpaceId::Initial,
             prev_crypto: None,
             next_crypto: None,
@@ -1308,6 +1312,7 @@ impl Connection {
         stats.path.delivery_rate = metrics.delivery_rate;
         stats.path.pacing_rate = metrics.pacing_rate;
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.path.packet_threshold = self.spaces[SpaceId::Data].packet_threshold;
 
         stats
     }
@@ -1487,6 +1492,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let previous_largest_acked = self.spaces[space].largest_acked_packet;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1503,11 +1509,35 @@ impl Connection {
             }
         };
 
+        // Adaptive packet reordering threshold, as Chromium QUICHE (`GeneralLossAlgorithm::SpuriousLossDetected`, called
+        // for each acked packet from `QuicSentPacketManager::MarkPacketHandled`): a packet declared lost that this ACK
+        // acknowledges was only reordered, so the threshold rises to its distance below the largest acked before this
+        // ACK; no cap, no decay. Unlike QUICHE, only packets declared lost by the packet threshold alone count (not past
+        // the time threshold too), and they are remembered for one RTT, as quiche's `drain_acked_and_lost_packets`. They
+        // go in in packet number and time order (a packet past the threshold has every lower unacked one past it too), so
+        // the expired ones are at the front and dropping them costs only their number.
+        let rtt = self.path.rtt.conservative();
+        let sp = &mut self.spaces[space];
+        while sp
+            .packet_threshold_losses
+            .first_key_value()
+            .is_some_and(|(_, lost_at)| now.saturating_duration_since(*lost_at) > rtt)
+        {
+            sp.packet_threshold_losses.pop_first();
+        }
+
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+            let sp = &mut self.spaces[space];
+            while let Some((&pn, _)) = sp.packet_threshold_losses.range(range.clone()).next() {
+                sp.packet_threshold_losses.remove(&pn);
+                let distance = previous_largest_acked.map_or(0, |l| l.saturating_sub(pn)) + 1;
+                sp.packet_threshold = sp.packet_threshold.max(distance);
+                self.stats.path.spurious_packet_threshold_losses += 1;
+            }
+            for (&pn, _) in sp.sent_packets.range(range) {
                 newly_acked.insert_one(pn);
             }
         }
@@ -1713,7 +1743,7 @@ impl Connection {
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        let packet_threshold = self.spaces[pn_space].packet_threshold;
         let mut size_of_lost_packets = 0u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
@@ -1746,6 +1776,9 @@ impl Connection {
                 } else {
                     lost_packets.push(packet);
                     size_of_lost_packets += info.size as u64;
+                    if !packet_too_old {
+                        space.packet_threshold_losses.insert(packet, now);
+                    }
                     if info.ack_eliciting && due_to_ack {
                         match persistent_congestion_start {
                             // Two ACK-eliciting packets lost more than congestion_period apart, with no
@@ -2236,6 +2269,7 @@ impl Connection {
         space.crypto = None;
         space.time_of_last_ack_eliciting_packet = None;
         space.loss_time = None;
+        space.packet_threshold_losses.clear();
         let sent_packets = mem::take(&mut space.sent_packets);
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
@@ -2530,7 +2564,7 @@ impl Connection {
                     crypto: Some(self.crypto.initial_keys(&rem_cid, self.side.side())),
                     next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
                     crypto_offset: client_hello.len() as u64,
-                    ..PacketSpace::new(now)
+                    ..PacketSpace::new(now, self.config.packet_threshold)
                 };
                 self.spaces[SpaceId::Initial]
                     .pending

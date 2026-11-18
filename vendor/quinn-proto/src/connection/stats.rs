@@ -148,6 +148,10 @@ pub struct PathStats {
     pub congestion_events: u64,
     /// The amount of packets lost on this path
     pub lost_packets: u64,
+    /// Packets declared lost by the packet threshold that were acked afterwards (only reordered)
+    pub spurious_packet_threshold_losses: u64,
+    /// Packet threshold in use in the Data packet number space: the configured one, raised by spurious losses
+    pub packet_threshold: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,
     /// The amount of packets sent on this path

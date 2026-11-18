@@ -4386,3 +4386,92 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+/// A client whose congestion window never limits a burst, so every round of a test sends the same packets.
+fn burst_client() -> (Pair, ConnectionHandle, StreamId) {
+    // A fixed seed fixes where quinn skips packet numbers (`PacketNumberFilter`): a skipped number inside a burst
+    // lengthens the late packet's distance by one in that round.
+    let mut endpoint = EndpointConfig::default();
+    endpoint.rng_seed(Some([0; 32]));
+    let mut pair = Pair::new(Arc::new(endpoint), server_config());
+    pair.latency = Duration::from_millis(10);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(
+        crate::congestion::CubicConfig::default()
+            .initial_window(10_000_000)
+            .clone(),
+    ));
+    let mut config = client_config();
+    config.transport = Arc::new(transport);
+    let (client_ch, _) = pair.connect_with(config);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    (pair, client_ch, s)
+}
+
+/// One round: the client sends a burst of 12000 bytes, the server receives its first packet `late_by` places late (or
+/// never, with `drop_first`). Returns the packets the client declared lost in the round.
+fn burst_round(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    s: StreamId,
+    late_by: usize,
+    drop_first: bool,
+) -> u64 {
+    let before = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+    pair.client_send(client_ch, s).write(&[0; 12000]).unwrap();
+    pair.drive_client();
+    let inbound = &mut pair.server.inbound;
+    assert!(inbound.len() > late_by + 1, "burst of {} packets", inbound.len());
+    let first = inbound.pop_front().unwrap();
+    if !drop_first {
+        inbound.insert(late_by, first);
+    }
+    let start = inbound[0].0;
+    for (i, packet) in inbound.iter_mut().enumerate() {
+        packet.0 = start + Duration::from_millis(i as u64);
+    }
+    pair.drive();
+    pair.client_conn_mut(client_ch).stats().path.lost_packets - before
+}
+
+/// Packets that arrive a few places late are declared lost by the packet threshold; the ACK that covers them proves
+/// the loss spurious and the threshold grows past the distance (Chromium QUICHE `SpuriousLossDetected`), so the same
+/// reordering costs nothing in the next rounds. Without the raise every round repeats the loss: [1, 1, 1]. The receiver
+/// acknowledges every second packet, so the late packet's distance below the largest acked before the proving ACK is 3.
+#[test]
+fn reordered_packets_raise_the_packet_threshold() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, s) = burst_client();
+    let lost: Vec<u64> = (0..3)
+        .map(|_| burst_round(&mut pair, client_ch, s, 3, false))
+        .collect();
+    assert_eq!(lost, [1, 0, 0]);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!((path.spurious_packet_threshold_losses, path.packet_threshold), (1, 4));
+}
+
+/// A packet that really was dropped is never acked, even when its data is: it does not raise the threshold.
+#[test]
+fn real_loss_does_not_raise_the_packet_threshold() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, s) = burst_client();
+    assert!(burst_round(&mut pair, client_ch, s, 0, true) > 0);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!((path.spurious_packet_threshold_losses, path.packet_threshold), (0, 3));
+    assert!(burst_round(&mut pair, client_ch, s, 3, false) > 0, "a 3-place reorder is still a loss");
+}
+
+/// A reordering of 6 places is learned by its first spurious loss: the ACKs carry packets 1, 3, 5, then the late packet
+/// 0, so the distance below the largest acked before that ACK is 5 and the threshold 6 (quiche's rule, which also counts
+/// the proving ACK's own largest, would give 7).
+#[test]
+fn packet_threshold_follows_the_reordering_distance() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, s) = burst_client();
+    let lost: Vec<u64> = (0..3)
+        .map(|_| burst_round(&mut pair, client_ch, s, 6, false))
+        .collect();
+    assert_eq!(lost, [1, 0, 0]);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(path.packet_threshold, 6);
+}

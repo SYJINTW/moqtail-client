@@ -9,7 +9,7 @@ use std::time::Duration;
 
 static HEADER_WRITTEN: AtomicBool = AtomicBool::new(false);
 
-pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,bbr_pacing_rate_bps,bandwidth_estimate_bps,quinn_pacer_rate_bps,udp_tx_bytes,lost_packets,congestion_events,udp_rx_datagrams\n";
+pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,bbr_pacing_rate_bps,bandwidth_estimate_bps,quinn_pacer_rate_bps,udp_tx_bytes,lost_packets,congestion_events,udp_rx_datagrams,packet_threshold,spurious_packet_threshold_losses\n";
 
 pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, connection: TransportConnection, closed: Arc<AtomicBool>) {
   let Some(path) = cfg.conn_log.clone() else { return };
@@ -27,7 +27,7 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
       let p = stats.path;
       let opt = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
       let row = format!(
-        "{ms},{connection_id},{local_port},{peer},{:.3},{},{},{},{},{},{},{},{}\n",
+        "{ms},{connection_id},{local_port},{peer},{:.3},{},{},{},{},{},{},{},{},{},{}\n",
         p.rtt.as_secs_f64() * 1e3,
         p.cwnd,
         opt(p.pacing_rate),
@@ -37,7 +37,9 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
         stats.udp_tx.bytes,
         p.lost_packets,
         p.congestion_events,
-        stats.udp_rx.datagrams // received by quinn: with the sender's udp_tx it tells real drops from declared losses
+        stats.udp_rx.datagrams, // received by quinn: with the sender's udp_tx it tells real drops from declared losses
+        p.packet_threshold,     // QUIC reordering threshold now: quinn's default (3) until a loss it declared turned out to be reordering
+        p.spurious_packet_threshold_losses // packets declared lost by that threshold alone and acked later
       );
       let _ = file.write_all(row.as_bytes());
       if closed.load(Ordering::Relaxed) {
