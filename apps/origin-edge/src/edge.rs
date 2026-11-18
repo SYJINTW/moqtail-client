@@ -280,14 +280,11 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   let offsets = Arc::new(offsets);
   if cfg.prefetch_all {
     // every tile in memory before any subscriber: policies are compared without load time (user decision: warm server)
-    let mut set = tokio::task::JoinSet::new();
-    for k in 0..n_tiles {
-      let cache = cache.clone();
-      set.spawn(async move { cache.get(k).await.map(|b| b.len()) });
-    }
+    // one tile at a time, in file order: hundreds of reads at once from the one hard drive stalled every process that
+    // writes to it (Setting B sanity check 2026-11-19: Rubble's 404 tiles, load 184, relays stuck 1.1 s)
     let mut total = 0usize;
-    while let Some(r) = set.join_next().await {
-      total += r??;
+    for k in 0..n_tiles {
+      total += cache.get(k).await?.len();
     }
     info!("[edge] prefetched {} tiles, {:.1} MB in {:.1} s", n_tiles, total as f64 / 1e6, t0.elapsed().as_secs_f64());
   }
