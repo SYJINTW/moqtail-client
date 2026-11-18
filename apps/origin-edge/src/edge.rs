@@ -1,8 +1,7 @@
-//! VCUTS edge (`-c edge`): fetches tile tracks from the origin through an uncapped relay, keeps them, and sends each
-//! subscriber the Gaussians the Python scheduler (`GS-MOQT/edge/scheduler.py`) picks for its latest pose.
+//! Server-ranked sender (`-c edge`): reads every tile of `--dataset` from disk, keeps them, and sends each subscriber
+//! the Gaussians the Python selector (`GS-MOQT/edge/scheduler.py`) picks for its latest pose.
 //!
-//! Connections: `--upstream` relay (origin tiles, namespace `mymoqtail`, tracks `tile_k_0_0_0`) and `--server` relay
-//! (subscribers). On the subscriber relay the edge publishes namespace `edge`; a SUBSCRIBE for track `<sid>` starts that
+//! Connection: the `--server` relay (subscribers). On the subscriber relay the edge publishes namespace `edge`; a SUBSCRIBE for track `<sid>` starts that
 //! subscriber's session: subscribe `pose/<sid>`/`pose`, then every tick ask the scheduler and send what it returns.
 //! Delivery: one group per tick, up to `--streams` subgroups (one QUIC stream each, equal priority), batches of
 //! `--batch` Gaussians dealt round-robin. Batch payload: pose_frame u32 (the newest pose object this sender had read when the tick was planned; the
@@ -21,7 +20,6 @@
 use crate::connection::MoqConnection;
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
 use moqtail::model::control::constant::GroupOrder;
 use moqtail::model::control::control_message::ControlMessage;
@@ -64,9 +62,7 @@ impl Codec {
 }
 
 pub struct EdgeConfig {
-  pub upstream: String,
-  pub no_cert_validation: bool,
-  pub transport: crate::cli::Transport,
+  pub dataset: String,
   pub selector_sockets: Vec<String>,
   pub tick_ms: u64,
   pub streams: usize,
@@ -121,7 +117,7 @@ fn spawn_object_dispatcher(conn: Arc<TransportConnection>, routes: Routes) -> to
       });
     }
     error!("[edge] relay connection closed: stopping");
-    routes.lock().await.clear(); // every receiver (a tile load, a session) sees its channel close and stops
+    routes.lock().await.clear(); // every receiver (a session's pose or rate track) sees its channel close and stops
   })
 }
 
@@ -131,7 +127,6 @@ async fn subscribe(
   ns: &str,
   track: &str,
   request_id: u64,
-  from_start: bool,
 ) -> Result<(ControlStreamHandler, mpsc::UnboundedReceiver<Bytes>)> {
   let params = vec![
     MessageParameter::new_subscriber_priority(128),
@@ -139,26 +134,19 @@ async fn subscribe(
     MessageParameter::new_forward(true),
   ];
   let (tns, tname) = (Tuple::from_utf8_path(ns), TupleField::from_utf8(track));
-  // from_start: another edge may have the track mid-transfer at the relay, which then replays its cache. Else only
-  // objects published from now on (a pose is state: a replay of the old ones is stale input)
-  let sub = if from_start {
-    Subscribe::new_absolute_start(request_id, tns, tname, Location::new(0, 0), params)
-  } else {
-    Subscribe::new_latest_object(request_id, tns, tname, params)
-  };
+  // only objects published from now on: a pose or a rate is state, a replay of the old ones is stale input
+  let sub = Subscribe::new_latest_object(request_id, tns, tname, params);
   let (rs, ok) = ControlStreamHandler::subscribe(conn, sub).await.map_err(|e| anyhow::anyhow!("SUBSCRIBE {}/{}: {}", ns, track, e))?;
   let (tx, rx) = mpsc::unbounded_channel();
   routes.lock().await.insert(ok.track_alias, tx);
   Ok((rs, rx))
 }
 
-/// Tiles fetched from the origin once, kept for the session, shared by every subscriber.
+/// Tiles read once from the dataset on disk, kept for the session, shared by every subscriber.
 struct TileCache {
-  conn: Arc<TransportConnection>,
-  routes: Routes,
+  dataset: String,
   tiles: Vec<OnceCell<Bytes>>, // PLY body (rows) of tile k
   row_bytes: usize,
-  next_request_id: AtomicU64,
   log: std::sync::Mutex<moqtail::log::LogFile>,
   t0: Instant,
 }
@@ -168,36 +156,24 @@ impl TileCache {
     self.tiles[k]
       .get_or_try_init(|| async {
         let t = Instant::now();
-        let track = format!("tile_{}_0_0_0", k);
-        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (rs, mut rx) = subscribe(&self.conn, &self.routes, "mymoqtail", &track, id, true).await?;
-        // the publisher sends the file as 1 MB objects on one stream, then closes the stream: collect until
-        // the byte count in the PLY header is reached
-        let mut buf: Vec<u8> = Vec::new();
-        let mut body_range: Option<(usize, usize)> = None; // (body start, file end), once the header is complete
-        let body = loop {
-          let Some(p) = rx.recv().await else { anyhow::bail!("{}: channel closed", track) };
-          buf.extend_from_slice(&p);
-          if body_range.is_none()
-            && let Some(end) = find(&buf, b"end_header\n")
-          {
-            let n = ply_vertex_count(&buf[..end]).ok_or_else(|| anyhow::anyhow!("{}: bad header", track))?;
-            let body_start = end + b"end_header\n".len();
-            body_range = Some((body_start, body_start + n * self.row_bytes));
-          }
-          if let Some((body_start, file_end)) = body_range
-            && buf.len() >= file_end
-          {
-            break Bytes::copy_from_slice(&buf[body_start..]);
-          }
-        };
-        drop(rs);
+        // the same file the publisher serves as track tile_<k>_0_0_0; read off the runtime threads
+        let (dataset, folder, track) = (self.dataset.clone(), format!("tile_{}_0_0", k), format!("tile_{}_0_0_0", k));
+        let buf = tokio::task::spawn_blocking(move || crate::publisher::read_track(&dataset, &folder, &track))
+          .await?
+          .ok_or_else(|| anyhow::anyhow!("tile {}: no file in {}", k, self.dataset))?;
+        let end = find(&buf, b"end_header\n").ok_or_else(|| anyhow::anyhow!("tile {}: no PLY header", k))?;
+        let n = ply_vertex_count(&buf[..end]).ok_or_else(|| anyhow::anyhow!("tile {}: bad header", k))?;
+        let body_start = end + b"end_header\n".len();
+        let file_end = body_start + n * self.row_bytes;
+        anyhow::ensure!(buf.len() >= file_end, "tile {}: {} B, header says {}", k, buf.len(), file_end);
+        let file_bytes = buf.len();
+        let body = Bytes::from(buf).slice(body_start..file_end);
         writeln!(
           self.log.lock().unwrap(),
           "{:.4},{},{},{:.1}",
           self.t0.elapsed().as_secs_f64(),
           k,
-          buf.len(),
+          file_bytes,
           t.elapsed().as_secs_f64() * 1e3
         )?;
         Ok(body)
@@ -280,11 +256,6 @@ fn parse_report(p: &[u8]) -> Option<(bool, Vec<u32>)> {
 
 pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   std::fs::create_dir_all(&cfg.log_dir)?;
-  let up = MoqConnection::establish(&cfg.upstream, cfg.no_cert_validation, cfg.transport).await?;
-  let up_conn = up.connection.clone();
-  let up_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-  let mut up_closed = spawn_object_dispatcher(up_conn.clone(), up_routes.clone());
-
   // every selector at start-up: a dead one or one on another tiling fails here, not when its first viewer joins
   let (_, offsets) = selector_handshake(&cfg.selector_sockets[0], cfg.bw_source).await?;
   for path in &cfg.selector_sockets[1..] {
@@ -296,11 +267,9 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
 
   let t0 = Instant::now();
   let cache = Arc::new(TileCache {
-    conn: up_conn,
-    routes: up_routes,
+    dataset: cfg.dataset.clone(),
     tiles: (0..n_tiles).map(|_| OnceCell::new()).collect(),
     row_bytes: cfg.row_bytes,
-    next_request_id: AtomicU64::new(1),
     log: std::sync::Mutex::new({
       let mut f = moqtail::log::LogFile::create(format!("{}/origin_fetch.csv", cfg.log_dir))?;
       writeln!(f, "t_s,tile,bytes,fetch_ms")?;
@@ -310,7 +279,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   });
   let offsets = Arc::new(offsets);
   if cfg.prefetch_all {
-    // warm cache before any subscriber: policies are then compared without origin fetch time (decisions item 14)
+    // every tile in memory before any subscriber: policies are compared without load time (user decision: warm server)
     let mut set = tokio::task::JoinSet::new();
     for k in 0..n_tiles {
       let cache = cache.clone();
@@ -347,7 +316,6 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
     let accepted = tokio::select! {
       a = down_conn.accept_bi() => a,
       _ = sigterm.recv() => { info!("[edge] SIGTERM: stopping"); break; }
-      _ = &mut up_closed => anyhow::bail!("relay connection closed"),
       _ = &mut down_closed => anyhow::bail!("relay connection closed"),
     };
     let (send, recv) = match accepted {
@@ -391,7 +359,6 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
       }
     });
   }
-  drop(up);
   Ok(())
 }
 
@@ -472,7 +439,7 @@ async fn subscribe_link_rate(
   log_dir: &str,
   t0: Instant,
 ) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
-  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id, false).await?;
+  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id).await?;
   let mut log = moqtail::log::LogFile::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
   writeln!(log, "t_edge_s,{}", LinkRate::CSV_COLUMNS)?;
   let (tx, watch) = watch::channel(None);
@@ -500,7 +467,7 @@ async fn session(
 ) -> Result<()> {
   let sid_num: u32 = sid.parse().map_err(|_| anyhow::anyhow!("track name {} is not a numeric sid", sid))?;
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
-  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id, false).await?;
+  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
   let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
   // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay), the prediction
@@ -896,5 +863,25 @@ mod tests {
     assert_eq!(b.queued_bytes(), 5);
     let _s3 = tokio::time::timeout(Duration::from_millis(50), b.reserve(7)).await.unwrap();
     assert_eq!(b.queued_bytes(), 12);
+  }
+
+  #[tokio::test]
+  async fn tiles_are_read_from_the_dataset_on_disk() {
+    let d = std::env::temp_dir().join(format!("edge_tiles_{}", std::process::id()));
+    std::fs::create_dir_all(d.join("tile_1_0_0")).unwrap();
+    let body: Vec<u8> = (0..3 * 8).map(|i| i as u8).collect(); // 3 rows of 8 B
+    let mut file = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nend_header\n".to_vec();
+    file.extend_from_slice(&body);
+    std::fs::write(d.join("tile_1_0_0/tile_1_0_0_0.ply"), &file).unwrap();
+    let cache = TileCache {
+      dataset: d.to_str().unwrap().into(),
+      tiles: (0..2).map(|_| OnceCell::new()).collect(),
+      row_bytes: 8,
+      log: std::sync::Mutex::new(moqtail::log::LogFile::create(d.join("fetch.csv")).unwrap()),
+      t0: Instant::now(),
+    };
+    assert_eq!(&cache.get(1).await.unwrap()[..], &body[..]);
+    assert!(cache.get(0).await.is_err(), "a tile with no file is an error, not an empty tile");
+    std::fs::remove_dir_all(&d).unwrap();
   }
 }

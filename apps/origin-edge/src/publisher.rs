@@ -837,7 +837,7 @@ fn spz_objects(payload: &[u8]) -> Option<Vec<&[u8]>> {
 /// Bytes of track `name` (`tile_x_y_z_L`) in `<dataset>/<folder>/`: the file `<name>.*` if there is one, else the tile
 /// stored once (`<folder>.ply`) with its rows permuted by `order_<L>.u32` (one u32 row position per Gaussian, best first:
 /// one sorted index list per viewing direction instead of one copy per direction).
-fn read_track(dataset_dir: &str, folder: &str, name: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_track(dataset_dir: &str, folder: &str, name: &str) -> Option<Vec<u8>> {
   let pattern = format!("{}/{}/{}.*", dataset_dir, folder, name);
   if let Some(p) = glob::glob(&pattern).ok().and_then(|mut g| g.find_map(Result::ok)) {
     return fs::read(p).ok();

@@ -12,7 +12,7 @@
 //! one round trip, plus one tick of margin, so a tile larger than the budget follows its predecessor without an idle
 //! link. The round trip counts at most one tick: the smoothed RTT grows with the queue this rule builds. Cost: up to
 //! the threshold plus one tile is queued, and a requested tile keeps its priority. The rate is the relay's QUIC rate
-//! estimate toward this client (`client_core::LinkRateCell`), the same rate the server's edge sender gets; QUIC's initial
+//! estimate toward this client (`client_core::LinkRateCell`), the same rate the server's sender gets; QUIC's initial
 //! rate until it arrives.
 
 use crate::tile_model::tiles_in_view;

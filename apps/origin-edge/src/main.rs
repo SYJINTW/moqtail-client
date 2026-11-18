@@ -104,10 +104,9 @@ async fn main() -> Result<(), anyhow::Error> {
       if cli.codec == cli::CodecKind::Spz && cli.row_bytes != 236 {
         anyhow::bail!("--codec spz needs --row-bytes 236, got {}", cli.row_bytes);
       }
+      anyhow::ensure!(!cli.dataset.is_empty(), "-c edge needs --dataset (the server-ranked dataset folder)");
       let config = edge::EdgeConfig {
-        upstream: cli.upstream,
-        no_cert_validation: cli.no_cert_validation,
-        transport: cli.transport,
+        dataset: cli.dataset,
         selector_sockets: cli.selector_sockets,
         tick_ms: cli.tick_ms,
         streams: cli.streams,

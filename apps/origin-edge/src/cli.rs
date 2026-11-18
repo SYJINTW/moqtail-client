@@ -231,9 +231,9 @@ pub struct Cli {
   #[arg(long, value_enum, default_value = "relative")]
   pub joining_type: CliJoiningType,
 
-  /// Edge only: relay the origin publishes tiles to (uncapped)
-  #[arg(long, default_value = "moqt://127.0.0.1:4433")]
-  pub upstream: String,
+  /// Edge only: the server-ranked dataset folder (catalog.json, tile_<k>_0_0/); every tile is read from it at start-up
+  #[arg(long, default_value = "")]
+  pub dataset: String,
 
   /// Edge only: Unix sockets of edge/scheduler.py processes on the same catalog (comma separated); subscriber sid
   /// is ranked by the socket at sid mod n, so several selectors share the subscribers; the first gives the tile offsets, which
@@ -273,7 +273,7 @@ pub struct Cli {
   #[arg(long, default_value = "edge_logs")]
   pub log_dir: String,
 
-  /// Edge only: fetch every tile from the origin before accepting subscribers
+  /// Edge only: read every tile from --dataset before accepting subscribers
   #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
   pub prefetch_all: bool,
 

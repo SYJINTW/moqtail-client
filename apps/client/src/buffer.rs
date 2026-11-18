@@ -16,8 +16,11 @@
 //!   divided by the Gaussians held on the track: the least predicted quality per byte freed goes first;
 //!   `visibility-quality` (user 2026-11-16, their reading of v_k x q_k: "Visibility first, then quality"): tracks whose
 //!   tile is not in view now or soon go first, farthest first (as `visibility`); among the rest the least q̂ per
-//!   Gaussian held (as `quality`).
-//! - Admission (every policy): full = 95 % of the limit (eviction keeps the buffer just under the limit); while full, a
+//!   Gaussian held (as `quality`);
+//!   `none` (the baselines, user 2026-11-18: "no eviction for the systems who don't do eviction"): nothing is evicted;
+//!   once full no track is subscribed, arrivals that would pass the limit are dropped (counted in `dropped`), and the
+//!   server-ranked selector is never told the buffer is full (the baselines have no buffer control).
+//! - Admission (every other policy): full = 95 % of the limit (eviction keeps the buffer just under the limit); while full, a
 //!   track not held is subscribed only if it scores above the lowest track held (else it would be the next victim),
 //!   and a track evicted less than the horizon ago is not subscribed again (without both, the track evicted last is
 //!   requested again at once because eviction just made room: the link carries data that is dropped next tick).
@@ -59,6 +62,10 @@ pub enum Policy {
   Quality,
   /// Visibility first (not in view now nor soon, farthest first), then the least q̂ per Gaussian held
   VisibilityQuality,
+  /// No eviction, for the baselines (their papers have no buffer control; user 2026-11-18: "no eviction for the systems
+  /// who don't do eviction"): once full, what is held stays and arrivals that no longer fit are dropped
+  #[value(name = "none")]
+  NoEviction,
 }
 
 impl Policy {
@@ -184,9 +191,10 @@ impl ClientBuffer {
     })
   }
 
-  /// An object of track i arrived at t: kept (true) unless the track is not subscribed now or the object is held.
+  /// An object of track i arrived at t: kept (true) unless the track is not subscribed now, the object is held, or (policy
+  /// none) it would pass the limit.
   pub fn on_object(&mut self, t: f64, i: usize, obj: u64, rows: u64, bytes: u64) -> bool {
-    if !self.active[i] || self.held[i].contains_key(&obj) {
+    if !self.active[i] || self.held[i].contains_key(&obj) || self.no_room(rows) {
       self.dropped += rows;
       return false;
     }
@@ -200,9 +208,10 @@ impl ClientBuffer {
   }
 
   /// Server batch: `rows` Gaussians of tile i arrived at t in a batch planned at pose frame `pose_frame`; kept (true)
-  /// unless the tile was evicted and the batch is older than the pose object that reported it.
+  /// unless the tile was evicted and the batch is older than the pose object that reported it, or (policy none) the rows
+  /// would pass the limit.
   pub fn on_rows(&mut self, t: f64, i: usize, pose_frame: u32, rows: u64) -> bool {
-    if self.unreported[i] || pose_frame < self.drop_before[i] {
+    if self.unreported[i] || pose_frame < self.drop_before[i] || self.no_room(rows) {
       self.dropped += rows;
       return false;
     }
@@ -212,6 +221,11 @@ impl ClientBuffer {
     self.tick_rows += rows;
     self.last_arrival[i] = t;
     true
+  }
+
+  /// No eviction: `rows` more would pass the limit, so they are not held.
+  fn no_room(&self, rows: u64) -> bool {
+    self.policy == Policy::NoEviction && self.total + rows > self.limit
   }
 
   /// The tiles `tick` just evicted wait for the next pose object to report them.
@@ -232,7 +246,7 @@ impl ClientBuffer {
         evicted.push(i as u32);
       }
     }
-    (self.total as f64 >= FULL_SHARE * self.limit as f64, evicted)
+    (self.policy != Policy::NoEviction && self.total as f64 >= FULL_SHARE * self.limit as f64, evicted)
   }
 
   pub fn n_layers(&self) -> usize {
@@ -266,6 +280,7 @@ impl ClientBuffer {
       Policy::Quality => (self.q_per_gaussian(i), -(self.rows[i] as f64)),
       Policy::VisibilityQuality if self.soon[g] => (1.0, self.q_per_gaussian(i)),
       Policy::VisibilityQuality => (0.0, -self.dist[g]),
+      Policy::NoEviction => unreachable!("victim() picks none under no eviction"),
     }
   }
 
@@ -276,19 +291,25 @@ impl ClientBuffer {
   }
 
   fn victim(&self, evictable: &[bool]) -> Option<usize> {
+    if self.policy == Policy::NoEviction {
+      return None;
+    }
     (0..self.rows.len())
       .filter(|&i| self.rows[i] > 0 && evictable[i])
       .min_by(|&a, &b| self.score(a).partial_cmp(&self.score(b)).unwrap_or(std::cmp::Ordering::Equal))
   }
 
   /// May track i (not held) be subscribed now? Always while the buffer has room; when full only if it scores above
-  /// the lowest track held.
+  /// the lowest track held (policy none: never).
   pub fn admit(&self, i: usize, evictable: &[bool]) -> bool {
     if self.now - self.evicted_at[i] < self.horizon_s {
       return false;
     }
     if (self.total as f64) < FULL_SHARE * self.limit as f64 {
       return true;
+    }
+    if self.policy == Policy::NoEviction {
+      return false;
     }
     let (a, b) = match self.victim(evictable) {
       Some(v) => (self.score(i), self.score(v)),
@@ -477,6 +498,22 @@ mod tests {
     assert_eq!(b.held_gaussians(), 20);
     b.on_subscribe(1);
     assert_eq!(b.rerequests, 1);
+  }
+
+  #[test]
+  fn no_eviction_keeps_what_it_holds_and_drops_what_no_longer_fits() {
+    let mut b = buffer(Policy::NoEviction, 25);
+    let tr = trace(vec![pose(0., 0.)]);
+    fill(&mut b, 0.0, 1, 2); // 20 held
+    b.on_subscribe(0);
+    assert!(!b.on_object(0.1, 0, 0, 10, 100)); // 30 > 25: dropped, not held
+    assert!(b.on_object(0.1, 0, 1, 5, 50)); // 25 fits
+    assert_eq!(b.tick(0.2, 0, &tr, &ALL, &[], None).unwrap(), Vec::<usize>::new());
+    assert_eq!(b.held_gaussians(), 25);
+    assert!(!b.admit(2, &ALL)); // full: no new track
+    assert!(!b.on_rows(0.3, 2, 0, 1)); // server batches too
+    assert!(!b.take_report(0).0, "the selector is never told the buffer is full");
+    assert_eq!(<Policy as clap::ValueEnum>::from_str("none", false), Ok(Policy::NoEviction));
   }
 
   #[test]
