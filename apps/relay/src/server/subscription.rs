@@ -400,7 +400,6 @@ impl Subscription {
       st.last_received_object_location = Some(largest);
     }
 
-    crate::server::cache_stats::track(relay_track_id, sub.full_track_name.to_string());
     let mut instance = sub.clone();
 
     tokio::spawn(async move {
@@ -792,8 +791,7 @@ impl Subscription {
           let current_subscription_opt = self
             .subscriber
             .subscriptions
-            .get_subscription(&current_track_name)
-            .await;
+            .get_subscription(&current_track_name);
 
           if let Some(current_subscription) = current_subscription_opt
             && let Some(current_subscription) = current_subscription.upgrade()

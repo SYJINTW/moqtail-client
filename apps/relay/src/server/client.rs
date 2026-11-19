@@ -99,10 +99,11 @@ pub(crate) struct MOQTClient {
   pub connection: Arc<TransportConnection>,
   #[allow(dead_code)]
   pub client_setup: Arc<Setup>,
-  pub announced_track_namespaces: Arc<RwLock<Vec<Tuple>>>, // the track namespaces the publisher announced
+  // std locks held for one operation, never across an await: every SUBSCRIBE reads both of every client
+  // (`ClientManager`'s publisher lookup), and a tokio lock per client makes that walk wait for the runtime once per client
+  pub announced_track_namespaces: Arc<std::sync::RwLock<Vec<Tuple>>>, // the track namespaces the publisher announced
   pub outbound_announcements: Arc<RwLock<HashMap<Tuple, u64>>>, //Maps a Namespace to the outbound request_id we used to announce it to the client
-  pub published_tracks: Arc<RwLock<HashMap<u64, FullTrackName>>>, // request_id -> track the client is publishing
-  pub subscribers: Arc<RwLock<Vec<usize>>>, // the subscribers the client is subscribed to
+  pub published_tracks: Arc<std::sync::RwLock<HashMap<u64, FullTrackName>>>, // request_id -> track the client is publishing
 
   pub message_queue: Arc<RwLock<VecDeque<ControlMessage>>>, // the control messages the client has sent
   pub message_notify: Arc<Notify>, // notify when a new message is available
@@ -148,7 +149,7 @@ type StreamLog = Arc<std::sync::Mutex<HashMap<String, StreamEntry>>>;
 
 #[derive(Debug)]
 struct StreamEntry {
-  track: String,
+  track: Arc<str>,
   written: u64,
   quic_id: u64,
   retransmitted: u64,
@@ -190,10 +191,9 @@ impl MOQTClient {
       transport_kind: connection.kind(),
       connection,
       client_setup,
-      announced_track_namespaces: Arc::new(RwLock::new(Vec::new())),
+      announced_track_namespaces: Arc::new(std::sync::RwLock::new(Vec::new())),
       outbound_announcements: Arc::new(RwLock::new(HashMap::new())),
-      published_tracks: Arc::new(RwLock::new(HashMap::new())),
-      subscribers: Arc::new(RwLock::new(Vec::new())),
+      published_tracks: Arc::new(std::sync::RwLock::new(HashMap::new())),
       message_queue: Arc::new(RwLock::new(VecDeque::new())),
       message_notify: Arc::new(Notify::default()),
       send_streams: Arc::new(send_streams),
@@ -229,14 +229,9 @@ impl MOQTClient {
     }
   }
 
-  pub(crate) async fn add_announced_track_namespace(&self, track_namespace: Tuple) {
-    let mut announced_track_namespaces = self.announced_track_namespaces.write().await;
+  pub(crate) fn add_announced_track_namespace(&self, track_namespace: Tuple) {
+    let mut announced_track_namespaces = self.announced_track_namespaces.write().unwrap();
     announced_track_namespaces.push(track_namespace);
-  }
-
-  pub(crate) async fn add_subscriber(&self, subscriber_id: usize) {
-    let mut subscribers = self.subscribers.write().await;
-    subscribers.push(subscriber_id);
   }
 
   pub(crate) async fn get_outbound_announce_id(&self, namespace: &Tuple) -> Option<u64> {
@@ -244,8 +239,8 @@ impl MOQTClient {
     map.get(namespace).cloned()
   }
 
-  pub(crate) async fn add_published_track(&self, request_id: u64, full_track_name: FullTrackName) {
-    let mut published_tracks = self.published_tracks.write().await;
+  pub(crate) fn add_published_track(&self, request_id: u64, full_track_name: FullTrackName) {
+    let mut published_tracks = self.published_tracks.write().unwrap();
     published_tracks.insert(request_id, full_track_name);
   }
 
@@ -373,7 +368,7 @@ impl MOQTClient {
           send_stream.set_priority(priority);
           self.stream_priorities.lock().unwrap().insert(stream_id.get_stream_id().to_string(), priority);
           if let Some(track) = track {
-            let entry = StreamEntry { track, written: 0, quic_id: send_stream.quic_id(), retransmitted: 0 };
+            let entry = StreamEntry { track: track.into(), written: 0, quic_id: send_stream.quic_id(), retransmitted: 0 };
             self.stream_log.lock().unwrap().insert(stream_id.get_stream_id().to_string(), entry);
           }
           let s = Arc::new(Mutex::new(send_stream));
@@ -1024,23 +1019,33 @@ fn spawn_send_log(
         return;
       }
     };
+    // Kept across ticks. The counters are copied under the maps' locks and formatted after them: the runtime workers
+    // take those locks on every object write and REQUEST_UPDATE.
+    let (mut ids, mut listed, mut rows, mut out) = (Vec::new(), HashMap::new(), Vec::new(), String::new());
     while !closed.load(std::sync::atomic::Ordering::Relaxed) {
       std::thread::sleep(std::time::Duration::from_millis(50));
       let ms = moqtail::log::epoch_ms();
-      let mut out = String::new();
-      // Read before taking the maps: it takes quinn's connection lock.
-      let retransmitted = connection.retransmitted_bytes();
+      ids.clear();
+      ids.extend(streams.lock().unwrap().values().map(|e| e.quic_id));
+      // Without the maps: it takes quinn's connection lock.
+      listed.clear();
+      listed.extend(ids.iter().copied().zip(connection.retransmitted_bytes(&ids)));
+      rows.clear();
       {
         let priorities = priorities.lock().unwrap();
         let mut streams = streams.lock().unwrap();
         // A row's last sample is the one before QUIC no longer lists its stream, so that sample repeats the last count.
+        // A stream opened since `ids` was read is read the next tick.
         streams.retain(|key, e| {
-          let listed = retransmitted.get(&e.quic_id);
-          e.retransmitted = listed.copied().unwrap_or(e.retransmitted);
-          let priority = priorities.get(key).copied().unwrap_or(0);
-          out.push_str(&format!("{ms},{connection_id},{},{priority},{},{}\n", e.track, e.written, e.retransmitted));
-          listed.is_some()
+          let now = listed.get(&e.quic_id).copied();
+          e.retransmitted = now.flatten().unwrap_or(e.retransmitted);
+          rows.push((e.track.clone(), priorities.get(key).copied().unwrap_or(0), e.written, e.retransmitted));
+          now != Some(None)
         });
+      }
+      out.clear();
+      for (track, priority, written, retransmitted) in &rows {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{ms},{connection_id},{track},{priority},{written},{retransmitted}\n"));
       }
       let _ = std::io::Write::write_all(&mut file, out.as_bytes());
       let lines = std::mem::take(&mut *received.lock().unwrap());

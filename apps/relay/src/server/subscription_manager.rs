@@ -32,7 +32,7 @@ use tracing::{debug, error, info, warn};
 const SUBSCRIBER_PARTITION_COUNT: usize = 16;
 
 pub type SubscriberSenderMap = HashMap<usize, UnboundedSender<TrackEvent>>;
-pub type SubscriberSenderLock = Arc<RwLock<SubscriberSenderMap>>;
+pub type SubscriberSenderLock = Arc<std::sync::RwLock<SubscriberSenderMap>>;
 pub type SubscriberSenderList = Vec<SubscriberSenderLock>;
 
 /// Per connection: the request id of its subscription, next to the subscription, so a request can be matched
@@ -112,11 +112,16 @@ impl RetiredSubscription {
   }
 }
 
+/// The table and the sender partitions are std locks, never held across an await: all viewers of a track SUBSCRIBE at
+/// once, and on a tokio lock each waits for the runtime to poll the one before it, a wait that grows with the viewers
+/// the relay serves (`TrackSubscriptionMap`, same cause). `add_subscription` holds the table's write lock while it
+/// builds the subscription (`Subscription::new`: allocations, the connection's `priority_log` push, `tokio::spawn`) and
+/// inserts its sender, so a refused request never starts a subscription and ingest never sees a table without its sender.
 #[derive(Debug, Clone)]
 pub(crate) struct SubscriptionManager {
   relay_track_id: u64,
   full_track_name: FullTrackName,
-  subscriptions: Arc<RwLock<SubscriptionTable<Arc<RwLock<Subscription>>>>>,
+  subscriptions: Arc<std::sync::RwLock<SubscriptionTable<Arc<RwLock<Subscription>>>>>,
   subscriber_senders: Arc<SubscriberSenderList>,
   log_folder: String,
   config: &'static AppConfig,
@@ -132,13 +137,13 @@ impl SubscriptionManager {
     // Initialize partitioned subscriber senders
     let mut subscriber_senders = Vec::with_capacity(SUBSCRIBER_PARTITION_COUNT);
     for _ in 0..SUBSCRIBER_PARTITION_COUNT {
-      subscriber_senders.push(Arc::new(RwLock::new(HashMap::new())));
+      subscriber_senders.push(Arc::new(std::sync::RwLock::new(HashMap::new())));
     }
 
     SubscriptionManager {
       relay_track_id,
       full_track_name,
-      subscriptions: Arc::new(RwLock::new(SubscriptionTable::new())),
+      subscriptions: Arc::new(std::sync::RwLock::new(SubscriptionTable::new())),
       subscriber_senders: Arc::from(subscriber_senders),
       log_folder,
       config,
@@ -155,24 +160,24 @@ impl SubscriptionManager {
   }
 
   /// Get the subscriber sender for a specific subscriber
-  async fn _get_subscriber_sender(
+  fn _get_subscriber_sender(
     &self,
     subscriber_id: usize,
   ) -> Option<UnboundedSender<TrackEvent>> {
     let partition_index = self.get_subscriber_partition_index(subscriber_id);
-    let senders = self.subscriber_senders[partition_index].read().await;
+    let senders = self.subscriber_senders[partition_index].read().unwrap();
     senders.get(&subscriber_id).cloned()
   }
 
-  pub async fn get_all_subscriptions(&self) -> Vec<Arc<RwLock<Subscription>>> {
-    let subs = self.subscriptions.read().await;
+  pub fn get_all_subscriptions(&self) -> Vec<Arc<RwLock<Subscription>>> {
+    let subs = self.subscriptions.read().unwrap();
     subs.entries.values().map(|(_, s)| s.clone()).collect()
   }
 
   /// Adds the subscription of `subscriber`. A subscription of the same connection under another request id (the
   /// viewer gave the track up and asked again) is replaced in one step, so the count never drops to 0 and the
   /// cancel of the old request cannot tear the track down; the caller cancels the returned old one.
-  pub async fn add_subscription(
+  pub fn add_subscription(
     &self,
     subscriber: Arc<MOQTClient>,
     origin_message: SubscriptionOrigin,
@@ -189,7 +194,7 @@ impl SubscriptionManager {
     );
 
     // Refusal is decided before the subscription exists: building one starts its task and its cache replay
-    let mut subscriptions = self.subscriptions.write().await;
+    let mut subscriptions = self.subscriptions.write().unwrap();
     if let Err(refused) = subscriptions.check_add(connection_id, request_id) {
       if refused == AddRefused::SameRequest {
         error!(
@@ -222,7 +227,7 @@ impl SubscriptionManager {
 
     // Store the sender for this subscriber in the appropriate partition
     let partition_index = self.get_subscriber_partition_index(connection_id);
-    let old_sender = self.subscriber_senders[partition_index].write().await.insert(connection_id, event_tx);
+    let old_sender = self.subscriber_senders[partition_index].write().unwrap().insert(connection_id, event_tx);
     drop(subscriptions);
 
     let replaced = old.map(|(old_request_id, old_subscription)| {
@@ -236,23 +241,23 @@ impl SubscriptionManager {
   }
 
   /// The subscription of `connection_id` for `request_id`, if it is still the connection's current one.
-  pub async fn get_subscription_of(&self, connection_id: usize, request_id: u64) -> Option<Arc<RwLock<Subscription>>> {
-    self.subscriptions.read().await.get_of(connection_id, request_id).cloned()
+  pub fn get_subscription_of(&self, connection_id: usize, request_id: u64) -> Option<Arc<RwLock<Subscription>>> {
+    self.subscriptions.read().unwrap().get_of(connection_id, request_id).cloned()
   }
 
   /// Whether the last subscription has left: no subscription can be added any more.
-  pub async fn is_closed(&self) -> bool {
-    self.subscriptions.read().await.closed
+  pub fn is_closed(&self) -> bool {
+    self.subscriptions.read().unwrap().closed
   }
 
   // return the subscription for the client
   // subscriber_id is the connection id of the client
-  pub async fn get_subscription(&self, subscriber_id: usize) -> Option<Arc<RwLock<Subscription>>> {
+  pub fn get_subscription(&self, subscriber_id: usize) -> Option<Arc<RwLock<Subscription>>> {
     debug!(
       "Getting subscription for subscriber_id={} from relay_track_id={}",
       subscriber_id, self.relay_track_id
     );
-    let subscriptions = self.subscriptions.read().await;
+    let subscriptions = self.subscriptions.read().unwrap();
     // find the subscription by subscriber_id and finish it
     subscriptions.entries.get(&subscriber_id).map(|(_, s)| s.clone())
   }
@@ -261,20 +266,20 @@ impl SubscriptionManager {
   /// request, already replaced by a newer one of the connection, removes nothing), or with `None` whatever the
   /// connection has. Also returns whether this removal closed the track (it emptied it and `may_close`), in the same
   /// critical section so no add can slip in before the caller removes the track.
-  pub async fn remove_subscription(
+  pub fn remove_subscription(
     &self,
     subscriber_id: usize,
     request_id: Option<u64>,
     may_close: bool,
   ) -> (Option<RetiredSubscription>, bool) {
-    let mut subscriptions = self.subscriptions.write().await;
+    let mut subscriptions = self.subscriptions.write().unwrap();
     let (entry, closed) = subscriptions.remove(subscriber_id, request_id, may_close);
     let Some(subscription) = entry else {
       return (None, false);
     };
     // The sender goes with the entry, under the same lock, so a newer entry's sender is never touched
     let partition_index = self.get_subscriber_partition_index(subscriber_id);
-    let sender = self.subscriber_senders[partition_index].write().await.remove(&subscriber_id);
+    let sender = self.subscriber_senders[partition_index].write().unwrap().remove(&subscriber_id);
     drop(subscriptions);
     info!(
       "Removed subscription for subscriber_id={} request_id={:?} from relay_track_id={} (sender disposed: {})",
@@ -283,12 +288,18 @@ impl SubscriptionManager {
     (Some(RetiredSubscription { subscription, sender }), closed)
   }
 
-  pub async fn subscriber_count(&self) -> usize {
-    self.subscriptions.read().await.entries.len()
+  pub fn subscriber_count(&self) -> usize {
+    self.subscriptions.read().unwrap().entries.len()
+  }
+
+  /// Event senders over all partitions: one per entry of the table.
+  #[cfg(test)]
+  pub fn sender_count(&self) -> usize {
+    self.subscriber_senders.iter().map(|p| p.read().unwrap().len()).sum()
   }
 
   // Send event to all subscribers
-  pub async fn send_event_to_subscribers(
+  pub fn send_event_to_subscribers(
     &self,
     event: TrackEvent,
   ) -> Result<Vec<usize>, anyhow::Error> {
@@ -297,7 +308,7 @@ impl SubscriptionManager {
 
     // Iterate through all partitions
     for partition in self.subscriber_senders.iter() {
-      let senders = partition.read().await;
+      let senders = partition.read().unwrap();
 
       if !senders.is_empty() {
         total_subscribers += senders.len();

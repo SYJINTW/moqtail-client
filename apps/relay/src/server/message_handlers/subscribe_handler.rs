@@ -16,6 +16,7 @@ use crate::server::client::MOQTClient;
 use crate::server::client::switch_context::SwitchStatus;
 use crate::server::session::Session;
 use crate::server::session_context::{PendingRequest, SessionContext};
+use crate::server::subscription::Subscription;
 use crate::server::subscription_manager::AddRefused;
 use crate::server::track::{Track, TrackStatus};
 use core::result::Result;
@@ -72,7 +73,7 @@ pub(crate) async fn join_track(
       let track = track_arc.read().await;
       match track.add_subscription(client.clone(), sub.clone(), is_switch).await {
         Ok(subscription) => {
-          client.subscriptions.add_subscription(full_track_name.clone(), Arc::downgrade(&subscription)).await;
+          store_in_client_map(&track, client, full_track_name, &subscription).await;
           Ok(())
         }
         Err(AddRefused::SwitchKept) => Ok(()),
@@ -86,6 +87,28 @@ pub(crate) async fn join_track(
       }
       Err(refused) => return Err(refused),
     }
+  }
+}
+
+/// The viewer's map entry of a subscription `add_subscription` just added, then set to what the track holds for the
+/// viewer now: an UNSUBSCRIBE of the request, or a newer SUBSCRIBE of the track, that ran in between would otherwise
+/// leave a retired subscription in the map, and a later SWITCH from the track would answer ProtocolViolation.
+pub(crate) async fn store_in_client_map(
+  track: &Track,
+  client: &MOQTClient,
+  full_track_name: &FullTrackName,
+  subscription: &Arc<RwLock<Subscription>>,
+) {
+  let weak = Arc::downgrade(subscription);
+  client.subscriptions.add_subscription(full_track_name.clone(), weak.clone());
+  match track.get_subscription(client.connection_id).await {
+    Some(current) if !Arc::ptr_eq(&current, subscription) => {
+      client.subscriptions.add_subscription(full_track_name.clone(), Arc::downgrade(&current))
+    }
+    None => {
+      client.subscriptions.remove_subscription(full_track_name, &weak);
+    }
+    Some(_) => {}
   }
 }
 
@@ -104,7 +127,7 @@ async fn leave_track_and_client_map(
   request_id: Option<u64>,
 ) {
   if let Some(subscription) = context.track_manager.leave_track(track_arc, client.connection_id, request_id).await {
-    client.subscriptions.remove_subscription(full_track_name, &Arc::downgrade(&subscription)).await;
+    client.subscriptions.remove_subscription(full_track_name, &Arc::downgrade(&subscription));
   }
 }
 
@@ -396,13 +419,6 @@ async fn handle_subscribe_message(
     stream_handler.send_impl(&subscribe_error).await.unwrap();
     return Ok(());
   };
-
-  publisher.add_subscriber(context.connection_id).await;
-
-  info!(
-    "Subscriber ({}) added to the publisher ({})",
-    context.connection_id, publisher.connection_id
-  );
 
   let original_request_id = sub.request_id;
 
@@ -745,7 +761,7 @@ pub(crate) async fn cancel_subscription(
     }
     None => {
       warn!("Subscription cancel: Track {:?} already removed.", full_track_name);
-      client.subscriptions.remove_if_dropped(&full_track_name).await;
+      client.subscriptions.remove_if_dropped(&full_track_name);
     }
   }
 
@@ -1011,7 +1027,6 @@ async fn handle_switch_message(
   if let Some(sub) = client
     .subscriptions
     .get_subscription(&switch_from_track.full_track_name)
-    .await
   {
     if sub.upgrade().is_none() {
       warn!(

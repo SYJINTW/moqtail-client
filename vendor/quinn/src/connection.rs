@@ -535,9 +535,9 @@ impl Connection {
         self.0.state.lock("stats").inner.stats()
     }
 
-    /// Bytes of lost data sent again so far, per open send stream, by QUIC stream id
-    pub fn stream_retransmitted_bytes(&self) -> Vec<(StreamId, u64)> {
-        self.0.state.lock("stream_retransmitted_bytes").inner.stream_retransmitted_bytes()
+    /// Bytes of lost data sent again so far, per stream of `ids` (None once the stream is closed)
+    pub fn stream_retransmitted_bytes(&self, ids: &[StreamId]) -> Vec<Option<u64>> {
+        self.0.state.lock("stream_retransmitted_bytes").inner.stream_retransmitted_bytes(ids)
     }
 
     /// Current state of the congestion control algorithm, for debugging purposes

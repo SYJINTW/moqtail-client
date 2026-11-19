@@ -160,8 +160,7 @@ pub async fn handle(
         }
 
         client
-          .add_published_track(request_id, full_track_name.clone())
-          .await;
+          .add_published_track(request_id, full_track_name.clone());
 
         // register this publish message
         context
@@ -272,8 +271,7 @@ pub async fn handle(
             .await;
         }
         client
-          .add_published_track(request_id, full_track_name.clone())
-          .await;
+          .add_published_track(request_id, full_track_name.clone());
         info!(
           "Additional publisher for existing track {:?}/{}: registered alias {}",
           m.track_namespace, m.track_name, m.track_alias
@@ -390,7 +388,6 @@ pub async fn handle(
         track_read
           .subscription_manager
           .get_all_subscriptions()
-          .await
       };
 
       if active_subscriptions.is_empty() {
@@ -501,7 +498,7 @@ async fn cleanup_published_track(
   context: &Arc<SessionContext>,
 ) {
   let full_track_name = {
-    let published_tracks = client.published_tracks.read().await;
+    let published_tracks = client.published_tracks.read().unwrap();
     published_tracks.get(&request_id).cloned()
   };
 

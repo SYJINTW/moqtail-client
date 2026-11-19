@@ -75,29 +75,25 @@ pub fn start(dir: &str) {
   std::thread::spawn(move || {  // not a runtime task: a write that waits for the disk stalls only this thread
     loop {
       std::thread::sleep(Duration::from_secs(1));
-      let (sent, up) = {
+      // Copied under the lock and formatted after it: every object write of every viewer takes it (`sent`), and the
+      // rows (one per connection and track, 113,000 at 200 viewers) take far longer to format than to copy.
+      let (connections, names, counts, upstream) = {
         let s = STATS.lock().unwrap();
-        let name = |t: &u64| s.track_names.get(t).cloned().unwrap_or_default();
-        let mut sent =
-          String::from("connection_id,relay_port,peer,track,cache_objects,cache_bytes,live_objects,live_bytes\n");
-        for ((c, t), e) in &s.sent {
-          let (port, peer) = s.connections.get(c).map(|(p, a)| (p.to_string(), a.to_string())).unwrap_or_default();
-          let _ = writeln!(
-            sent,
-            "{c},{port},{peer},{},{},{},{},{}",
-            name(t),
-            e.cache_objects,
-            e.cache_bytes,
-            e.live_objects,
-            e.live_bytes
-          );
-        }
-        let mut up = String::from("track,upstream_objects,upstream_bytes\n");
-        for (t, (o, b)) in &s.upstream {
-          let _ = writeln!(up, "{},{o},{b}", name(t));
-        }
-        (sent, up)
+        let counts: Vec<_> =
+          s.sent.iter().map(|(&k, e)| (k, [e.cache_objects, e.cache_bytes, e.live_objects, e.live_bytes])).collect();
+        (s.connections.clone(), s.track_names.clone(), counts, s.upstream.iter().map(|(&t, &v)| (t, v)).collect::<Vec<_>>())
       };
+      let name = |t: &u64| names.get(t).map_or("", String::as_str);
+      let mut sent =
+        String::from("connection_id,relay_port,peer,track,cache_objects,cache_bytes,live_objects,live_bytes\n");
+      for ((c, t), [cache_objects, cache_bytes, live_objects, live_bytes]) in &counts {
+        let (port, peer) = connections.get(c).map(|(p, a)| (p.to_string(), a.to_string())).unwrap_or_default();
+        let _ = writeln!(sent, "{c},{port},{peer},{},{cache_objects},{cache_bytes},{live_objects},{live_bytes}", name(t));
+      }
+      let mut up = String::from("track,upstream_objects,upstream_bytes\n");
+      for (t, (o, b)) in &upstream {
+        let _ = writeln!(up, "{},{o},{b}", name(t));
+      }
       for (file, text) in [("cache_sent.csv", sent), ("cache_upstream.csv", up)] {
         let tmp = dir.join(format!(".{file}.tmp"));
         if std::fs::write(&tmp, text).is_ok() {

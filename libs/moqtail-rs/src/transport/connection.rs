@@ -304,9 +304,10 @@ impl TransportConnection {
     self.quic().stats()
   }
 
-  /// Bytes of lost data QUIC sent again so far, by QUIC stream id of each open send stream.
-  pub fn retransmitted_bytes(&self) -> std::collections::HashMap<u64, u64> {
-    self.quic().stream_retransmitted_bytes().into_iter().map(|(id, n)| (id.into(), n)).collect()
+  /// Bytes of lost data QUIC sent again so far, per QUIC stream id of `ids` (None: no longer an open send stream).
+  pub fn retransmitted_bytes(&self, ids: &[u64]) -> Vec<Option<u64>> {
+    let ids: Vec<quinn::StreamId> = ids.iter().map(|&id| quinn::VarInt::from_u64(id).unwrap_or(quinn::VarInt::MAX).into()).collect();
+    self.quic().stream_retransmitted_bytes(&ids)
   }
 
   /// Smoothed round-trip time of the connection's QUIC path (both transports).
@@ -636,7 +637,7 @@ mod tests {
     ] {
       let mut send = client.open_uni().await.expect("open_uni");
       send.write_all(&[0; 100]).await.expect("write");
-      assert_eq!(client.retransmitted_bytes().get(&send.quic_id()), Some(&0), "{:?}", client.kind());
+      assert_eq!(client.retransmitted_bytes(&[send.quic_id(), u64::MAX]), [Some(0), None], "{:?}", client.kind());
       drop(server);
     }
   }

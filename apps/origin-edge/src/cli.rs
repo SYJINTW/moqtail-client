@@ -93,6 +93,9 @@ pub enum Command {
   Fetch,
   /// VCUTS edge: tiles from --upstream, per-subscriber delivery on --server (see edge.rs)
   Edge,
+  /// Relay load test: --viewers sessions each SUBSCRIBE --tracks tracks at once, then REQUEST_UPDATE every --interval ms
+  /// for --duration s (see subscribe_load.rs)
+  SubscribeLoad,
 }
 
 #[derive(Parser, Debug)]
@@ -135,7 +138,7 @@ pub struct Cli {
   #[arg(long, default_value_t = 100)]
   pub group_count: u64,
 
-  /// Interval between objects in milliseconds (publish only)
+  /// Interval between objects in milliseconds (publish only); between priority updates (subscribe-load)
   #[arg(long, short, default_value_t = 1000)]
   pub interval: u64,
 
@@ -163,9 +166,26 @@ pub struct Cli {
   #[arg(long)]
   pub track_alias: Option<u64>,
 
-  /// Duration to listen in seconds, 0 = indefinite (subscribe only)
+  /// Duration to listen in seconds, 0 = indefinite (subscribe only); bound for every SUBSCRIBE_OK and run length
+  /// (subscribe-load)
   #[arg(long, short, default_value_t = 0)]
   pub duration: u64,
+
+  /// Sessions to open (subscribe-load only)
+  #[arg(long, default_value_t = 10)]
+  pub viewers: usize,
+
+  /// Viewer v connects to 127.0.0.1:(this + v), 0 = all to --server (subscribe-load only)
+  #[arg(long, default_value_t = 0)]
+  pub viewer_port_base: u16,
+
+  /// A guard session subscribes every track before the viewers start (subscribe-load only)
+  #[arg(long, default_value_t = false)]
+  pub guard: bool,
+
+  /// Tracks tile_<k>_0_0_0, k < this, each session SUBSCRIBEs (subscribe-load only)
+  #[arg(long, default_value_t = 565)]
+  pub tracks: usize,
 
   /// Start group ID (fetch only)
   #[arg(long, default_value_t = 1)]

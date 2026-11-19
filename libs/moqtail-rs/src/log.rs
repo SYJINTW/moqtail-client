@@ -89,8 +89,8 @@ pub fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
     .init();
   spawn_freeze_log(tokio::runtime::Handle::current(), std::time::Duration::from_secs(1), |h| {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-    tracing::info!(target: "freeze","worker_stuck_ms_max={:.1} thread_late_ms_max={:.1} tick_late_ms_max={:.1}",
-      ms(h.worker_stuck), ms(h.thread_late), ms(h.tick_late))
+    tracing::info!(target: "freeze","worker_stuck_ms_max={:.1} thread_late_ms_max={:.1} tick_late_ms_max={:.1} lock_wait_ms_max={:.1}",
+      ms(h.worker_stuck), ms(h.thread_late), ms(h.tick_late), ms(h.lock_wait))
   });
   guard
 }
@@ -111,9 +111,18 @@ pub struct Freezes {
   /// of S in its body or in waking it reads S, in the window the stall ends, and a loop behind its period reads one
   /// tick's work, not its backlog. Always 0 in the relay and server, whose main threads only accept connections.
   pub tick_late: std::time::Duration,
+  /// The longest wait reported with `note_lock_wait`: in the relay, object ingest's wait for a track's `ingest_lock`
+  /// (joining subscribers hold it to read), so a run shows whether ingest waited behind a SUBSCRIBE burst. 0 elsewhere.
+  pub lock_wait: std::time::Duration,
 }
 
 static TICK_LATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOCK_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A caller reports how long it waited for a lock the freeze log watches (`Freezes::lock_wait`).
+pub fn note_lock_wait(wait: std::time::Duration) {
+  LOCK_WAIT_US.fetch_max(wait.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// A main-thread loop reports how long its tick's work ran past the later of its due time (`Interval::tick` returns
 /// it) and the previous tick's end.
@@ -154,7 +163,8 @@ pub fn spawn_freeze_log(handle: tokio::runtime::Handle, every: std::time::Durati
       }
       if now - window >= every {
         let tick_late = Duration::from_micros(TICK_LATE_US.swap(0, std::sync::atomic::Ordering::Relaxed));
-        report(Freezes { worker_stuck: stuck, thread_late: late, tick_late });
+        let lock_wait = Duration::from_micros(LOCK_WAIT_US.swap(0, std::sync::atomic::Ordering::Relaxed));
+        report(Freezes { worker_stuck: stuck, thread_late: late, tick_late, lock_wait });
         (window, stuck, late) = (now, Duration::ZERO, Duration::ZERO);
       }
     }
@@ -195,10 +205,17 @@ mod tests {
     tokio::spawn(async move { std::thread::sleep(ms(300)) }); // one worker blocked, as by a disk write on a runtime thread
     let (blocked, rx) = tokio::task::spawn_blocking(move || ((0..3).map(|_| rx.recv().unwrap().worker_stuck).max().unwrap(), rx)).await.unwrap();
     note_tick_late(ms(120)); // as the client's tick loop on the main thread reports a late tick
-    let tick = tokio::task::spawn_blocking(move || (0..2).map(|_| rx.recv().unwrap().tick_late).max().unwrap()).await.unwrap();
+    note_lock_wait(ms(90)); // as the relay's ingest reports its wait for a track's ingest_lock
+    let (tick, lock) = tokio::task::spawn_blocking(move || {
+      let h: Vec<_> = (0..2).map(|_| rx.recv().unwrap()).collect();
+      (h.iter().map(|h| h.tick_late).max().unwrap(), h.iter().map(|h| h.lock_wait).max().unwrap())
+    })
+    .await
+    .unwrap();
     assert!(idle.worker_stuck < ms(50) && idle.tick_late == ms(0), "healthy runtime: {idle:?}");
     assert!(blocked >= ms(250), "one worker blocked 300 ms: {blocked:?}");
     assert_eq!(tick, ms(120), "a late main-thread tick");
+    assert_eq!(lock, ms(90), "a reported lock wait");
   }
 
   #[test]

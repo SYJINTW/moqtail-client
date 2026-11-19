@@ -111,9 +111,10 @@ pub struct Track {
   /// None, so a subscriber leaving never cancels the publisher; the pushed track
   /// stays alive as long as the publisher keeps publishing.
   pub upstream_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-  /// Held while a subgroup object is forwarded, cached and counted as largest, and while a subscriber is added and
-  /// the largest object read for its cache replay: each object is then either replayed or forwarded live, once.
-  ingest_lock: Arc<Mutex<()>>,
+  /// Written while a subgroup object is forwarded, cached and counted as largest; read while a subscriber is added and
+  /// the largest object read for its cache replay: each object is then either replayed or forwarded live, once. Read,
+  /// not exclusive, for subscribers: they need to exclude ingest only, and all viewers of a track SUBSCRIBE at once.
+  ingest_lock: Arc<RwLock<()>>,
 }
 
 // TODO: this track implementation should be static? At least
@@ -125,6 +126,7 @@ impl Track {
     config: &'static AppConfig,
     initial_status: TrackStatus,
   ) -> Self {
+    crate::server::cache_stats::track(relay_track_id, full_track_name.to_string());
     Track {
       relay_track_id,
       full_track_name: full_track_name.clone(),
@@ -146,7 +148,7 @@ impl Track {
       track_properties: Arc::new(RwLock::new(Vec::new())),
       active_subgroup_headers: Arc::new(RwLock::new(HashMap::new())),
       upstream_cancel: Arc::new(Mutex::new(None)),
-      ingest_lock: Arc::new(Mutex::new(())),
+      ingest_lock: Arc::new(RwLock::new(())),
     }
   }
 
@@ -270,7 +272,6 @@ impl Track {
       && let Some(sub_guard) = self
         .subscription_manager
         .get_subscription(subscriber.connection_id)
-        .await
     {
       info!(
         "Subscriber with connection_id: {} already exists in relay_track_id={} (switch subscription)",
@@ -283,7 +284,7 @@ impl Track {
     }
 
     let (subscription, replaced) = {
-      let _ingest = self.ingest_lock.lock().await;
+      let _ingest = self.ingest_lock.read().await;
       self
         .subscription_manager
         .add_subscription(
@@ -292,8 +293,7 @@ impl Track {
           self.cache.clone(),
           Arc::clone(&self.active_subgroup_headers),
           self.largest_object().await,
-        )
-        .await?
+        )?
     };
     // the old one's last write may be in flight: its reset waits for it, the joiner must not
     if let Some(old) = replaced {
@@ -313,26 +313,25 @@ impl Track {
     self
       .subscription_manager
       .get_subscription(subscriber_id)
-      .await
   }
 
   /// See `SubscriptionManager::remove_subscription`. A track its publisher pushes (PUBLISH: it has publishers, and
   /// the relay holds no upstream subscription of its own) is not closed by its last subscriber leaving.
   pub async fn remove_subscription(&self, subscriber_id: usize, request_id: Option<u64>) -> (Option<RetiredSubscription>, bool) {
     let pushed = self.upstream_cancel.lock().await.is_none() && self.has_publishers().await;
-    self.subscription_manager.remove_subscription(subscriber_id, request_id, !pushed).await
+    self.subscription_manager.remove_subscription(subscriber_id, request_id, !pushed)
   }
 
   pub async fn get_subscription_of(&self, subscriber_id: usize, request_id: u64) -> Option<Arc<RwLock<Subscription>>> {
-    self.subscription_manager.get_subscription_of(subscriber_id, request_id).await
+    self.subscription_manager.get_subscription_of(subscriber_id, request_id)
   }
 
   pub async fn is_closed(&self) -> bool {
-    self.subscription_manager.is_closed().await
+    self.subscription_manager.is_closed()
   }
 
   pub async fn subscriber_count(&self) -> usize {
-    self.subscription_manager.subscriber_count().await
+    self.subscription_manager.subscriber_count()
   }
 
   pub async fn new_subgroup_object(
@@ -341,7 +340,9 @@ impl Track {
     object: &Object,
     header_info: Option<&HeaderInfo>,
   ) -> Result<(), anyhow::Error> {
-    let _ingest = self.ingest_lock.lock().await;
+    let asked = std::time::Instant::now();
+    let _ingest = self.ingest_lock.write().await;
+    moqtail::log::note_lock_wait(asked.elapsed());
     crate::server::cache_stats::upstream(self.relay_track_id, object.payload.as_ref().map_or(0, |b| b.len()));
     info!(
       "[DATA-SOURCE] relay_track_id={} LIVE object arriving: location={:?} — will broadcast to all current subscribers",
@@ -379,8 +380,7 @@ impl Track {
 
     self
       .subscription_manager
-      .send_event_to_subscribers(event)
-      .await?;
+      .send_event_to_subscribers(event)?;
 
     if let Ok(fetch_object) = object.clone().try_into_fetch() {
       self.cache.add_object(fetch_object).await;
@@ -487,8 +487,7 @@ impl Track {
 
     self
       .subscription_manager
-      .send_event_to_subscribers(event)
-      .await?;
+      .send_event_to_subscribers(event)?;
 
     Ok(())
   }
@@ -502,8 +501,7 @@ impl Track {
 
     self
       .subscription_manager
-      .send_event_to_subscribers(event)
-      .await?;
+      .send_event_to_subscribers(event)?;
 
     Ok(())
   }
@@ -540,8 +538,7 @@ impl Track {
 
     self
       .subscription_manager
-      .send_event_to_subscribers(event)
-      .await?;
+      .send_event_to_subscribers(event)?;
 
     Ok(())
   }
@@ -560,7 +557,7 @@ mod tests {
 
   /// A viewer's client on a real loopback connection (a `Subscription` needs one). The endpoints and the dialing
   /// side are returned to keep the connection open for the test body.
-  async fn loopback_client() -> (Arc<MOQTClient>, impl Sized) {
+  async fn loopback_client(connection_id: usize) -> (Arc<MOQTClient>, wtransport::Connection, impl Sized) {
     let identity = Identity::self_signed(["localhost"]).unwrap();
     let hash = identity.certificate_chain().as_slice()[0].hash();
     let server = Endpoint::server(ServerConfig::builder().with_bind_default(0).with_identity(identity).build()).unwrap();
@@ -572,8 +569,8 @@ mod tests {
       async { dialer.connect(format!("https://localhost:{port}")).await.unwrap() },
     );
     let connection = Arc::new(TransportConnection::WebTransport(accepted));
-    let client = MOQTClient::with_send_log(1, connection, Arc::new(Setup::new(vec![])), Default::default(), None);
-    (Arc::new(client), (server, dialer, dialed))
+    let client = MOQTClient::with_send_log(connection_id, connection, Arc::new(Setup::new(vec![])), Default::default(), None);
+    (Arc::new(client), dialed, (server, dialer))
   }
 
   fn subscribe(request_id: u64) -> Subscribe {
@@ -586,12 +583,149 @@ mod tests {
   async fn stale_cancel_keeps_the_new_subscription() {
     let config: &'static _ = Box::leak(Box::new(test_config(10)));
     let track = Track::new(1, FullTrackName::try_new("ns", "tile").unwrap(), config, TrackStatus::Pending);
-    let (client, _connection_open) = loopback_client().await;
+    let (client, _dialed, _connection_open) = loopback_client(1).await;
 
     track.add_subscription(client.clone(), subscribe(1), false).await.unwrap();
     let _ = track.add_subscription(client.clone(), subscribe(2), false).await;
     track.remove_subscription(client.connection_id, Some(1)).await;
 
     assert_eq!(track.subscriber_count().await, 1, "after the cancel of the old request 1 the viewer has no subscription left (request 2 lost)");
+  }
+
+  /// What `join_track` stores in the viewer's map after `add_subscription`, when the track changed in between: an
+  /// UNSUBSCRIBE of the request (the map must not keep the retired subscription) or a newer SUBSCRIBE (the map must
+  /// hold the newer one). Tests `store_in_client_map` on those orders, not the race inside `join_track`.
+  #[tokio::test]
+  async fn the_client_map_follows_the_track_after_a_late_insert() {
+    use crate::server::message_handlers::subscribe_handler::store_in_client_map;
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    let name = FullTrackName::try_new("ns", "tile").unwrap();
+    let track = Track::new(1, name.clone(), config, TrackStatus::Pending);
+    let (client, _dialed, _connection_open) = loopback_client(1).await;
+    let (other, _dialed2, _connection_open2) = loopback_client(2).await;
+    track.add_subscription(other, subscribe(9), false).await.unwrap(); // keeps the track open
+    let entry = || client.subscriptions.get_subscription(&name);
+
+    let cancelled = track.add_subscription(client.clone(), subscribe(1), false).await.unwrap();
+    track.remove_subscription(client.connection_id, Some(1)).await;
+    store_in_client_map(&track, &client, &name, &cancelled).await;
+    assert!(entry().is_none(), "the viewer's map kept the subscription request 1's cancel retired");
+
+    let replaced = track.add_subscription(client.clone(), subscribe(2), false).await.unwrap();
+    let newer = track.add_subscription(client.clone(), subscribe(3), false).await.unwrap();
+    store_in_client_map(&track, &client, &name, &newer).await;
+    store_in_client_map(&track, &client, &name, &replaced).await;
+    assert!(entry().is_some_and(|w| w.ptr_eq(&Arc::downgrade(&newer))), "request 2's late insert replaced request 3's entry");
+  }
+
+  /// The object ids of every data stream `dialed` receives, with its track alias, in arrival order. A stream ends when
+  /// it is finished or reset, or after 1 s without an object (the relay keeps a group's stream open).
+  fn read_streams(dialed: wtransport::Connection) -> Arc<std::sync::Mutex<Vec<(u64, Vec<u64>)>>> {
+    use moqtail::transport::{connection::TransportRecvStream, data_stream_handler::RecvDataStream};
+    let streams: Arc<std::sync::Mutex<Vec<(u64, Vec<u64>)>>> = Default::default();
+    let out = streams.clone();
+    tokio::spawn(async move {
+      while let Ok(recv) = dialed.accept_uni().await {
+        let streams = streams.clone();
+        tokio::spawn(async move {
+          let stream = RecvDataStream::new(TransportRecvStream::WebTransport(recv), Default::default());
+          let (mut alias, mut ids) = (None, Vec::new());
+          while let Ok((_, Some(object))) = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next_object()).await {
+            alias = Some(object.track_alias);
+            ids.push(object.location.object);
+          }
+          if let Some(alias) = alias {
+            streams.lock().unwrap().push((alias, ids));
+          }
+        });
+      }
+    });
+    out
+  }
+
+  /// K viewers SUBSCRIBE one track from the start at once while its objects arrive, and one more viewer sends two
+  /// SUBSCRIBEs of it together (requests 1 and 2; the later replaces the earlier). Each viewer must get every object
+  /// once and in order on one stream, replayed from the cache or forwarded live (`ingest_lock`), and the track must end
+  /// with one subscription and one event sender per viewer (both inserted under the table lock).
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn late_joiners_get_every_object_once_in_order() {
+    use bytes::Bytes;
+    use moqtail::model::control::constant::FilterType;
+    use moqtail::model::data::{subgroup_header::SubgroupHeader, subgroup_object::SubgroupObject};
+    const ROUNDS: u64 = 8;
+    const TRACKS: u64 = 6;
+    const OBJECTS: u64 = 40;
+    const K: usize = 8;
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    let from_start = vec![MessageParameter::SubscriptionFilter {
+      filter_type: FilterType::AbsoluteStart,
+      start_location: Some(Location::new(0, 0)),
+      end_group: None,
+    }];
+    let subscribe = |request_id| Subscribe::new(request_id, Tuple::from_utf8_path("ns"), TupleField::from_utf8("tile"), from_start.clone());
+    for round in 0..ROUNDS {
+      let mut viewers = Vec::new();
+      for c in 0..=K {
+        let (client, dialed, open) = loopback_client(c + 1).await;
+        viewers.push((client, read_streams(dialed), open));
+      }
+      let mut races = Vec::new();
+      for t in 0..TRACKS {
+        let id = 1000 + round * TRACKS + t;
+        let track = Arc::new(Track::new(id, FullTrackName::try_new("ns", &format!("tile{id}")).unwrap(), config, TrackStatus::Pending));
+        races.push(tokio::spawn({
+          let track = track.clone();
+          async move {
+            let header = HeaderInfo::Subgroup { header: SubgroupHeader::new_with_explicit_id(id, 0, 0, Some(128), true, false, true) };
+            let stream_id = StreamId::new_subgroup(id, 0, Some(0));
+            for object_id in 0..OBJECTS {
+              let object = SubgroupObject { object_id, properties: Some(vec![]), object_status: None, payload: Some(Bytes::from_static(b"x")) };
+              let object = Object::try_from_subgroup(object, id, 0, Some(0), Some(128)).unwrap();
+              track.new_subgroup_object(&stream_id, &object, (object_id == 0).then_some(&header)).await.unwrap();
+              tokio::task::yield_now().await;
+            }
+          }
+        }));
+        for (c, (client, _, _)) in viewers.iter().enumerate() {
+          let requests: &[u64] = if c == K { &[1, 2] } else { &[1] };
+          for &request_id in requests {
+            let (track, client, subscribe) = (track.clone(), client.clone(), subscribe(request_id));
+            let yields = (id as usize + c * 5 + request_id as usize) % 13;
+            races.push(tokio::spawn(async move {
+              for _ in 0..yields {
+                tokio::task::yield_now().await;
+              }
+              track.add_subscription(client, subscribe, false).await.unwrap();
+            }));
+          }
+        }
+        races.push(tokio::spawn(async move {
+          tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+          assert_eq!((track.subscriber_count().await, track.subscription_manager.sender_count()), (K + 1, K + 1), "track {id}: (subscriptions, event senders), one each per viewer");
+        }));
+      }
+      for race in races {
+        race.await.unwrap();
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // every stream read to its end
+      let want: Vec<u64> = (0..OBJECTS).collect();
+      for (c, (_, streams, _)) in viewers.iter().enumerate() {
+        let streams = streams.lock().unwrap();
+        let mut by_track: HashMap<u64, Vec<&Vec<u64>>> = HashMap::new();
+        for (alias, ids) in streams.iter() {
+          by_track.entry(*alias).or_default().push(ids);
+        }
+        assert_eq!(by_track.len() as u64, TRACKS, "round {round} viewer {c}: tracks received");
+        for (alias, got) in by_track {
+          let complete = got.iter().filter(|ids| ***ids == want).count();
+          // the viewer with two requests: the replaced request's stream is reset, so it may also hold part of the track
+          let partial_ok = c == K && got.iter().all(|ids| ids.windows(2).all(|w| w[0] < w[1]));
+          assert!(
+            complete == 1 && (got.len() == 1 || partial_ok),
+            "round {round} viewer {c} track alias {alias}: object ids per stream {got:?}, want 0..{OBJECTS} once and in order"
+          );
+        }
+      }
+    }
   }
 }

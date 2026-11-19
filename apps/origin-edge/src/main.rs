@@ -21,6 +21,7 @@ mod subscriber;
 mod utils;
 mod send_policy;
 mod edge;
+mod subscribe_load;
 
 use clap::Parser;
 use cli::{Cli, Command};
@@ -37,6 +38,20 @@ async fn main() -> Result<(), anyhow::Error> {
     "Starting moqtail client: server={}, namespace={}, track={}",
     cli.server, cli.namespace, cli.track_name
   );
+
+  if let Command::SubscribeLoad = cli.command {
+    return subscribe_load::run(subscribe_load::LoadConfig {
+      server: cli.server,
+      viewer_port_base: cli.viewer_port_base,
+      namespace: cli.namespace,
+      viewers: cli.viewers,
+      tracks: cli.tracks,
+      duration: std::time::Duration::from_secs(cli.duration),
+      update_interval: std::time::Duration::from_millis(cli.interval),
+      guard: cli.guard,
+    })
+    .await;
+  }
 
   let moq_conn =
     MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport).await?;
@@ -132,5 +147,6 @@ async fn main() -> Result<(), anyhow::Error> {
       };
       fetcher::run(moq_conn, config).await
     }
+    Command::SubscribeLoad => unreachable!("handled before the connection"),
   }
 }

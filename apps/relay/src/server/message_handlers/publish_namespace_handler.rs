@@ -53,8 +53,7 @@ pub async fn handle(
 
       // this is a publisher, add it to the client manager
       client
-        .add_announced_track_namespace(m.track_namespace.clone())
-        .await;
+        .add_announced_track_namespace(m.track_namespace.clone());
 
       // save the namespace among announcements
       // so we can forward it to clients who later come in with subscribe_namespace

@@ -19,38 +19,41 @@ use std::sync::Arc;
 use std::sync::Weak;
 use tokio::sync::RwLock;
 
+/// The connection's subscription per track. A std lock held for one map operation, never across an await: a viewer's
+/// SUBSCRIBEs all arrive at once, and on a tokio lock each waits for the runtime to poll the one before it, a wait that
+/// grows with the sessions the relay serves (`client.rs` `RequestMap`, same cause).
 #[derive(Clone, Debug)]
 pub struct TrackSubscriptionMap {
-  pub map: Arc<RwLock<HashMap<FullTrackName, Weak<RwLock<Subscription>>>>>,
+  map: Arc<std::sync::RwLock<HashMap<FullTrackName, Weak<RwLock<Subscription>>>>>,
 }
 
 impl TrackSubscriptionMap {
   pub fn new() -> Self {
     Self {
-      map: Arc::new(RwLock::new(HashMap::new())),
+      map: Arc::new(std::sync::RwLock::new(HashMap::new())),
     }
   }
 
-  pub async fn add_subscription(
+  pub fn add_subscription(
     &self,
     track_name: FullTrackName,
     subscription: Weak<RwLock<Subscription>>,
   ) {
-    let mut map = self.map.write().await;
+    let mut map = self.map.write().unwrap();
     map.insert(track_name, subscription);
   }
 
-  pub async fn get_subscription(
+  pub fn get_subscription(
     &self,
     track_name: &FullTrackName,
   ) -> Option<Weak<RwLock<Subscription>>> {
-    let map = self.map.read().await;
+    let map = self.map.read().unwrap();
     map.get(track_name).cloned()
   }
 
   /// Removes the entry only while it is `subscription` (a newer request of the same track overwrites it); true if removed.
-  pub async fn remove_subscription(&self, track_name: &FullTrackName, subscription: &Weak<RwLock<Subscription>>) -> bool {
-    let mut map = self.map.write().await;
+  pub fn remove_subscription(&self, track_name: &FullTrackName, subscription: &Weak<RwLock<Subscription>>) -> bool {
+    let mut map = self.map.write().unwrap();
     if map.get(track_name).is_some_and(|stored| Weak::ptr_eq(stored, subscription)) {
       map.remove(track_name);
       return true;
@@ -59,9 +62,9 @@ impl TrackSubscriptionMap {
   }
 
   /// Removes the entry of a subscription that no longer exists (its track was removed with it).
-  pub async fn remove_if_dropped(&self, track_name: &FullTrackName) {
-    let mut map = self.map.write().await;
-    if map.get(track_name).is_some_and(|stored| stored.upgrade().is_none()) {
+  pub fn remove_if_dropped(&self, track_name: &FullTrackName) {
+    let mut map = self.map.write().unwrap();
+    if map.get(track_name).is_some_and(|stored| stored.strong_count() == 0) {
       map.remove(track_name);
     }
   }
@@ -71,38 +74,38 @@ impl TrackSubscriptionMap {
 mod tests {
   use super::*;
 
-  #[tokio::test]
-  async fn add_get_and_remove_subscription() {
+  #[test]
+  fn add_get_and_remove_subscription() {
     let m = TrackSubscriptionMap::new();
 
     let tn = FullTrackName::try_new("ns", "track").expect("create track name");
 
     // initially none
-    assert!(m.get_subscription(&tn).await.is_none());
+    assert!(m.get_subscription(&tn).is_none());
 
     // insert a Weak pointer (no real Subscription needed for map semantics)
     let w: Weak<RwLock<Subscription>> = Weak::new();
-    m.add_subscription(tn.clone(), w.clone()).await;
+    m.add_subscription(tn.clone(), w.clone());
 
-    let got = m.get_subscription(&tn).await;
+    let got = m.get_subscription(&tn);
     assert!(got.is_some());
 
     // remove should return true
-    assert!(m.remove_subscription(&tn, &w).await);
+    assert!(m.remove_subscription(&tn, &w));
 
     // now gone
-    assert!(m.get_subscription(&tn).await.is_none());
+    assert!(m.get_subscription(&tn).is_none());
 
     // removing again returns false
-    assert!(!m.remove_subscription(&tn, &w).await);
+    assert!(!m.remove_subscription(&tn, &w));
   }
 
-  #[tokio::test]
-  async fn a_dropped_subscription_entry_is_removed() {
+  #[test]
+  fn a_dropped_subscription_entry_is_removed() {
     let m = TrackSubscriptionMap::new();
     let tn = FullTrackName::try_new("ns", "track").expect("create track name");
-    m.add_subscription(tn.clone(), Weak::new()).await;
-    m.remove_if_dropped(&tn).await;
-    assert!(m.get_subscription(&tn).await.is_none());
+    m.add_subscription(tn.clone(), Weak::new());
+    m.remove_if_dropped(&tn);
+    assert!(m.get_subscription(&tn).is_none());
   }
 }

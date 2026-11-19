@@ -62,7 +62,7 @@ impl ClientManager {
       if client
         .published_tracks
         .read()
-        .await
+        .unwrap()
         .values()
         .any(|n| n == full_track_name)
       {
@@ -89,7 +89,7 @@ impl ClientManager {
         "client announced track namespaces: {:?} track namespace: {:?}",
         client.announced_track_namespaces, track_namespace
       );
-      let announced_track_namespaces = client.announced_track_namespaces.read().await;
+      let announced_track_namespaces = client.announced_track_namespaces.read().unwrap();
 
       for announced_track_namespace in announced_track_namespaces.iter() {
         // Check if track_namespace is equal to or a child of announced_track_namespace
@@ -109,8 +109,8 @@ impl ClientManager {
     let clients = self.clients.read().await;
     let mut out = String::new();
     for (connection_id, client) in clients.iter() {
-      let announced = client.announced_track_namespaces.read().await;
-      let published = client.published_tracks.read().await;
+      let announced = client.announced_track_namespaces.read().unwrap();
+      let published = client.published_tracks.read().unwrap();
       out.push_str(&format!(
         "\n  client {connection_id}: announced_namespaces={:?} published_tracks={:?}",
         announced.iter().collect::<Vec<_>>(),

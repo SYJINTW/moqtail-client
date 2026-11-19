@@ -144,11 +144,11 @@ pub struct StreamsState {
 }
 
 impl StreamsState {
-    /// Bytes of lost data sent again, per open send stream
-    pub(crate) fn retransmitted_bytes(&self) -> Vec<(StreamId, u64)> {
-        self.send
-            .iter()
-            .filter_map(|(id, s)| Some((*id, s.as_ref()?.pending.retransmitted())))
+    /// Bytes of lost data sent again, per stream of `ids` (None: not an open send stream). One lookup per id, not a walk
+    /// of `send`: it also holds a slot for every stream the peer may still open (10,000 on the relay).
+    pub(crate) fn retransmitted_bytes(&self, ids: &[StreamId]) -> Vec<Option<u64>> {
+        ids.iter()
+            .map(|id| Some(self.send.get(id)?.as_ref()?.pending.retransmitted()))
             .collect()
     }
 
@@ -1814,7 +1814,7 @@ mod tests {
         let sent = server.write_stream_frames(&mut buf, 1000, true);
         assert_eq!(sent.len(), 2);
         let count = |server: &StreamsState, id| {
-            server.retransmitted_bytes().into_iter().find(|(i, _)| *i == id).unwrap().1
+            server.retransmitted_bytes(&[id])[0].unwrap()
         };
         assert_eq!((count(&server, id_lossy), count(&server, id_clean)), (0, 0));
 
