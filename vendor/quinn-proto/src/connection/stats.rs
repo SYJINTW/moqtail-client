@@ -145,12 +145,12 @@ pub struct PathStats {
     /// The congestion controller's pacing rate in bit/s (BBR only)
     pub pacing_rate: Option<u64>,
     /// Bytes of send credit the pacer dropped because its bucket was full when refilled: the sender did not drain it in time
-    /// (a late wake from a pacing wait, the congestion window, nothing to send, the driver's yield)
+    /// (the congestion window, nothing to send, or a return to the pacer later than it makes up for)
     pub pacer_discarded_bytes: u64,
-    /// The part of `pacer_discarded_bytes` dropped at a refill that ended a pacing wait at or after its deadline: the lateness
-    /// beyond what the pacer makes up for
+    /// The part of `pacer_discarded_bytes` dropped although pacing alone held the sender (a late wake from a pacing wait, the
+    /// driver's yield): the lateness beyond what the pacer makes up for
     pub pacer_discarded_late_bytes: u64,
-    /// The part of `pacer_discarded_bytes` the pacer kept from a late wake and gave up unsent: the congestion window blocked
+    /// The part of `pacer_discarded_bytes` the pacer kept for a late sender and gave up unsent: the congestion window blocked
     /// the sender or it had nothing to send
     pub pacer_given_up_bytes: u64,
     /// Refills that ended a pacing wait at or after its deadline

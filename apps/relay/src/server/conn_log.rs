@@ -82,10 +82,10 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
         packet_threshold: p.packet_threshold, // QUIC reordering threshold now: quinn's default (3) until a loss it declared turned out to be reordering
         spurious_losses: p.spurious_packet_threshold_losses, // packets declared lost by that threshold alone and acked later
         udp_rx_bytes: stats.udp_rx.bytes,
-        // send credit quinn's pacer dropped because its bucket was not drained in time; the late part: at refills that ended a
-        // pacing wait at or after its deadline (lateness beyond the pacer's catch-up), with the count of such refills and their
-        // summed time past the deadline; the given-up part: kept from a late wake, then the window closed or nothing was to
-        // send (quinn-proto `PacerCounters`)
+        // send credit quinn's pacer dropped because its bucket was not drained in time; the late part: although pacing alone
+        // held the sender (lateness beyond the pacer's catch-up); the wakes from a pacing wait at or after its deadline and
+        // their summed time past it; the given-up part: kept for a late sender, then the window closed or nothing was to send
+        // (quinn-proto `PacerCounters`)
         pacer_discarded_bytes: p.pacer_discarded_bytes,
         pacer_discarded_late_bytes: p.pacer_discarded_late_bytes,
         pacer_late_wakes: p.pacer_late_wakes,

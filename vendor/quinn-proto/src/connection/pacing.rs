@@ -13,10 +13,11 @@ use tracing::warn;
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
 ///
-/// A sender woken late from a pacing wait keeps the credit of its lateness (`carried`), after QUICHE's
-/// `PacingSender::OnPacketSent` ("Make up for lost time since pacing throttles the sending" / "Stop making up for lost time
-/// if underlying sender prevents sending"): the wait ends when the bucket is full, so without it every late timer costs rate.
-/// As there, the credit is given up when the congestion window blocks the sender or it has nothing to send (`stop_catch_up`);
+/// A sender that pacing alone held and that comes back after the bucket is full (a late wake from a pacing wait, the driver's
+/// yield, a queued task) keeps the credit of that time (`carried`), after QUICHE's `PacingSender::OnPacketSent` ("Make up for
+/// lost time since pacing throttles the sending" / "Stop making up for lost time if underlying sender prevents sending"): a
+/// pacing wait ends when the bucket is full, so without it every late return costs rate. As there, the credit is given up,
+/// and the time not made up, when the congestion window blocks the sender or it has nothing to send (`stop_catch_up`);
 /// unlike there, it is bounded (`MAX_CATCH_UP`; QUICHE makes up all the lost time).
 pub(super) struct Pacer {
     capacity: u64,
@@ -26,24 +27,26 @@ pub(super) struct Pacer {
     prev: Instant,
     /// The deadline `delay` returned last, until the next refill or until the pacing timer is handled (`wait_over`)
     waiting: Option<Instant>,
-    /// Bytes of a late wake's credit that did not fit the bucket, added at the next refills
+    /// Bytes of credit that did not fit the bucket while pacing alone held the sender, added at the next refills
     carried: u64,
+    /// The congestion window blocked the sender or it had nothing to send since the last refill (`stop_catch_up`): the time
+    /// since then is not made up
+    released: bool,
     pub(super) counters: PacerCounters,
 }
 
 /// What the pacer's full bucket cost so far, for the connection's statistics. A sender that does not drain the bucket in time
-/// loses the credit of the time beyond it, except a late wake's first `MAX_CATCH_UP`. `late_*` count the refills that end a
-/// pacing wait at or after its deadline: the timer, or the task behind it, came that late. Every other gap (the timer expired
-/// but the congestion window or a loss probe kept the sender from the pacer, the driver's yield, nothing to send) is in
-/// `discarded` alone, a wake both late and window-blocked too.
+/// loses the credit of the time beyond it, except the first `MAX_CATCH_UP` of a gap in which pacing alone held it.
+/// `late_wakes` and `late` describe the refills that end a pacing wait at or after its deadline: the timer, or the task
+/// behind it, came that late.
 #[derive(Debug, Default, Copy, Clone)]
 pub(super) struct PacerCounters {
     /// Bytes of send credit dropped because the bucket was full when it was refilled
     pub(super) discarded: u64,
-    /// The part of `discarded` dropped at a refill that ended a pacing wait at or after its deadline: lateness beyond
-    /// `MAX_CATCH_UP`
+    /// The part of `discarded` dropped although pacing alone held the sender: its lateness beyond `MAX_CATCH_UP`. The rest of
+    /// `discarded`, less `given_up`, is time in which the congestion window blocked the sender or it had nothing to send.
     pub(super) discarded_late: u64,
-    /// The part of `discarded` that was kept from a late wake and given up unsent (`stop_catch_up`)
+    /// The part of `discarded` that was kept for a late sender and given up unsent (`stop_catch_up`)
     pub(super) given_up: u64,
     /// Refills that ended a pacing wait at or after its deadline
     pub(super) late_wakes: u64,
@@ -63,6 +66,7 @@ impl Pacer {
             prev: now,
             waiting: None,
             carried: 0,
+            released: true,
             counters: PacerCounters::default(),
         }
     }
@@ -74,9 +78,10 @@ impl Pacer {
         self.waiting = None;
     }
 
-    /// The congestion window blocks the sender, or it has nothing to send: pacing no longer holds it, so what is still carried
-    /// from a late wake is given up and counted (`given_up`).
+    /// The congestion window blocks the sender, or it has nothing to send: pacing does not hold it, so what is still carried
+    /// is given up and counted (`given_up`), and the time until the next refill is not made up.
     pub(super) fn stop_catch_up(&mut self) {
+        self.released = true;
         self.counters.discarded = self.counters.discarded.saturating_add(self.carried);
         self.counters.given_up = self.counters.given_up.saturating_add(self.carried);
         self.carried = 0;
@@ -142,17 +147,20 @@ impl Pacer {
         let late = self.waiting.take().and_then(|deadline| now.checked_duration_since(deadline));
         let credit = self.tokens.saturating_add(new_tokens as _).saturating_add(self.carried);
         let over = credit.saturating_sub(self.capacity);
-        // What does not fit the bucket: a refill that ends a pacing wait at or after its deadline keeps it for the next refills,
-        // up to MAX_CATCH_UP at the pacing rate; any other refill keeps only what was carried already.
-        let keep = match late {
-            Some(_) => (window as f64 * REFILL_RATIO * MAX_CATCH_UP.as_secs_f64() / smoothed_rtt.as_secs_f64()) as u64,
-            None => self.carried,
+        // What does not fit the bucket is kept for the next refills, up to MAX_CATCH_UP at the pacing rate, when pacing alone
+        // held the sender since the last refill; else it is dropped (`stop_catch_up` has given up what was carried).
+        let held = !std::mem::take(&mut self.released);
+        let keep = match held {
+            true => (window as f64 * REFILL_RATIO * MAX_CATCH_UP.as_secs_f64() / smoothed_rtt.as_secs_f64()) as u64,
+            false => 0,
         };
         self.carried = over.min(keep);
         let dropped = over - self.carried;
         self.counters.discarded = self.counters.discarded.saturating_add(dropped);
-        if let Some(late) = late {
+        if held {
             self.counters.discarded_late = self.counters.discarded_late.saturating_add(dropped);
+        }
+        if let Some(late) = late {
             self.counters.late_wakes += 1;
             self.counters.late = self.counters.late.saturating_add(late);
         }
@@ -217,11 +225,13 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
 /// more applicable.
 const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
 
-/// The lateness of a wake from a pacing wait whose credit is kept. Purpose: a timer or a queued task a few ms late must not cost
-/// rate, while a stalled process must not release a long burst into the path's queue. Sized from the relay's connection log
-/// (`output/checks/2026-11-20_pacer_credit`, 10 and 30 viewers at 120 Mbit/s): such wakes came 0.85-1.7 ms late on average and
-/// cost up to 29 of 120 Mbit/s; 5 ms is three times the largest mean and, at the rate, under the smallest queue in use (200 kB =
-/// 13 ms at 120 Mbit/s). Outside that range read `pacer_discarded_late_bytes`: it is the credit beyond this bound.
+/// The time past a full bucket whose credit a sender held by pacing alone keeps. Purpose: a timer or a queued task a few ms
+/// late must not cost rate, while a stalled process must not release a long burst into the path's queue. Sized from the
+/// relay's connection log (`output/checks/2026-11-20_pacer_credit`, 10 and 30 viewers at 120 Mbit/s): wakes from a pacing wait
+/// came 0.85-1.7 ms late on average and cost up to 29 of 120 Mbit/s; 5 ms is three times the largest mean and, at the rate,
+/// under the smallest queue in use (200 kB = 13 ms at 120 Mbit/s). `output/checks/2026-11-20_pacer_catch_up`: keeping it at
+/// late wakes alone left 17-20 Mbit/s dropped at the driver's other returns. Outside that range read
+/// `pacer_discarded_late_bytes`: the credit beyond this bound.
 const MAX_CATCH_UP: Duration = Duration::from_millis(5);
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
@@ -246,8 +256,9 @@ mod tests {
     use super::*;
 
     /// A wake from a pacing wait keeps the credit of its lateness up to MAX_CATCH_UP and sends it with the bucket; the credit
-    /// beyond that is counted as dropped and late. A wake before the deadline changes nothing; a gap with no pacing wait, and a
-    /// wait whose timer expired with the window closed, keep nothing and are not counted late. The timer handled inside a
+    /// beyond that is counted as dropped and late. A wake before the deadline changes nothing; a sender that comes back late
+    /// from the driver's yield keeps that time too; a gap in which the window was closed keeps nothing and is not counted
+    /// late. The timer handled inside a
     /// burst (the driver yields every 20 datagrams and then handles the expired pacing timer) loses nothing; credit still
     /// carried when the window closes is given up and counted apart.
     #[test]
@@ -296,14 +307,26 @@ mod tests {
         assert!(sent < bucket, "sent {sent}");
         assert_eq!((p.counters.discarded, p.counters.late_wakes, p.carried), (c.discarded, 2, 0));
 
+        // on time, but the driver yields after 5 packets and polls again 2 ms later: pacing alone held the sender, the 2 ms
+        // go out
+        for _ in 0..5 {
+            assert!(p.delay(rtt, mtu as u64, mtu, window, deadline).is_none());
+            p.on_transmit(mtu);
+        }
+        p.wait_over();
+        let (sent, deadline) = send_all(&mut p, deadline + ms(2));
+        assert!(near(5 * mtu as u64 + sent, bucket + rate * 2 / 1000), "sent {sent}");
+        assert_eq!((p.counters.discarded, p.counters.late_wakes), (c.discarded, 3));
+
         // the timer expired with the window closed, the pacer reached 10 ms later: one bucket, the rest dropped, not late
         p.wait_over();
+        p.stop_catch_up();
         let (sent, deadline) = send_all(&mut p, deadline + ms(10));
         assert!(near(sent, bucket), "sent {sent}");
         assert!(near(p.counters.discarded - c.discarded, rate / 100), "dropped {}", p.counters.discarded - c.discarded);
-        assert_eq!((p.counters.discarded_late, p.counters.late_wakes), (c.discarded_late, 2));
+        assert_eq!((p.counters.discarded_late, p.counters.late_wakes, p.counters.given_up), (c.discarded_late, 3, 0));
 
-        // a late wake's credit not yet sent when the window closes is given up, counted as dropped and given up, not late
+        // a late sender's credit not yet sent when the window closes is given up, counted as dropped and given up, not late
         let c = p.counters;
         assert!(p.delay(rtt, mtu as u64, mtu, window, deadline + ms(3)).is_none());
         let carried = p.carried;
