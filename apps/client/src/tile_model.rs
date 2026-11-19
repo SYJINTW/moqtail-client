@@ -4,7 +4,7 @@
 //! Inputs (all on the client): the pose, the catalog (tile centroids, per-track tile weight, axis directions) and
 //! `<dataset>/tile_model_online.json` from `data/export_tile_model.py` (LightGBM text dump, tile boxes and counts,
 //! per-tile statistics). Features: v_k (edge/visibility.py tiles_in_view), cos_cam_tile, f_lNs, f_ld, f_s0-2, f_lWs,
-//! f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0.
+//! f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0 (`quality` with `view_test` false: on every tile with weight > 0).
 //! Tile weight = catalog `weight_key` of the track taken (the order nearest to the tile -> camera direction).
 //! float32 where the Python side computes in float32.
 
@@ -338,9 +338,10 @@ impl TileModel {
     self.mn.len()
   }
 
-  /// q̂ per tile over the poses, their mean or their largest as `score` says (the buffer's valuation of a tile).
-  pub fn quality(&self, poses: &[predictors::viewport::C2w], score: crate::buffer::QualityScore) -> Vec<f64> {
-    let per_pose: Vec<Vec<f64>> = poses.iter().map(|p| self.plan_at(&p.map(|r| r.map(|v| v as f64))).q).collect();
+  /// q̂ per tile over the poses, their mean or their largest as `score` says (the buffer's valuation of a tile). `view_test` false:
+  /// q̂ of every tile with weight > 0, as the model predicts it at that pose, not 0 outside the view (`q_client`).
+  pub fn quality(&self, poses: &[predictors::viewport::C2w], score: crate::buffer::QualityScore, view_test: bool) -> Vec<f64> {
+    let per_pose: Vec<Vec<f64>> = poses.iter().map(|p| self.plan_with(&p.map(|r| r.map(|v| v as f64)), view_test).q).collect();
     over_poses(&per_pose, self.n_tiles(), score.is_mean())
   }
 
@@ -351,6 +352,10 @@ impl TileModel {
 
   /// The tile plan at camera-to-world pose `fr` (trace row order).
   pub fn plan_at(&self, fr: &[[f64; 4]; 4]) -> Plan {
+    self.plan_with(fr, true)
+  }
+
+  fn plan_with(&self, fr: &[[f64; 4]; 4], view_test: bool) -> Plan {
     let nt = self.mn.len();
     let pos = [fr[0][3], fr[1][3], fr[2][3]];
     let dir: Vec<usize> = (0..nt)
@@ -373,7 +378,7 @@ impl TileModel {
       .collect();
     let cam = Cam::new(fr, self.trace.camera_angle_x, self.spec.width, self.spec.height);
     let w: Vec<f64> = (0..nt).map(|g| self.track_weight[g * self.n_layers + dir[g]]).collect();
-    let q = self.q_client(&cam, &w);
+    let q = self.q_client(&cam, &w, view_test);
     // rank 0 = highest q̂
     let mut order: Vec<usize> = (0..nt).collect();
     order.sort_by(|&a, &b| q[b].partial_cmp(&q[a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -386,7 +391,8 @@ impl TileModel {
     self.gbdt.predict(&x)
   }
 
-  fn q_client(&self, cam: &Cam, w: &[f64]) -> Vec<f64> {
+  /// `view_test` false: the tiles predicted are all with w > 0, and the normalisers run over them, not over the in-view ones.
+  fn q_client(&self, cam: &Cam, w: &[f64], view_test: bool) -> Vec<f64> {
     let nt = self.mn.len();
     let v = self.in_view(cam);
     let pos = [cam.center[0] as f64, cam.center[1] as f64, cam.center[2] as f64];
@@ -401,7 +407,7 @@ impl TileModel {
       let d = dist[k].max(1e-12);
       cos[k] = (0..3).map(|j| to[j] / d * (f3[j] / fnorm)).sum();
     }
-    let m: Vec<usize> = (0..nt).filter(|&k| v[k] && w[k] > 0.0).collect();
+    let m: Vec<usize> = (0..nt).filter(|&k| (v[k] || !view_test) && w[k] > 0.0).collect();
     let mut q = vec![0.0; nt];
     if m.is_empty() {
       return q;
@@ -607,5 +613,45 @@ mod tests {
     assert_eq!(g.predict(&[1.5, 0.0]), 1.25); // <= threshold goes left
     assert_eq!(g.predict(&[2.0, 0.0]), 2.25);
     assert_eq!(g.predict(&[f32::NAN, 0.0]), 1.25); // NaN, missing type NaN, default left
+  }
+
+  /// Two tiles, one in view and far, one behind the camera and near, and a model that rates near tiles higher (stump on f_ld).
+  fn two_tile_model() -> TileModel {
+    let stump = "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=0\nobjective=regression\n\n\
+      Tree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\nthreshold=0\ndecision_type=2\nleft_child=-1\nright_child=-2\n\
+      leaf_value=2 0\nshrinkage=1\n\nend of trees\n";
+    let spec: super::Spec = serde_json::from_value(serde_json::json!({
+      "kind": "client", "cols": ["f_ld"], "model_txt": "", "weight_key": "w",
+      "tile_min": [[-1.0, -1.0, -11.0], [-0.5, -0.5, 1.5]], "tile_max": [[1.0, 1.0, -9.0], [0.5, 0.5, 2.5]],
+      "tile_n": [100.0, 100.0], "width": 64, "height": 64,
+    }))
+    .unwrap();
+    let (mn, mx) = (spec.tile_min.iter().map(|v| v.map(|x| x as f32)).collect::<Vec<_>>(), spec.tile_max.iter().map(|v| v.map(|x| x as f32)).collect::<Vec<_>>());
+    let stat = (0..3).map(|j| (format!("scale_{j}_mean"), vec![0.1, 0.1])).collect();
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    TileModel {
+      centre: super::tile_centres(&mn, &mx), mn, mx, spec, stat, gbdt: Gbdt::parse(stump).unwrap(),
+      trace: super::Trace { camera_angle_x: 1.0, frames: vec![super::TraceFrame { transform_matrix: identity }] },
+      centroid: vec![[0.0; 3]; 2], track_weight: vec![1.0, 1.0], n_layers: 1, axes: vec![],
+    }
+  }
+
+  #[test]
+  fn buffer_quality_without_the_view_test_predicts_tiles_out_of_view() {
+    let m = two_tile_model();
+    // relies on f_ld being exactly 0 at the stump's split for the in-view tile alone (view_test true: it is the median)
+    let pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let score = crate::buffer::QualityScore::Max;
+    assert_eq!(m.plan_at(&m.trace.frames[0].transform_matrix).q[1], 0.0); // request priorities: out of view is 0
+    let on = m.quality(&[pose], score, true);
+    assert_eq!(on[1], 0.0);
+    assert!(on[0] > 0.0);
+    let off = m.quality(&[pose], score, false);
+    assert!(off[1] > 0.0 && off[1] > off[0], "{off:?}"); // the near tile behind the camera outranks the far one in view
+    assert_eq!(on, m.plan_at(&m.trace.frames[0].transform_matrix).q); // flag true: the buffer's q̂ is the request plan's
+    assert!(off[0] < on[0], "{on:?} {off:?}"); // the in-view tile is normalised over both tiles now
+    let mut z = two_tile_model();
+    z.track_weight = vec![1.0, 0.0];
+    assert_eq!(z.quality(&[pose], score, false)[1], 0.0); // weight 0 stays out without the view test
   }
 }

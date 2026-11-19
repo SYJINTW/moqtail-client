@@ -50,6 +50,7 @@ pub struct CoreConfig {
   pub buffer_mb: f64,
   pub buffer_policy: Policy,
   pub buffer_quality_score: QualityScore,
+  pub buffer_quality_view_test: bool,
   pub buffer_true_future_poses: bool,
   pub buffer_horizon_s: f64,
   /// render size (config render width x height): the buffer's in-view test
@@ -71,6 +72,7 @@ impl CoreConfig {
       buffer_mb: cli.buffer_mb,
       buffer_policy: cli.buffer_policy,
       buffer_quality_score: cli.buffer_quality_score,
+      buffer_quality_view_test: cli.buffer_quality_view_test,
       buffer_true_future_poses: cli.buffer_true_future_poses,
       buffer_horizon_s: cli.buffer_horizon_s,
       width: cli.width,
@@ -204,8 +206,8 @@ pub trait DeliveryPolicy {
   async fn start(&mut self, ctx: &Ctx) -> Result<()>;
   /// Per track or tile: may the buffer evict it now.
   fn evictable(&self) -> Vec<bool>;
-  /// `--buffer-policy quality`: q̂ per tile over `poses`, their mean or their best as `score` says.
-  fn tile_quality(&self, _poses: &[C2w], _score: QualityScore) -> Option<Vec<f64>> {
+  /// `--buffer-policy quality`: q̂ per tile over `poses`, their mean or their best as `score` says; `view_test` false: no frustum gate in q̂.
+  fn tile_quality(&self, _poses: &[C2w], _score: QualityScore, _view_test: bool) -> Option<Vec<f64>> {
     None
   }
   /// The buffer evicted these tracks (tiles) this turn.
@@ -387,13 +389,16 @@ pub fn prepare(cfg: CoreConfig) -> Result<Prepared> {
 /// of those tiles that arrive meanwhile are dropped. The policy hears which tracks went.
 fn evict<P: DeliveryPolicy>(
   policy: &mut P, buffer: &std::sync::Mutex<ClientBuffer>, t0: Instant, frame: usize, trace: &NeRfDatasetJson, poses: &[C2w],
-  quality: Option<QualityScore>, batches: bool,
+  quality: Option<(QualityScore, bool)>, batches: bool,
 ) -> Result<()> {
   // before the lock: every receive task waits on it
-  let q = quality.and_then(|s| policy.tile_quality(poses, s));
+  let scored = Instant::now();
+  let q = quality.and_then(|(s, view_test)| policy.tile_quality(poses, s, view_test));
+  let score_s = scored.elapsed().as_secs_f64();
   let evictable = policy.evictable();
   let evicted = {
     let mut b = buffer.lock().unwrap();
+    b.set_score_s(score_s);
     // timed inside the lock, so evictions.csv and arrivals.csv times are consistent with what the buffer held
     let evicted = b.tick(t0.elapsed().as_secs_f64(), frame, trace, &evictable, poses, q.as_deref())?;
     if batches {
@@ -423,6 +428,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
     j["buffer_true_future_poses"] = cfg.buffer_true_future_poses.into();
     j["buffer_quality_score"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_score.to_possible_value().unwrap().get_name().into() } else { serde_json::Value::Null };
+    j["buffer_quality_view_test"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_view_test.into() } else { serde_json::Value::Null };
     j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
     j["guard"] = cfg.guard.into();
     j["t0_epoch_ms"] = t0_epoch_ms.into();
@@ -476,7 +482,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     ctx.frame = ((ctx.t_tick * cfg.fps as f64) as usize).min(ctx.n_frames() - 1);
     if let (Some(b), Some(trace)) = (&ctx.buffer, &ctx.trace) {
       let poses = future.as_mut().map_or(vec![], |f| f.at(&trace.frames, cfg.fps, ctx.frame));
-      evict(&mut policy, b, t0, ctx.frame, trace, &poses, cfg.buffer_policy.uses_quality().then_some(cfg.buffer_quality_score), decoder.batches())?;
+      evict(&mut policy, b, t0, ctx.frame, trace, &poses, cfg.buffer_policy.uses_quality().then_some((cfg.buffer_quality_score, cfg.buffer_quality_view_test)), decoder.batches())?;
     }
     let flow = policy.tick(&mut ctx).await?;
     log.lock().await.flush();

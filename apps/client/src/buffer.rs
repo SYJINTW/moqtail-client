@@ -14,7 +14,8 @@
 //!   `quality`: the tile quality model's q̂ of its tile over the current pose and the viewport predictor's poses 0.25, 0.5,
 //!   0.75, 1 x the horizon ahead (poses `tick`'s `future_poses`, q̂ computed by the request loop, `tick`'s `q_future`), the
 //!   lowest goes first. `QualityScore` (`--buffer-quality-score`, user 2026-11-19) picks the variant: q̂ as the maximum or
-//!   the mean over the five poses, and with or without the factor E_held / E (the energy of the track's objects the client
+//!   the mean over the five poses, with or without the view test (`--buffer-quality-view-test`: q̂ is 0 at a pose where the tile is
+//!   out of view; false = every pose contributes the model's prediction for the tile, in view or not), and with or without the factor E_held / E (the energy of the track's objects the client
 //!   holds over the track's energy, catalog `object_weight` / `track_weight`). No division by the Gaussians held (user
 //!   2026-11-19: wrong);
 //!   `visibility-quality` (user 2026-11-16, their reading of v_k x q_k: "Visibility first, then quality"): tracks whose
@@ -40,7 +41,7 @@
 //! not sent), and a batch whose `pose_frame` is older than the pose object that reported a tile's eviction is dropped
 //! for that tile: the server chose it before it knew.
 //!
-//! Logs: `<out>/buffer.csv` per tick (column `dropped_gaussians`: Gaussians that arrived since the previous tick and were
+//! Logs: `<out>/buffer.csv` per tick (column `evict_ms`: ms this tick spent on the quality scoring and the eviction, without the lock wait; column `dropped_gaussians`: Gaussians that arrived since the previous tick and were
 //! dropped; server-ranked: the dropped rows themselves are in `dropped.bin`), `<out>/evictions.csv` per evicted track; arrivals.csv gets a `kept` column
 //! (0 = dropped). GS-MOQT `edge/eval_scene.py` replays both to score what the client held at each time.
 
@@ -158,6 +159,8 @@ pub struct ClientBuffer {
   /// since the last tick: Gaussians kept, Gaussians dropped, re-requests
   tick_rows: u64,
   dropped: u64,
+  /// seconds the caller spent computing this tick's `q_future` (`set_score_s`), logged with the tick's own time as `evict_ms`
+  score_s: f64,
   rerequests: u64,
   warned: bool,
   log: Option<(std::io::BufWriter<moqtail::log::LogFile>, std::io::BufWriter<moqtail::log::LogFile>)>,
@@ -177,7 +180,7 @@ impl ClientBuffer {
     let log = match out_dir {
       Some(d) => {
         let mut b = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/buffer.csv"))?);
-        writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_gaussians")?;
+        writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_gaussians,evict_ms")?;
         let mut e = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/evictions.csv"))?);
         writeln!(e, "t_s,track,gaussians,objects")?;
         Some((b, e))
@@ -237,6 +240,7 @@ impl ClientBuffer {
       q_future: vec![0.0; nt],
       tick_rows: 0,
       dropped: 0,
+      score_s: 0.0,
       rerequests: 0,
       warned: false,
       log,
@@ -382,11 +386,16 @@ impl ClientBuffer {
     }
   }
 
+  pub fn set_score_s(&mut self, s: f64) {
+    self.score_s = s;
+  }
+
   /// Once per request-loop tick at time t (s) and trace frame `frame`: update the tile use counts from the pose,
   /// evict, log. `evictable[i]` = track i may be evicted (its subscription is set up). `future_poses` = the poses the visibility
   /// policy looks at (`estimates::FuturePoses`: the current pose, then the viewport predictor's poses ahead). `q_future` = per tile q̂,
   /// over the poses of the next horizon (quality policy). Returns the evicted tracks.
   pub fn tick(&mut self, t: f64, frame: usize, trace: &NeRfDatasetJson, evictable: &[bool], future_poses: &[C2w], q_future: Option<&[f64]>) -> Result<Vec<usize>> {
+    let started = std::time::Instant::now();
     self.now = t;
     if let Some(q) = q_future {
       self.q_future.copy_from_slice(q);
@@ -441,7 +450,7 @@ impl ClientBuffer {
     if let Some((b, e)) = &mut self.log {
       writeln!(
         b,
-        "{:.6},{},{:.3},{},{},{},{},{},{}",
+        "{:.6},{},{:.3},{},{},{},{},{},{},{:.3}",
         t,
         self.total,
         (self.total * self.row_bytes) as f64 / 1e6,
@@ -450,7 +459,8 @@ impl ClientBuffer {
         out.len(),
         ev_rows,
         self.rerequests,
-        self.dropped
+        self.dropped,
+        1e3 * (self.score_s + started.elapsed().as_secs_f64())
       )?;
       b.flush()?;
       e.flush()?;
@@ -458,6 +468,7 @@ impl ClientBuffer {
     self.tick_rows = 0;
     self.rerequests = 0;
     self.dropped = 0;
+    self.score_s = 0.0;
     Ok(out)
   }
 }

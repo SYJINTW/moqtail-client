@@ -377,6 +377,14 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "max")]
     pub buffer_quality_score: crate::buffer::QualityScore,
 
+    /// moqsplat-view, vcuts-view with --buffer-policy quality | visibility-quality: the buffer's score is the max or mean over the
+    /// current and four predicted poses of q̂. true: a pose where the tile is out of view contributes 0; false: every pose
+    /// contributes the model's prediction for every tile with weight > 0. The request priorities keep the view test; a
+    /// client-ranked viewer whose buffer is full admits a new track by this score too. With visibility-quality a tile out of
+    /// view at all five poses is still ranked by distance
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
+    pub buffer_quality_view_test: bool,
+
     /// moqsplat-view, vcuts-view with --buffer-mb: the buffer's four future poses are the camera path's own frames (perfect
     /// prediction); the request loop's ranking keeps its pose source (--predict-base-s)
     #[arg(long)]

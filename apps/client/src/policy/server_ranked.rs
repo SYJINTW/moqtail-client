@@ -211,8 +211,8 @@ impl DeliveryPolicy for ServerRanked {
     vec![true; self.offsets.len().saturating_sub(1)]
   }
 
-  fn tile_quality(&self, poses: &[C2w], score: QualityScore) -> Option<Vec<f64>> {
-    Some(self.quality.as_ref()?.quality(poses, score))
+  fn tile_quality(&self, poses: &[C2w], score: QualityScore, view_test: bool) -> Option<Vec<f64>> {
+    Some(self.quality.as_ref()?.quality(poses, score, view_test))
   }
 
   fn evicted(&mut self, _tiles: &[usize]) {}

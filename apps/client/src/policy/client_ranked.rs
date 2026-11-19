@@ -407,8 +407,8 @@ impl DeliveryPolicy for ClientRanked {
     self.subs.iter().map(Option::is_some).collect()
   }
 
-  fn tile_quality(&self, poses: &[C2w], score: QualityScore) -> Option<Vec<f64>> {
-    Some(self.quality.as_ref()?.quality(poses, score))
+  fn tile_quality(&self, poses: &[C2w], score: QualityScore, view_test: bool) -> Option<Vec<f64>> {
+    Some(self.quality.as_ref()?.quality(poses, score, view_test))
   }
 
   /// An evicted track is unsubscribed (its request task resets the stream) and counts as never requested, so its
