@@ -4,6 +4,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 use tracing::trace;
 
@@ -397,6 +398,14 @@ struct PendingStreamsQueue {
     /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of the same priority.
     /// Underflowing is not a practical concern, as it is initialized to u64::MAX and only decremented by 1 in `push_pending`
     recency: u64,
+    /// Priority changes not yet applied to `streams`: per stream, its last new priority and the `recency` counter when
+    /// it was set. Applied with one re-sort in `pop`, the only reader of the order, or in `reprioritize` once they
+    /// outnumber the queued streams: a re-sort costs O(queued streams), and an application may re-prioritise hundreds
+    /// of streams at once (a viewer's update of its tracks).
+    reprioritized: FxHashMap<StreamId, (i32, u64)>,
+    /// Re-sorts of `streams` so far
+    #[cfg(test)]
+    resorts: usize,
 }
 
 impl PendingStreamsQueue {
@@ -405,6 +414,9 @@ impl PendingStreamsQueue {
             streams: BinaryHeap::new(),
             next: None,
             recency: u64::MAX,
+            reprioritized: FxHashMap::default(),
+            #[cfg(test)]
+            resorts: 0,
         }
     }
 
@@ -438,25 +450,66 @@ impl PendingStreamsQueue {
     }
 
     /// Move a queued stream to its new priority, keeping its place among the streams of that priority.
-    /// A stream that is the reinserted `next` one keeps finishing what it started.
+    /// A stream that is the reinserted `next` one keeps finishing what it started. Takes effect at the next `pop`, on
+    /// the entries queued by now: an entry pushed later carries its own priority.
     fn reprioritize(&mut self, id: StreamId, priority: i32) {
-        if !self.streams.iter().any(|s| s.id == id) {
+        if self.streams.is_empty() {
             return;
         }
-        let mut queued = std::mem::take(&mut self.streams).into_vec();
-        for s in queued.iter_mut().filter(|s| s.id == id) {
-            s.priority = priority;
+        self.reprioritized.insert(id, (priority, self.recency));
+        // bounds the map while nothing is popped: one re-sort per as many changes as queued streams
+        if self.reprioritized.len() > self.streams.len() {
+            self.apply_reprioritized();
         }
-        self.streams = BinaryHeap::from(queued);
+    }
+
+    /// Apply the priority changes since the last call with one re-sort, as if each had re-sorted at once.
+    fn apply_reprioritized(&mut self) {
+        if self.reprioritized.is_empty() {
+            return;
+        }
+        let changes = &self.reprioritized;
+        // one change, as when every update is followed by a transmit: a compare per entry, not a hash lookup
+        let mut only = None;
+        if changes.len() == 1 {
+            only = changes.iter().next().map(|(id, c)| (*id, *c));
+        }
+        let changed = |s: &PendingStream| {
+            match only {
+                Some((id, c)) => (s.id == id).then_some(c),
+                None => changes.get(&s.id).copied(),
+            }
+            .filter(|(_, at)| s.recency >= *at)
+            .map(|(p, _)| p)
+        };
+        if self.streams.iter().any(|s| changed(s).is_some()) {
+            let mut queued = std::mem::take(&mut self.streams).into_vec();
+            for s in queued.iter_mut() {
+                if let Some(p) = changed(s) {
+                    s.priority = p;
+                }
+            }
+            self.streams = BinaryHeap::from(queued);
+            #[cfg(test)]
+            {
+                self.resorts += 1;
+            }
+        }
+        self.reprioritized.clear();
     }
 
     fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+        if let Some(next) = self.next.take() {
+            return Some(next);
+        }
+        self.apply_reprioritized();
+        self.streams.pop()
     }
 
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
+        self.reprioritized.clear();
     }
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
@@ -559,4 +612,180 @@ impl From<ClosedStream> for io::Error {
 enum StreamHalf {
     Send,
     Recv,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference order: every change re-sorts at once (the eager re-sort this queue must match).
+    struct EagerQueue {
+        streams: BinaryHeap<PendingStream>,
+        next: Option<PendingStream>,
+        recency: u64,
+    }
+
+    impl EagerQueue {
+        fn push_pending(&mut self, id: StreamId, priority: i32) {
+            self.recency -= 1;
+            let recency = self.recency;
+            self.streams.push(PendingStream { priority, recency, id });
+        }
+
+        fn reprioritize(&mut self, id: StreamId, priority: i32) {
+            if !self.streams.iter().any(|s| s.id == id) {
+                return;
+            }
+            let mut queued = std::mem::take(&mut self.streams).into_vec();
+            for s in queued.iter_mut().filter(|s| s.id == id) {
+                s.priority = priority;
+            }
+            self.streams = BinaryHeap::from(queued);
+        }
+
+        fn pop(&mut self) -> Option<PendingStream> {
+            self.next.take().or_else(|| self.streams.pop())
+        }
+    }
+
+    fn id(i: u64) -> StreamId {
+        StreamId::new(crate::Side::Server, Dir::Uni, i)
+    }
+
+    #[test]
+    fn deferred_resort_pops_in_the_eager_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // `one_entry`: a stream is queued only while it is not (as quinn queues it), and changes outnumber queued
+        // streams, so `reprioritize` applies them early; otherwise a stream may be queued twice, as after a spurious loss
+        for (fair, one_entry) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut lazy = PendingStreamsQueue::new();
+            let mut eager = EagerQueue { streams: BinaryHeap::new(), next: None, recency: u64::MAX };
+            let mut queued = std::collections::HashSet::new();
+            let (mut popped, mut early) = (0, 0);
+            for _ in 0..50_000 {
+                let op = if one_entry { [0, 0, 1, 1, 1, 1, 1, 1, 2, 2][rand(10) as usize] } else { [0, 0, 0, 1, 1, 1, 1, 2, 2, 2][rand(10) as usize] };
+                match op {
+                    0 => {
+                        // with one entry per stream, at most 8 are queued while changes reach 40
+                        let (i, p) = (id(rand(if one_entry { 8 } else { 40 })), rand(5) as i32);
+                        if one_entry && !queued.insert(i) {
+                            continue;
+                        }
+                        lazy.push_pending(i, p);
+                        eager.push_pending(i, p);
+                    }
+                    1 => {
+                        let (i, p) = (id(rand(40)), rand(5) as i32);
+                        let resorts = lazy.resorts;
+                        lazy.reprioritize(i, p);
+                        eager.reprioritize(i, p);
+                        early += (lazy.resorts > resorts) as usize;
+                    }
+                    _ => {
+                        let (a, b) = (lazy.pop(), eager.pop());
+                        assert_eq!(a.as_ref().map(|s| (s.id, s.priority)), b.as_ref().map(|s| (s.id, s.priority)));
+                        let Some(s) = a else { continue };
+                        popped += 1;
+                        // the stream still has data: queued again at its own priority, as `write_stream_frames` does
+                        if rand(2) == 0 {
+                            if fair {
+                                lazy.push_pending(s.id, s.priority);
+                                eager.push_pending(s.id, s.priority);
+                            } else {
+                                lazy.reinsert_pending(s.id, s.priority);
+                                assert!(eager.next.is_none());
+                                eager.next = Some(PendingStream { priority: s.priority, recency: eager.recency, id: s.id });
+                            }
+                        } else {
+                            queued.remove(&s.id);
+                        }
+                    }
+                }
+            }
+            assert!(popped > 5_000);
+            if one_entry {
+                assert!(early > 500, "changes applied early {early} times");
+            }
+        }
+    }
+
+    #[test]
+    fn many_priority_changes_resort_once() {
+        let mut q = PendingStreamsQueue::new();
+        for i in 0..565 {
+            q.push_pending(id(i), 0);
+        }
+        for i in 0..565 {
+            q.reprioritize(id(i), (i % 7) as i32);
+        }
+        assert_eq!(q.resorts, 0);
+        assert_eq!(q.pop().map(|s| (s.id, s.priority)), Some((id(6), 6)));
+        assert_eq!(q.resorts, 1);
+        // the next transmit finds nothing to re-sort
+        q.pop();
+        assert_eq!(q.resorts, 1);
+    }
+
+    /// `cargo test --release --lib resort_cost -- --ignored --nocapture`: 565 queued streams, as a viewer's 565
+    /// tracks; one update of all of them, then one transmit (one pop), or a transmit after every update.
+    #[test]
+    #[ignore]
+    fn resort_cost() {
+        const N: u64 = 565;
+        const ROUNDS: u32 = 200;
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1e9 / (ROUNDS as f64 * N as f64)
+        };
+        for interleaved in [false, true] {
+            let mut lazy = PendingStreamsQueue::new();
+            let mut eager = EagerQueue { streams: BinaryHeap::new(), next: None, recency: u64::MAX };
+            for i in 0..N {
+                lazy.push_pending(id(i), 0);
+                eager.push_pending(id(i), 0);
+            }
+            let mut round = 0;
+            let eager_ns = time(&mut || {
+                round += 1;
+                for i in 0..N {
+                    eager.reprioritize(id(i), ((i + round) % 7) as i32);
+                    if interleaved || i == N - 1 {
+                        let s = eager.pop().unwrap();
+                        eager.push_pending(s.id, s.priority);
+                    }
+                }
+            });
+            let mut round = 0;
+            let lazy_ns = time(&mut || {
+                round += 1;
+                for i in 0..N {
+                    lazy.reprioritize(id(i), ((i + round) % 7) as i32);
+                    if interleaved || i == N - 1 {
+                        let s = lazy.pop().unwrap();
+                        lazy.push_pending(s.id, s.priority);
+                    }
+                }
+            });
+            println!("interleaved={interleaved}: ns per update eager {eager_ns:.0}, deferred {lazy_ns:.0}, re-sorts {}", lazy.resorts);
+        }
+    }
+
+    #[test]
+    fn priority_change_waiting_does_not_touch_a_stream_queued_after_it() {
+        // a stream not queued is re-prioritised, then queued at the top for lost data: the change must not reach it
+        let mut q = PendingStreamsQueue::new();
+        q.push_pending(id(0), 5);
+        q.reprioritize(id(1), 1);
+        q.push_pending(id(1), i32::MAX);
+        assert_eq!(q.pop().map(|s| (s.id, s.priority)), Some((id(1), i32::MAX)));
+    }
 }

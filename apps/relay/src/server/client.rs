@@ -59,8 +59,8 @@ pub type SendStreamList = Vec<SendStreamLock>;
 // Per-request response channels, sharded like the send-stream map so a
 // register/lookup only locks one partition.
 pub type ResponseSenderMap = HashMap<u64, mpsc::UnboundedSender<ControlMessage>>;
-/// Times of one REQUEST_UPDATE (epoch ms): the subscription took the priority, the send log could see it, quinn re-sorted
-/// the streams (the last two None without an open stream).
+/// Times of one REQUEST_UPDATE (epoch ms): the subscription took the priority, the send log could see it, the priority was
+/// handed to quinn, which re-sorts before its next STREAM frame (the last two None without an open stream).
 pub struct UpdateWaits {
   pub taken_ms: u64,
   pub seen_ms: Option<u64>,
@@ -218,7 +218,7 @@ impl MOQTClient {
   /// --send-log: one update_log.csv row, the subscriber priority of `track` as the relay read it off its stream at
   /// `received_ms` (SUBSCRIBE or REQUEST_UPDATE); the send-log thread writes it out. The priority check judges the relay
   /// against what it had received. A REQUEST_UPDATE row also has the `UpdateWaits`, so a late update shows which wait held it.
-  pub fn log_priority(&self, received_ms: u64, track: &str, priority: u8, update: Option<UpdateWaits>) {
+  pub fn log_priority(&self, received_ms: u64, track: &impl std::fmt::Display, priority: u8, update: Option<UpdateWaits>) {
     if let Some(log) = &self.priority_log {
       let cell = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
       let waits = update
@@ -479,13 +479,16 @@ impl MOQTClient {
     }
   }
 
-  /// Re-prioritise an open send stream (REQUEST_UPDATE with a new subscriber priority); quinn moves the data it has
-  /// queued on the stream to the new place in its send order at once, once the stream's lost data, sent first, is out.
+  /// Re-prioritise an open send stream (REQUEST_UPDATE with a new subscriber priority): handed to quinn, which re-sorts
+  /// the data queued on the stream before its next STREAM frame, once the stream's lost data, sent first, is out.
   /// Returns when the send log could see the new priority (epoch ms); None without an open stream.
-  pub async fn set_stream_priority(&self, stream_id: &StreamId, priority: i32) -> Option<u64> {
-    let key = stream_id.get_stream_id().to_string();
-    let s = self.get_stream_map(stream_id).read().await.get(key.as_str()).cloned()?;
-    self.stream_priorities.lock().unwrap().insert(key, priority);
+  /// `key` is `stream_id.get_stream_id()`, kept by the caller so an update formats and allocates nothing per stream.
+  pub async fn set_stream_priority(&self, stream_id: &StreamId, key: &str, priority: i32) -> Option<u64> {
+    let s = self.get_stream_map(stream_id).read().await.get(key).cloned()?;
+    // no insert: a missing entry is a stream `remove_stream_by_stream_id` just removed, and would never leave again
+    if let Some(p) = self.stream_priorities.lock().unwrap().get_mut(key) {
+      *p = priority;
+    }
     let seen_ms = moqtail::log::epoch_ms();
     s.lock().await.set_priority(priority);
     Some(seen_ms)

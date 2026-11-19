@@ -293,8 +293,9 @@ pub struct Subscription {
   subscriber: Arc<MOQTClient>,
   event_rx: Arc<Mutex<Option<UnboundedReceiver<TrackEvent>>>>,
   send_stream_last_object_ids: Arc<RwLock<HashMap<StreamId, Option<u64>>>>,
-  // publisher priority of each opened stream, to recompute its QUIC priority on REQUEST_UPDATE
-  stream_pub_prio: Arc<RwLock<HashMap<StreamId, u8>>>,
+  // publisher priority and client stream-map key of each open stream, to recompute its QUIC priority on REQUEST_UPDATE
+  // without formatting the key per update; a closed stream leaves, or every update would walk all streams ever opened
+  stream_pub_prio: Arc<RwLock<HashMap<StreamId, (u8, String)>>>,
   /// Monotonic count of data streams opened for this subscription, including
   /// empty subgroups. Reported as PUBLISH_DONE Stream Count.
   opened_stream_count: Arc<AtomicU64>,
@@ -386,7 +387,7 @@ impl Subscription {
       client_connection_id, relay_track_id, sub.subscription_state
     );
     if let Ok(st) = sub.subscription_state.try_read() {
-      sub.subscriber.log_priority(moqtail::log::epoch_ms(), &sub.full_track_name.to_string(), st.subscriber_priority, None);
+      sub.subscriber.log_priority(moqtail::log::epoch_ms(), &sub.full_track_name, st.subscriber_priority, None);
     }
 
     // SUBSCRIBE with an absolute start at or before the largest cached object: replay the cache from there first
@@ -648,16 +649,18 @@ impl Subscription {
         let state = self.subscription_state.read().await;
         (state.subscriber_priority, state.group_order)
       };
-      let streams: Vec<(StreamId, u8)> =
-        self.stream_pub_prio.read().await.iter().map(|(s, p)| (s.clone(), *p)).collect();
+      // copied out before the awaits: each waits for its stream's lock, which a write holds across the send, and the
+      // event loop must still open and close streams meanwhile
+      let streams: Vec<(StreamId, u8, String)> =
+        self.stream_pub_prio.read().await.iter().map(|(s, (p, k))| (s.clone(), *p, k.clone())).collect();
       let mut seen_ms = None;
-      for (sid, pub_prio) in streams {
-        let p = compute_stream_priority(sub_prio, pub_prio, group_order, sid.group_id.unwrap_or(0));
-        seen_ms = self.subscriber.set_stream_priority(&sid, p).await.or(seen_ms);
+      for (sid, pub_prio, key) in &streams {
+        let p = compute_stream_priority(sub_prio, *pub_prio, group_order, sid.group_id.unwrap_or(0));
+        seen_ms = self.subscriber.set_stream_priority(sid, key, p).await.or(seen_ms);
       }
       // rows of one subscription may be out of order in time: its updates come from its request stream or the control stream, handled in different tasks
       let waits = Some(UpdateWaits { taken_ms, seen_ms, sorted_ms: seen_ms.map(|_| moqtail::log::epoch_ms()) });
-      self.subscriber.log_priority(received_ms, &self.full_track_name.to_string(), logged_priority, waits);
+      self.subscriber.log_priority(received_ms, &self.full_track_name, logged_priority, waits);
     }
 
     // If forward just became true, open the stream for the current mid-group header
@@ -705,6 +708,7 @@ impl Subscription {
       send_stream_last_object_ids.clear();
       ids
     };
+    self.stream_pub_prio.write().await.clear();
 
     if !stream_ids.is_empty() {
       let subscriber = self.subscriber.clone();
@@ -955,6 +959,12 @@ impl Subscription {
       let mut map = self.send_stream_last_object_ids.write().await;
       map.drain().map(|(id, _)| id).collect()
     };
+    {
+      let mut pub_prio = self.stream_pub_prio.write().await;
+      for stream_id in &stream_ids {
+        pub_prio.remove(stream_id);
+      }
+    }
     for stream_id in stream_ids {
       self.subscriber.reset_stream(&stream_id, code).await;
     }
@@ -1270,7 +1280,7 @@ impl Subscription {
         (state.subscriber_priority, state.group_order)
       };
       let priority = compute_stream_priority(sub_prio, pub_prio, group_order, group_id);
-      self.stream_pub_prio.write().await.insert(stream_id.clone(), pub_prio);
+      self.stream_pub_prio.write().await.insert(stream_id.clone(), (pub_prio, stream_id.get_stream_id()));
 
       let send_stream = match self
         .subscriber
@@ -1388,6 +1398,7 @@ impl Subscription {
     let mut send_stream_last_object_ids = self.send_stream_last_object_ids.write().await;
     send_stream_last_object_ids.remove(stream_id);
     drop(send_stream_last_object_ids); // Release the lock immediately
+    self.stream_pub_prio.write().await.remove(stream_id);
 
     // Perform graceful stream closure in a separate task to avoid blocking
     // the main subscription event loop. This is critical for real-time media streaming
