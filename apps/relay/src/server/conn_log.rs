@@ -11,7 +11,7 @@ use std::time::Duration;
 
 static HEADER_WRITTEN: AtomicBool = AtomicBool::new(false);
 
-pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,bbr_pacing_rate_bps,bandwidth_estimate_bps,quinn_pacer_rate_bps,udp_tx_bytes,lost_packets,congestion_events,udp_rx_datagrams,packet_threshold,spurious_packet_threshold_losses,udp_rx_bytes,pacer_discarded_bytes,pacer_discarded_late_bytes,pacer_late_wakes,pacer_late_us\n";
+pub const HEADER: &str = "epoch_ms,connection,local_port,peer,rtt_ms,cwnd_bytes,bbr_pacing_rate_bps,bandwidth_estimate_bps,quinn_pacer_rate_bps,udp_tx_bytes,lost_packets,congestion_events,udp_rx_datagrams,packet_threshold,spurious_packet_threshold_losses,udp_rx_bytes,pacer_discarded_bytes,pacer_discarded_late_bytes,pacer_late_wakes,pacer_late_us,pacer_given_up_bytes\n";
 
 /// One log row's values, in the column order of `HEADER`.
 struct Sample {
@@ -35,17 +35,18 @@ struct Sample {
   pacer_discarded_late_bytes: u64,
   pacer_late_wakes: u64,
   pacer_late_us: u64,
+  pacer_given_up_bytes: u64,
 }
 
 impl Sample {
   fn row(&self) -> String {
     let opt = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
     format!(
-      "{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+      "{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
       self.ms, self.connection_id, self.local_port, self.peer, self.rtt_ms, self.cwnd, opt(self.pacing_rate), opt(self.delivery_rate),
       self.pacer_rate, self.udp_tx_bytes, self.lost_packets, self.congestion_events, self.udp_rx_datagrams, self.packet_threshold,
       self.spurious_losses, self.udp_rx_bytes, self.pacer_discarded_bytes, self.pacer_discarded_late_bytes,
-      self.pacer_late_wakes, self.pacer_late_us
+      self.pacer_late_wakes, self.pacer_late_us, self.pacer_given_up_bytes
     )
   }
 }
@@ -82,11 +83,14 @@ pub fn spawn(cfg: &'static AppConfig, connection_id: usize, local_port: u16, con
         spurious_losses: p.spurious_packet_threshold_losses, // packets declared lost by that threshold alone and acked later
         udp_rx_bytes: stats.udp_rx.bytes,
         // send credit quinn's pacer dropped because its bucket was not drained in time; the late part: at refills that ended a
-        // pacing wait at or after its deadline, with their count and summed time past it (quinn-proto `PacerCounters`)
+        // pacing wait at or after its deadline (lateness beyond the pacer's catch-up), with the count of such refills and their
+        // summed time past the deadline; the given-up part: kept from a late wake, then the window closed or nothing was to
+        // send (quinn-proto `PacerCounters`)
         pacer_discarded_bytes: p.pacer_discarded_bytes,
         pacer_discarded_late_bytes: p.pacer_discarded_late_bytes,
         pacer_late_wakes: p.pacer_late_wakes,
         pacer_late_us: p.pacer_late.as_micros() as u64,
+        pacer_given_up_bytes: p.pacer_given_up_bytes,
       }
       .row();
       let _ = file.write_all(row.as_bytes());
@@ -109,6 +113,7 @@ mod tests {
       pacer_rate: 8, udp_tx_bytes: 9, lost_packets: 10, congestion_events: 11, udp_rx_datagrams: 12, packet_threshold: 13,
       spurious_losses: 14, udp_rx_bytes: 15, pacer_discarded_bytes: 16,
       pacer_discarded_late_bytes: 17, pacer_late_wakes: 18, pacer_late_us: 19,
+      pacer_given_up_bytes: 20,
     };
     let want = [
       ("epoch_ms", "1"), ("connection", "2"), ("local_port", "3"), ("peer", "p"), ("rtt_ms", "4.000"), ("cwnd_bytes", "5"),
@@ -116,6 +121,7 @@ mod tests {
       ("lost_packets", "10"), ("congestion_events", "11"), ("udp_rx_datagrams", "12"), ("packet_threshold", "13"),
       ("spurious_packet_threshold_losses", "14"), ("udp_rx_bytes", "15"), ("pacer_discarded_bytes", "16"),
       ("pacer_discarded_late_bytes", "17"), ("pacer_late_wakes", "18"), ("pacer_late_us", "19"),
+      ("pacer_given_up_bytes", "20"),
     ];
     let names: Vec<_> = HEADER.trim_end().split(',').collect();
     let row = s.row();

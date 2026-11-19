@@ -620,6 +620,7 @@ impl Connection {
                     if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
                         space_idx += 1;
                         congestion_blocked = true;
+                        self.path.pacing.stop_catch_up();
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
                         trace!("blocked by congestion control");
@@ -954,6 +955,9 @@ impl Connection {
         }
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
+        if self.app_limited {
+            self.path.pacing.stop_catch_up();
+        }
         if self.app_limited && self.path.in_flight.bytes < self.path.congestion.window() {
             self.path.congestion.on_app_limited();
         }
@@ -1317,6 +1321,7 @@ impl Connection {
         let pacer = self.path.pacing.counters;
         stats.path.pacer_discarded_bytes = pacer.discarded;
         stats.path.pacer_discarded_late_bytes = pacer.discarded_late;
+        stats.path.pacer_given_up_bytes = pacer.given_up;
         stats.path.pacer_late_wakes = pacer.late_wakes;
         stats.path.pacer_late = pacer.late;
         stats.path.current_mtu = self.path.mtud.current_mtu();
