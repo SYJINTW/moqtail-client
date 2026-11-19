@@ -18,6 +18,25 @@ pub(super) struct Pacer {
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
+    /// The deadline `delay` returned last, until the next refill or until the pacing timer expired without one (`wait_over`)
+    waiting: Option<Instant>,
+    pub(super) counters: PacerCounters,
+}
+
+/// What the pacer's full bucket cost so far, for the connection's statistics. A sender that does not drain the bucket in time
+/// loses the credit of the time beyond it. `late_*` count the refills that end a pacing wait at or after its deadline: the timer,
+/// or the task behind it, came that late. Every other gap (the timer expired but the congestion window or a loss probe kept the
+/// sender from the pacer, the driver's yield, nothing to send) is in `discarded` alone, a wake both late and window-blocked too.
+#[derive(Debug, Default, Copy, Clone)]
+pub(super) struct PacerCounters {
+    /// Bytes of send credit dropped because the bucket was full when it was refilled
+    pub(super) discarded: u64,
+    /// The part of `discarded` dropped at a refill that ended a pacing wait at or after its deadline
+    pub(super) discarded_late: u64,
+    /// Refills that ended a pacing wait at or after its deadline
+    pub(super) late_wakes: u64,
+    /// Time between the deadline and the wake, summed over `late_wakes`
+    pub(super) late: Duration,
 }
 
 impl Pacer {
@@ -30,7 +49,15 @@ impl Pacer {
             last_mtu: mtu,
             tokens: capacity,
             prev: now,
+            waiting: None,
+            counters: PacerCounters::default(),
         }
+    }
+
+    /// The pacing timer expired and the sender did not come to the pacer (window-blocked, loss probe): the gap until it does is
+    /// not the timer's lateness. A sender that did come has ended the wait in `delay` before the timer is handled.
+    pub(super) fn wait_over(&mut self) {
+        self.waiting = None;
     }
 
     /// Record that a packet has been transmitted.
@@ -90,10 +117,15 @@ impl Pacer {
 
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
         let new_tokens = window as f64 * REFILL_RATIO * elapsed_rtts;
-        self.tokens = self
-            .tokens
-            .saturating_add(new_tokens as _)
-            .min(self.capacity);
+        let refilled = self.tokens.saturating_add(new_tokens as _);
+        let dropped = refilled.saturating_sub(self.capacity);
+        self.counters.discarded = self.counters.discarded.saturating_add(dropped);
+        if let Some(late) = self.waiting.take().and_then(|deadline| now.checked_duration_since(deadline)) {
+            self.counters.discarded_late = self.counters.discarded_late.saturating_add(dropped);
+            self.counters.late_wakes += 1;
+            self.counters.late = self.counters.late.saturating_add(late);
+        }
+        self.tokens = refilled.min(self.capacity);
 
         self.prev = now;
 
@@ -109,7 +141,9 @@ impl Pacer {
 
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
-        Some(self.prev + (unscaled_delay / 5) * 4)
+        let deadline = self.prev + (unscaled_delay / 5) * 4;
+        self.waiting = Some(deadline);
+        Some(deadline)
     }
 }
 
@@ -172,6 +206,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// The credit of the time beyond a full bucket is counted as dropped; a refill that ends a pacing wait is counted late by
+    /// its time past the deadline; a refill before the deadline, a gap without a wait and a gap after the timer expired are not.
+    #[test]
+    fn counts_the_credit_dropped_at_a_full_bucket() {
+        let (rtt, mtu, rate) = (Duration::from_millis(80), 1200u16, 12_500_000u64); // 100 Mbit/s: bucket 20,000 B = 1.6 ms
+        let window = window_for_rate(rate, rtt);
+        let drain = |p: &mut Pacer| {
+            while p.tokens >= mtu as u64 {
+                p.on_transmit(mtu);
+            }
+        };
+        let t0 = Instant::now();
+        let mut p = Pacer::new(rtt, window, mtu, t0);
+        drain(&mut p);
+        // a pacing wait, woken 3 ms after its deadline: 3 ms of credit dropped, counted late
+        let deadline = p.delay(rtt, mtu as u64, mtu, window, t0).expect("empty bucket");
+        let wake = deadline + Duration::from_millis(3);
+        assert!(p.delay(rtt, mtu as u64, mtu, window, wake).is_none());
+        let c = p.counters;
+        assert!(c.discarded.abs_diff(rate * 3 / 1000) < 20, "dropped {}", c.discarded);
+        assert_eq!((c.discarded_late, c.late_wakes, c.late), (c.discarded, 1, Duration::from_millis(3)));
+        assert_eq!(p.tokens, p.capacity);
+        // a wake before the deadline (an ACK): nothing dropped, not late
+        drain(&mut p);
+        let deadline = p.delay(rtt, mtu as u64, mtu, window, wake).expect("empty bucket");
+        let early = wake + (deadline - wake) / 2;
+        assert!(p.delay(rtt, mtu as u64, mtu, window, early).is_none());
+        assert_eq!((p.counters.discarded, p.counters.late_wakes), (c.discarded, 1));
+        // drained, then 10 ms with no pacing wait set (the driver's yield): dropped, not late
+        drain(&mut p);
+        let room = p.capacity - p.tokens;
+        assert!(p.delay(rtt, mtu as u64, mtu, window, early + Duration::from_millis(10)).is_none());
+        let gap = p.counters.discarded - c.discarded;
+        assert!(gap.abs_diff(rate / 100 - room) < 20, "dropped {gap}, room {room}");
+        assert_eq!((p.counters.discarded_late, p.counters.late_wakes), (c.discarded_late, 1));
+        // a pacing wait whose timer expired while the window was closed, the pacer reached 10 ms later: dropped, not late
+        drain(&mut p);
+        let before = p.counters.discarded;
+        let deadline = p.delay(rtt, mtu as u64, mtu, window, early + Duration::from_millis(10)).expect("empty bucket");
+        p.wait_over();
+        assert!(p.delay(rtt, mtu as u64, mtu, window, deadline + Duration::from_millis(10)).is_none());
+        assert!((p.counters.discarded - before).abs_diff(rate / 100) < 20);
+        assert_eq!((p.counters.discarded_late, p.counters.late_wakes), (c.discarded_late, 1));
+    }
 
     #[test]
     fn does_not_panic_on_bad_instant() {

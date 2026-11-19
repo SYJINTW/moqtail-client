@@ -115,10 +115,12 @@ impl PathData {
     ) -> Self {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
+        let mut pacing = Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now);
+        pacing.counters = prev.pacing.counters; // the connection's statistics count on across paths
         Self {
             remote,
             rtt: prev.rtt,
-            pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
+            pacing,
             sending_ecn: true,
             congestion,
             challenge: None,
@@ -146,12 +148,14 @@ impl PathData {
             .clone()
             .build(now, config.get_initial_mtu());
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        let counters = self.pacing.counters;
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
             self.current_mtu(),
             now,
         );
+        self.pacing.counters = counters;
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't

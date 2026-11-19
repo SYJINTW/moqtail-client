@@ -1240,7 +1240,10 @@ impl Connection {
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
                 }
-                Timer::Pacing => trace!("pacing timer expired"),
+                Timer::Pacing => {
+                    trace!("pacing timer expired");
+                    self.path.pacing.wait_over();
+                }
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1311,6 +1314,11 @@ impl Connection {
         let metrics = self.path.congestion.metrics();
         stats.path.delivery_rate = metrics.delivery_rate;
         stats.path.pacing_rate = metrics.pacing_rate;
+        let pacer = self.path.pacing.counters;
+        stats.path.pacer_discarded_bytes = pacer.discarded;
+        stats.path.pacer_discarded_late_bytes = pacer.discarded_late;
+        stats.path.pacer_late_wakes = pacer.late_wakes;
+        stats.path.pacer_late = pacer.late;
         stats.path.current_mtu = self.path.mtud.current_mtu();
         stats.path.packet_threshold = self.spaces[SpaceId::Data].packet_threshold;
 
