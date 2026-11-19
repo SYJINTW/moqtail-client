@@ -43,8 +43,9 @@ pub(super) struct Pacer {
 pub(super) struct PacerCounters {
     /// Bytes of send credit dropped because the bucket was full when it was refilled
     pub(super) discarded: u64,
-    /// The part of `discarded` dropped although pacing alone held the sender: its lateness beyond `MAX_CATCH_UP`. The rest of
-    /// `discarded`, less `given_up`, is time in which the congestion window blocked the sender or it had nothing to send.
+    /// The part of `discarded` dropped although pacing alone held the sender (or its socket was not writable): its lateness
+    /// beyond `MAX_CATCH_UP`. The rest of `discarded`, less `given_up`, is the gaps between two refills in which the
+    /// congestion window blocked the sender or it had nothing to send at some point, and a connection's first refill.
     pub(super) discarded_late: u64,
     /// The part of `discarded` that was kept for a late sender and given up unsent (`stop_catch_up`)
     pub(super) given_up: u64,
@@ -229,9 +230,9 @@ const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
 /// late must not cost rate, while a stalled process must not release a long burst into the path's queue. Sized from the
 /// relay's connection log (`output/checks/2026-11-20_pacer_credit`, 10 and 30 viewers at 120 Mbit/s): wakes from a pacing wait
 /// came 0.85-1.7 ms late on average and cost up to 29 of 120 Mbit/s; 5 ms is three times the largest mean and, at the rate,
-/// under the smallest queue in use (200 kB = 13 ms at 120 Mbit/s). `output/checks/2026-11-20_pacer_catch_up`: keeping it at
-/// late wakes alone left 17-20 Mbit/s dropped at the driver's other returns. Outside that range read
-/// `pacer_discarded_late_bytes`: the credit beyond this bound.
+/// under the smallest queue in use (200 kB = 13 ms at 120 Mbit/s). Range: tokens left at a yield, a bucket and 5 ms at the
+/// rate (123 kB at 120 Mbit/s) stay under that queue up to a pacing rate of about 200 Mbit/s; above it, on a smaller queue,
+/// or when `pacer_discarded_late_bytes` (the credit beyond this bound) is large, size it again.
 const MAX_CATCH_UP: Duration = Duration::from_millis(5);
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
@@ -258,11 +259,10 @@ mod tests {
     /// A wake from a pacing wait keeps the credit of its lateness up to MAX_CATCH_UP and sends it with the bucket; the credit
     /// beyond that is counted as dropped and late. A wake before the deadline changes nothing; a sender that comes back late
     /// from the driver's yield keeps that time too; a gap in which the window was closed keeps nothing and is not counted
-    /// late. The timer handled inside a
-    /// burst (the driver yields every 20 datagrams and then handles the expired pacing timer) loses nothing; credit still
-    /// carried when the window closes is given up and counted apart.
+    /// late. The timer handled inside a burst (the driver yields every 20 datagrams and then handles the expired pacing
+    /// timer) loses nothing; credit still carried when the window closes is given up and counted apart.
     #[test]
-    fn keeps_the_credit_of_a_late_wake() {
+    fn keeps_the_credit_while_pacing_alone_holds_the_sender() {
         let (rtt, mtu, rate) = (Duration::from_millis(80), 1200u16, 12_500_000u64); // 100 Mbit/s: bucket 20,000 B = 1.6 ms
         let window = window_for_rate(rate, rtt);
         let ms = Duration::from_millis;

@@ -148,7 +148,7 @@ pub struct PathStats {
     /// (the congestion window, nothing to send, or a return to the pacer later than it makes up for)
     pub pacer_discarded_bytes: u64,
     /// The part of `pacer_discarded_bytes` dropped although pacing alone held the sender (a late wake from a pacing wait, the
-    /// driver's yield): the lateness beyond what the pacer makes up for
+    /// driver's yield, a socket not writable): the lateness beyond what the pacer makes up for
     pub pacer_discarded_late_bytes: u64,
     /// The part of `pacer_discarded_bytes` the pacer kept for a late sender and gave up unsent: the congestion window blocked
     /// the sender or it had nothing to send
