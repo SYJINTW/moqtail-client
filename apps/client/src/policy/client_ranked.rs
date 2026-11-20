@@ -8,7 +8,7 @@
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
 //! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
-//! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `q_hat.csv`
+//! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `loop_ms.csv` (compute time of each tick: ranking, priorities, whole tick), `q_hat.csv`
 //!   to `--save-frame-dir`, and its `client.json` keys (delivery mode, known rate; the core writes the file)
 //! - an evicted track is unsubscribed and may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
@@ -260,6 +260,7 @@ pub struct ClientRanked {
   tracks_csv: moqtail::log::LogFile,
   q_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
   prio_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
+  loop_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
   whole: Option<WholeTile>,
   /// tile quality model of the `--catalog` folder: ranks with `--tile-model online`
   online: Option<Arc<TileModel>>,
@@ -345,6 +346,13 @@ impl ClientRanked {
       writeln!(f, "t_s,track,priority")?;
       Some(f)
     };
+    let loop_csv = if cfg.guard {
+      None
+    } else {
+      let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/loop_ms.csv"))?);
+      writeln!(f, "t_s,rank_ms,priority_ms,total_ms")?;
+      Some(f)
+    };
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
     let groups = cat.groups.len();
     Ok(Self {
@@ -356,6 +364,7 @@ impl ClientRanked {
       tracks_csv,
       q_csv,
       prio_csv,
+      loop_csv,
       whole,
       online,
       quality,
@@ -425,6 +434,7 @@ impl DeliveryPolicy for ClientRanked {
   }
 
   async fn tick(&mut self, ctx: &mut Ctx) -> Result<Flow> {
+    let started = std::time::Instant::now();
     let cfg = &self.cfg;
     let cat = self.cat.clone();
     let n = cat.track_names.len();
@@ -471,6 +481,7 @@ impl DeliveryPolicy for ClientRanked {
       }
       _ => None,
     };
+    let rank_ms = started.elapsed().as_secs_f64() * 1e3;
     let dprio: Option<Vec<Option<u8>>> = match &plan {
       Some(p) if cfg.delivery != Delivery::Rank => {
         let track: Vec<usize> = (0..cat.groups.len()).map(|g| g * cat.n_layers + self.chosen[g].unwrap_or(p.dir[g])).collect();
@@ -494,6 +505,7 @@ impl DeliveryPolicy for ClientRanked {
       }
       _ => None,
     };
+    let priority_ms = started.elapsed().as_secs_f64() * 1e3 - rank_ms;
     while let Ok((i, req, prio, reply)) = self.reply_rx.try_recv() {
       let (alias, mut rs) = reply?;
       writeln!(self.tracks_csv, "{},{},{},{}", i, cat.track_names[i], alias, self.size[i])?;
@@ -632,6 +644,9 @@ impl DeliveryPolicy for ClientRanked {
       }
     }
     self.tracks_csv.flush()?;
+    if let Some(w) = &mut self.loop_csv {
+      writeln!(w, "{:.6},{:.4},{:.4},{:.4}", t_tick, rank_ms, priority_ms, started.elapsed().as_secs_f64() * 1e3)?;
+    }
     if cfg.guard {
       let all = (0..n).all(|i| self.subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= self.size[i]));
       if all {
@@ -644,7 +659,7 @@ impl DeliveryPolicy for ClientRanked {
   }
 
   fn finish(&mut self) -> Result<()> {
-    for w in [&mut self.q_csv, &mut self.prio_csv].into_iter().flatten() {
+    for w in [&mut self.q_csv, &mut self.prio_csv, &mut self.loop_csv].into_iter().flatten() {
       w.flush()?;
     }
     info!("[client-ranked] {} priority updates", self.updates);
