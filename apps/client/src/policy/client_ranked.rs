@@ -13,10 +13,12 @@
 //! - an evicted track is unsubscribed and may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
 use crate::arrivals::Units;
-use crate::cli::{Delivery, TileModelSource};
+use crate::cli::TileModelSource;
 use crate::client_core::{Ctx, Decoder, DeliveryPolicy, Flow};
 use crate::buffer::QualityScore;
 use crate::tile_model::{Plan, TileModel, VisibilityDistance, tile_boxes, tiles_in_view};
+use gsmoq_rank::delivery::{Catalog, Delivery, delivery_priorities, priority};
+use gsmoq_rank::requests::{Action, Ranking, Requests};
 use crate::whole_tile::WholeTile;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
@@ -70,122 +72,9 @@ struct Priorities {
   q: Vec<Vec<f64>>,
 }
 
-#[derive(Deserialize, Clone)]
-struct Group {
-  centroid: [f64; 3],
-}
-
-#[derive(Deserialize, Clone)]
-struct Catalog {
-  track_names: Vec<String>,
-  groups: Vec<Group>,
-  n_layers: usize,
-  row_bytes: u64,
-  header_bytes: Vec<u64>,
-  index_offsets: Vec<u64>,
-  #[serde(default)]
-  gaussians_per_object: u64,
-  /// Per track: the weight of each object and of the whole track
-  #[serde(default)]
-  object_weight: Vec<Vec<f64>>,
-  #[serde(default)]
-  track_weight: Vec<f64>,
-  /// SPZ-coded dataset: bytes per track, and per track the cumulative bytes at the end of each object. Empty = raw rows.
-  #[serde(default)]
-  coded_bytes: Vec<u64>,
-  #[serde(default)]
-  object_end_bytes: Vec<Vec<u64>>,
-}
-
-impl Catalog {
-  /// Total bytes of track i on the wire.
-  fn track_bytes(&self, i: usize) -> u64 {
-    match self.coded_bytes.get(i) {
-      Some(&b) => b,
-      None => self.header_bytes[i] + (self.index_offsets[i + 1] - self.index_offsets[i]) * self.row_bytes,
-    }
-  }
-
-  /// Gaussians in object `obj` of track i, whose payload is `len` bytes.
-  fn rows_in_object(&self, i: usize, obj: u64, len: u64) -> u64 {
-    if self.coded_bytes.get(i).is_some() {
-      let total = self.index_offsets[i + 1] - self.index_offsets[i];
-      self.gaussians_per_object.min(total.saturating_sub(obj * self.gaussians_per_object))
-    } else {
-      let header = if obj == 0 { self.header_bytes[i] } else { 0 };
-      len.saturating_sub(header) / self.row_bytes
-    }
-  }
-
-  /// Gaussians of track i received completely after `got` bytes.
-  fn rows_received(&self, i: usize, got: u64) -> u64 {
-    match self.object_end_bytes.get(i) {
-      Some(ends) => (ends.partition_point(|&e| e <= got) as u64 * self.gaussians_per_object)
-        .min(self.index_offsets[i + 1] - self.index_offsets[i]), // the last object is short
-      None => got.saturating_sub(self.header_bytes[i]) / self.row_bytes,
-    }
-  }
-}
-
-/// MoQ priority per track for --delivery (None = not requested now). `track[g]` = the track taken for tile g,
-/// `got[i]` = bytes received on track i, `asked[i]` = SUBSCRIBE sent.
-/// `in_view[g]` (tile g in view; `--delivery weight`, which has no q̂ to hold out-of-view tiles back): out-of-view tiles go last.
-fn delivery_priorities(
-  mode: Delivery, window: usize, q: &[f64], cat: &Catalog, size: &[u64], track: &[usize], got: &[u64], asked: &[bool], in_view: &[bool],
-) -> Vec<Option<u8>> {
-  let n = cat.track_names.len();
-  let mut out = vec![None; n];
-  let open: Vec<usize> = track.iter().copied().filter(|&i| got[i] < size[i]).collect();
-  let rank_to_prio = |vals: Vec<(usize, f64)>, out: &mut Vec<Option<u8>>| {
-    let mut v = vals;
-    let last = |i: usize| mode == Delivery::Weight && !in_view.get(i / cat.n_layers).copied().unwrap_or(true);
-    v.sort_by(|a, b| last(a.0).cmp(&last(b.0)).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
-    let m = v.len().max(2) - 1;
-    for (r, (i, _)) in v.into_iter().enumerate() {
-      out[i] = Some((255.0 * r as f64 / m as f64).round() as u8);
-    }
-  };
-  match mode {
-    Delivery::Share | Delivery::Weight => {
-      let vals = open
-        .iter()
-        .map(|&i| {
-          let g = i / cat.n_layers;
-          let rows = cat.rows_received(i, got[i]);
-          let ow = &cat.object_weight[i];
-          let w = ow[((rows / cat.gaussians_per_object.max(1)) as usize).min(ow.len() - 1)];
-          (i, if mode == Delivery::Share { q[g] * w / cat.track_weight[i].max(1e-30) } else { w })
-        })
-        .collect();
-      rank_to_prio(vals, &mut out);
-    }
-    Delivery::Window => {
-      let busy = open.iter().filter(|&&i| asked[i]).count();
-      let mut cand: Vec<(usize, f64)> =
-        open.iter().filter(|&&i| !asked[i]).map(|&i| (i, q[i / cat.n_layers] / size[i] as f64)).collect();
-      cand.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-      for &i in open.iter().filter(|&&i| asked[i]) {
-        out[i] = Some(128);
-      }
-      for (i, _) in cand.into_iter().take(window.saturating_sub(busy)) {
-        out[i] = Some(128);
-      }
-    }
-    Delivery::Rank | Delivery::Whole => unreachable!("{mode:?} has no per-track delivery priorities"),
-  }
-  out
-}
-
-/// Paper Eq. 1, mapped to a MoQ subscriber priority. c2w is the trace row (NeRF: camera looks along −z).
-fn priority(c2w: &[[f32; 4]; 4], centroid: &[f64; 3], w_d: f64, w_a: f64, d_max: f64) -> u8 {
-  let pos = [c2w[0][3] as f64, c2w[1][3] as f64, c2w[2][3] as f64];
-  let fwd = [-c2w[0][2] as f64, -c2w[1][2] as f64, -c2w[2][2] as f64];
-  let v = [centroid[0] - pos[0], centroid[1] - pos[1], centroid[2] - pos[2]];
-  let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-  let fn_ = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
-  let cos = if d < 1e-9 { 1.0 } else { (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]) / (d * fn_) };
-  let dp = w_d * (1.0 - d.min(d_max) / d_max).max(0.0) + w_a * cos.max(0.0);
-  (255.0 * (1.0 - dp / (w_d + w_a))).round().clamp(0.0, 255.0) as u8
+/// Bytes received per track (0 for one not subscribed).
+fn received(subs: &[Option<Sub>], got_now: &HashMap<u64, u64>) -> Vec<u64> {
+  subs.iter().map(|s| s.as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect()
 }
 
 struct TrackDecoder {
@@ -209,9 +98,9 @@ impl Decoder for TrackDecoder {
   }
 }
 
-/// A subscribed track: request id, alias, priority in force, REQUEST_UPDATE sender (a task per subscription owns its
-/// request stream).
-type Sub = (u64, u64, u8, mpsc::UnboundedSender<RequestUpdate>);
+/// A subscribed track: request id, alias, REQUEST_UPDATE sender (a task per subscription owns its request stream; the priority
+/// in force is `Requests`').
+type Sub = (u64, u64, mpsc::UnboundedSender<RequestUpdate>);
 /// SUBSCRIBE_OK replies arrive from per-subscription tasks: under a cap they queue behind data at the relay, so the loop
 /// must not wait.
 type SubReply = (usize, u64, u8, Result<(u64, ControlStreamHandler)>);
@@ -272,10 +161,8 @@ pub struct ClientRanked {
   view_boxes: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)>,
   pri: Option<Priorities>,
   subs: Vec<Option<Sub>>,
-  /// SUBSCRIBE sent
-  asked: Vec<bool>,
-  /// layer taken per tile, fixed once subscribed
-  chosen: Vec<Option<usize>>,
+  /// which tracks to SUBSCRIBE and REQUEST_UPDATE each tick (`libs/gsmoq-rank`)
+  requests: Requests,
   reply_tx: mpsc::UnboundedSender<SubReply>,
   reply_rx: mpsc::UnboundedReceiver<SubReply>,
   next_req: Arc<AtomicU64>,
@@ -287,7 +174,7 @@ impl ClientRanked {
   pub fn new(cfg: ClientRankedConfig, cat_json: &serde_json::Value, out_dir: &str) -> Result<Self> {
     let cat: Catalog = serde_json::from_value(cat_json.clone())?;
     let n = cat.track_names.len();
-    let size = (0..n).map(|i| cat.track_bytes(i)).collect();
+    let size = cat.sizes();
     let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height))?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
     let (spec, _) = tile_quality_files(None, &cfg.catalog);
@@ -354,7 +241,7 @@ impl ClientRanked {
       Some(f)
     };
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
-    let groups = cat.groups.len();
+    let requests = Requests::new(cat.groups.len(), n, cat.n_layers);
     Ok(Self {
       cfg,
       cat: Arc::new(cat),
@@ -372,8 +259,7 @@ impl ClientRanked {
       view_boxes,
       pri,
       subs: (0..n).map(|_| None).collect(),
-      asked: vec![false; n],
-      chosen: vec![None; groups],
+      requests,
       reply_tx,
       reply_rx,
       next_req: Arc::new(AtomicU64::new(1)),
@@ -425,8 +311,7 @@ impl DeliveryPolicy for ClientRanked {
   fn evicted(&mut self, tracks: &[usize]) {
     for &i in tracks {
       self.subs[i] = None;
-      self.asked[i] = false;
-      self.chosen[i / self.cat.n_layers] = None;
+      self.requests.evicted(i);
       if let Some(w) = &mut self.whole {
         w.evicted(i);
       }
@@ -484,12 +369,13 @@ impl DeliveryPolicy for ClientRanked {
     let rank_ms = started.elapsed().as_secs_f64() * 1e3;
     let dprio: Option<Vec<Option<u8>>> = match &plan {
       Some(p) if cfg.delivery != Delivery::Rank => {
-        let track: Vec<usize> = (0..cat.groups.len()).map(|g| g * cat.n_layers + self.chosen[g].unwrap_or(p.dir[g])).collect();
-        let got_i: Vec<u64> = (0..n).map(|i| self.subs[i].as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect();
+        let track = self.requests.tracks(&p.dir);
+        // priorities rank with what was known before this tick's SUBSCRIBE_OKs
+        let got_before_ok = received(&self.subs, &got_now);
         Some(match (&mut self.whole, &ctx.trace) {
           (Some(w), Some(t)) => {
             let rate = Some(ctx.link_rate.bytes_per_s()).filter(|&r| r > 0.0).unwrap_or_else(initial_rate);
-            w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_i, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64(), rate)
+            w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_before_ok, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64(), rate)
           }
           _ => {
             let in_view = match (&self.view_boxes, pose_now) {
@@ -499,7 +385,7 @@ impl DeliveryPolicy for ClientRanked {
               }
               _ => vec![],
             };
-            delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_i, &self.asked, &in_view)
+            delivery_priorities(cfg.delivery, cfg.window, &p.q, &cat, &self.size, &track, &got_before_ok, self.requests.asked(), &in_view)
           }
         })
       }
@@ -523,62 +409,38 @@ impl DeliveryPolicy for ClientRanked {
         }
         rs.reset_and_stop(StreamResetCode::Cancelled.to_u64()); // sender dropped (evicted, or the run ended): UNSUBSCRIBE
       });
-      self.subs[i] = Some((req, alias, prio, utx)); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
+      self.subs[i] = Some((req, alias, utx));
+      self.requests.subscribed(i, prio); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
     }
     // limit on tracks subscribed and not complete: --max-subscribed, ramped up from --ramp-start by --ramp-step per tick
     let mut cap = if cfg.max_subscribed == 0 { n } else { cfg.max_subscribed };
     if cfg.ramp_step > 0 {
       cap = cap.min(cfg.ramp_start.saturating_add(cfg.ramp_step.saturating_mul(ticks - 1)));
     }
-    let mut slots = if cap >= n {
-      usize::MAX
-    } else {
-      let open = (0..n)
-        .filter(|&i| self.asked[i] && !self.subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= self.size[i]))
-        .count();
-      cap.saturating_sub(open)
-    };
     let evictable = if ctx.buffer.is_some() { self.evictable() } else { vec![] };
-    let mut order: Vec<usize> = (0..n).collect();
-    if let Some(p) = &plan {
-      order.sort_by_key(|&i| p.prio[i / cat.n_layers]); // most urgent SUBSCRIBE first
-    }
-    for i in order {
-      let (g, l) = (i / cat.n_layers, i % cat.n_layers);
-      if let Some(p) = &plan {
-        if *self.chosen[g].get_or_insert(p.dir[g]) != l {
-          continue;
+    let ranking = plan.as_ref().map(|p| Ranking { prio: &p.prio, dir: &p.dir, delivery: dprio.as_deref() });
+    // MoQSplat Eq. 1 (no tile ranking): needs the trace pose
+    let eq1 = |g: usize| match pose_now {
+      Some(pose) => priority(&pose, &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
+      None => 128,
+    };
+    let buffer = ctx.buffer.as_ref();
+    // the request decisions see the tracks this tick's SUBSCRIBE_OKs subscribed
+    let got = received(&self.subs, &got_now);
+    // the buffer books a track it admits before the next one is looked at
+    let admit = |i: usize| match buffer {
+      Some(b) => {
+        let mut b = b.lock().unwrap();
+        b.admit(i, &evictable) && {
+          b.on_subscribe(i);
+          true
         }
       }
-      let prio = match (&plan, &ctx.trace) {
-        (Some(_), _) if dprio.is_some() => match dprio.as_ref().unwrap()[i] {
-          Some(p) => p,
-          None if self.subs[i].is_none() && !self.asked[i] => {
-            self.chosen[g] = None; // not requested yet: the direction is picked when it is
-            continue;
-          }
-          None => 255, // complete
-        },
-        (Some(p), _) => p.prio[g],
-        (None, Some(_)) => priority(pose_now.as_ref().unwrap(), &cat.groups[g].centroid, cfg.w_d, cfg.w_a, cfg.d_max),
-        (None, None) => 128,
-      };
-      match &mut self.subs[i] {
-        None if self.asked[i] => {} // waiting for SUBSCRIBE_OK
-        None if slots == 0 => {
-          self.chosen[g] = None; // over the limit: the direction is picked when it goes out
-        }
-        None if ctx.buffer.as_ref().is_some_and(|b| !b.lock().unwrap().admit(i, &evictable)) => {
-          self.chosen[g] = None; // buffer full and this track would be the next victim
-        }
-        None => {
-          if let Some(b) = &ctx.buffer {
-            b.lock().unwrap().on_subscribe(i);
-          }
-          if slots != usize::MAX {
-            slots -= 1; // slots > 0 here
-          }
-          self.asked[i] = true;
+      None => true,
+    };
+    for action in self.requests.tick(ranking.as_ref(), eq1, &self.size, &got, cap, admit) {
+      match action {
+        Action::Subscribe { track: i, prio } => {
           if let Some(w) = &mut self.prio_csv {
             writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
           }
@@ -627,18 +489,18 @@ impl DeliveryPolicy for ClientRanked {
             let _ = stx.send((i, req, prio, reply));
           });
         }
-        Some((req, alias, old, utx)) => {
-          // changed priority on a track still downloading: REQUEST_UPDATE
-          if got_now.get(&*alias).copied().unwrap_or(0) < self.size[i] {
-            if prio != *old {
-              let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
-              let _ = utx.send(up);
-              *old = prio;
-              self.updates += 1;
-            }
-            if let Some(w) = &mut self.prio_csv {
-              writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], *old)?;
-            }
+        Action::Update { track: i, prio } => {
+          let (req, _, utx) = self.subs[i].as_ref().expect("an update is for a subscribed track");
+          let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
+          let _ = utx.send(up);
+          self.updates += 1;
+          if let Some(w) = &mut self.prio_csv {
+            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
+          }
+        }
+        Action::Keep { track: i, prio } => {
+          if let Some(w) = &mut self.prio_csv {
+            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
           }
         }
       }
@@ -670,8 +532,7 @@ impl DeliveryPolicy for ClientRanked {
 
 #[cfg(test)]
 mod tests {
-  use super::{delivery_priorities, ensure_same_tile_boxes, priority, same_folder, Catalog};
-  use crate::cli::Delivery;
+  use super::{ensure_same_tile_boxes, same_folder};
 
   #[test]
   fn tile_boxes_compared_exactly() {
@@ -682,73 +543,6 @@ mod tests {
     assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001)).is_err());
     let d = std::env::temp_dir();
     assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
-  }
-
-  /// Tile 0 weighs 1.0 and is out of view, tile 1 weighs 0.1 and is in view: `--delivery weight` asks for tile 1 first
-  /// (without the view gate tile 0 goes first); `--delivery share` does not look at the view.
-  #[test]
-  fn weight_delivery_puts_tiles_out_of_view_last() {
-    let cat: Catalog = serde_json::from_str(
-      r#"{"track_names":["a","b"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[0,0],"index_offsets":[0,10,20],
-          "gaussians_per_object":10,"object_weight":[[1.0],[0.1]],"track_weight":[1.0,0.1]}"#,
-    )
-    .unwrap();
-    let prio = |mode, in_view: &[bool]| delivery_priorities(mode, 0, &[1.0, 1.0], &cat, &[100, 100], &[0, 1], &[0, 0], &[false; 2], in_view);
-    assert_eq!(prio(Delivery::Weight, &[false, true]), vec![Some(255), Some(0)]);
-    assert_eq!(prio(Delivery::Weight, &[true, true]), vec![Some(0), Some(255)]);
-    assert_eq!(prio(Delivery::Share, &[false, true]), vec![Some(0), Some(255)]);
-  }
-
-  #[test]
-  fn coded_track_progress_counts_whole_objects() {
-    let cat: Catalog = serde_json::from_str(
-      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,2500],
-          "gaussians_per_object":1024,"coded_bytes":[70],"object_end_bytes":[[30,60,70]]}"#,
-    )
-    .unwrap();
-    assert_eq!(cat.track_bytes(0), 70);
-    assert_eq!(cat.rows_received(0, 29), 0);
-    assert_eq!(cat.rows_received(0, 30), 1024);
-    assert_eq!(cat.rows_received(0, 69), 2048);
-    assert_eq!(cat.rows_received(0, 70), 2500); // all three objects, the last one short
-  }
-
-  #[test]
-  fn raw_track_progress_is_rows() {
-    let cat: Catalog = serde_json::from_str(
-      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,10]}"#,
-    )
-    .unwrap();
-    assert_eq!(cat.track_bytes(0), 100 + 10 * 236);
-    assert_eq!(cat.rows_received(0, 100 + 3 * 236 + 5), 3);
-  }
-
-  #[test]
-  fn rows_logged_per_object() {
-    let raw: Catalog = serde_json::from_str(
-      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,10]}"#,
-    )
-    .unwrap();
-    assert_eq!(raw.rows_in_object(0, 0, 100 + 4 * 236), 4); // first object carries the PLY header
-    assert_eq!(raw.rows_in_object(0, 1, 6 * 236), 6);
-    let coded: Catalog = serde_json::from_str(
-      r#"{"track_names":["t"],"groups":[],"n_layers":1,"row_bytes":236,"header_bytes":[100],"index_offsets":[0,2500],
-          "gaussians_per_object":1024,"coded_bytes":[70],"object_end_bytes":[[30,60,70]]}"#,
-    )
-    .unwrap();
-    assert_eq!(coded.rows_in_object(0, 0, 30), 1024);
-    assert_eq!(coded.rows_in_object(0, 2, 10), 2500 - 2048); // last object holds the remainder
-  }
-
-  // camera at origin looking along −z (identity c2w)
-  const EYE: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
-
-  #[test]
-  fn eq1_extremes() {
-    assert_eq!(priority(&EYE, &[0.0, 0.0, -1e-6], 0.5, 0.5, 50.0), 0); // on top of it, dead ahead
-    assert_eq!(priority(&EYE, &[0.0, 0.0, 100.0], 0.5, 0.5, 50.0), 255); // far and behind
-    assert_eq!(priority(&EYE, &[0.0, 0.0, -50.0], 0.5, 0.5, 50.0), 128); // at D_max ahead: ΔP = 0.5
-    assert_eq!(priority(&EYE, &[25.0, 0.0, 0.0], 0.5, 0.5, 50.0), 191); // half D_max, 90° off: ΔP = 0.25
   }
 }
 

@@ -95,20 +95,6 @@ pub enum RequestPolicyKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
-pub enum Delivery {
-  /// Every tile subscribed at once, priority = rank of the tile quality
-  Rank,
-  /// Every tile subscribed, priority = rank of tile quality x (next object's weight / tile weight)
-  Share,
-  /// Every tile subscribed, priority = rank of the next object's weight (no tile quality model); tiles out of view last
-  Weight,
-  /// --tiles-in-flight tiles at equal priority, each sent to the end; a freed slot takes the best quality per byte
-  Window,
-  /// LTS-like: whole tiles in view, by rank, as many as one 500 ms window's budget holds at the relay's QUIC rate toward the client
-  Whole,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum TileModelSource {
   /// Tile quality, priorities and orders from the --priorities file
   File,
@@ -335,7 +321,7 @@ pub struct Cli {
 
     /// client-ranked with --priorities or --tile-model online: how tiles are requested
     #[arg(long, value_enum, default_value = "rank")]
-    pub delivery: Delivery,
+    pub delivery: gsmoq_rank::delivery::Delivery,
 
     /// client-ranked, --delivery window: tiles in flight (VCUTS T)
     #[arg(long, default_value_t = 4)]

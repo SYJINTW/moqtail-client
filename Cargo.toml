@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/relay", "apps/client", "apps/origin-edge", "libs/moqtail-rs", "libs/spz-sys"]
+members = ["apps/relay", "apps/client", "apps/origin-edge", "libs/moqtail-rs", "libs/spz-sys", "libs/gsmoq-rank", "libs/gsmoq-rank-wasm"]
 resolver = "2"
 exclude = ["vendor"]
 

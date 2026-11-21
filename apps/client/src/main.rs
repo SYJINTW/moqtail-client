@@ -35,11 +35,10 @@ mod buffer;
 mod arrivals;
 mod client_core;
 mod policy;
-mod tile_model;
 mod estimates;
-mod whole_tile;
 
 use clap::Parser;
+use gsmoq_rank::{tile_model, whole_tile};
 use cli::{Cli, Command};
 use connection::MoqConnection;
 use tracing::info;

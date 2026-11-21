@@ -129,16 +129,16 @@ struct Spec {
   height: u32,
 }
 
-/// The trace as the Python side reads it (float64).
+/// The trace as the Python side reads it (float64). The browser has no trace: `camera_angle_x` only, no frames (`plan_at`).
 #[derive(Deserialize)]
-struct Trace {
-  camera_angle_x: f64,
-  frames: Vec<TraceFrame>,
+pub struct Trace {
+  pub camera_angle_x: f64,
+  pub frames: Vec<TraceFrame>,
 }
 
 #[derive(Deserialize)]
-struct TraceFrame {
-  transform_matrix: [[f64; 4]; 4],
+pub struct TraceFrame {
+  pub transform_matrix: [[f64; 4]; 4],
 }
 
 /// Camera as edge/scheduler.py Scene.camera builds it (float32 world-view transform, row-vector convention:
@@ -268,6 +268,37 @@ pub struct TileModel {
   axes: Vec<[f64; 3]>,
 }
 
+/// How the client buffer's quality policy scores a track (`--buffer-quality-score`): q̂ of its tile as the maximum or the
+/// mean over the five poses (the current and four predicted), times the share of the track's energy the client holds or not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum QualityScore {
+  /// max over the poses
+  #[cfg_attr(feature = "clap", value(name = "max"))]
+  Max,
+  /// mean over the poses
+  #[cfg_attr(feature = "clap", value(name = "mean"))]
+  Mean,
+  /// max over the poses x E_held / E
+  #[cfg_attr(feature = "clap", value(name = "max-held"))]
+  MaxHeld,
+  /// mean over the poses x E_held / E
+  #[cfg_attr(feature = "clap", value(name = "mean-held"))]
+  MeanHeld,
+}
+
+impl QualityScore {
+  /// q̂ over the poses as their mean (else their maximum).
+  pub fn is_mean(self) -> bool {
+    matches!(self, QualityScore::Mean | QualityScore::MeanHeld)
+  }
+
+  /// Times the share of the track's energy held.
+  pub fn held(self) -> bool {
+    matches!(self, QualityScore::MaxHeld | QualityScore::MeanHeld)
+  }
+}
+
 /// q̂_k, MoQ priority from its rank and the order to take, per tile, for one pose.
 pub struct Plan {
   pub q: Vec<f64>,
@@ -276,17 +307,28 @@ pub struct Plan {
 }
 
 impl TileModel {
-  /// spec: `<dataset>/tile_model_online.json`; cat: the dataset's catalog.json, parsed; trace: the camera path.
+  /// Reads the files and builds the model with `new`. spec: `<dataset>/tile_model_online.json`; cat: the dataset's catalog.json,
+  /// parsed; trace: the camera path.
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn load(spec_path: &str, cat: &serde_json::Value, trace_path: &str) -> Result<Self> {
     let raw: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
       std::fs::File::open(spec_path).with_context(|| format!("{spec_path} (GS-MOQT data/export_tile_model.py)"))?,
     ))?;
+    let model_txt = raw["model_txt"].as_str().context("tile model spec model_txt")?;
+    let model_txt = std::fs::read_to_string(model_txt).with_context(|| model_txt.to_string())?;
+    let trace: Trace = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(trace_path)?))?;
+    Self::new(raw, &model_txt, cat, trace).with_context(|| spec_path.to_string())
+  }
+
+  /// spec: `<dataset>/tile_model_online.json`, parsed; model_txt: the LightGBM text file its `model_txt` names; cat: the dataset's
+  /// catalog.json, parsed.
+  pub fn new(raw: serde_json::Value, model_txt: &str, cat: &serde_json::Value, trace: Trace) -> Result<Self> {
     let stat: HashMap<String, Vec<f64>> = serde_json::from_value(raw["static"].clone())?;
     let spec: Spec = serde_json::from_value(raw)?;
     if spec.kind != "client" {
-      bail!("{spec_path}: tile model kind {} (only the scale-free client model)", spec.kind);
+      bail!("tile model kind {} (only the scale-free client model)", spec.kind);
     }
-    let gbdt = Gbdt::parse(&std::fs::read_to_string(&spec.model_txt).with_context(|| spec.model_txt.clone())?)?;
+    let gbdt = Gbdt::parse(model_txt)?;
     if gbdt.n_features != spec.cols.len() {
       bail!("{}: {} model inputs, spec lists {}", spec.model_txt, gbdt.n_features, spec.cols.len());
     }
@@ -314,7 +356,7 @@ impl TileModel {
     }
     for j in 0..3 {
       if !stat.contains_key(&format!("scale_{j}_mean")) {
-        bail!("{spec_path}: static column scale_{j}_mean missing (f_s{j})");
+        bail!("static column scale_{j}_mean missing (f_s{j})");
       }
     }
     for c in &spec.cols {
@@ -324,7 +366,6 @@ impl TileModel {
         bail!("tile model input {c}: neither computed nor in the spec's static columns");
       }
     }
-    let trace: Trace = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(trace_path)?))?;
     Ok(TileModel { spec, stat, gbdt, mn, mx, centre, trace, centroid, track_weight, n_layers, axes })
   }
 
@@ -340,7 +381,7 @@ impl TileModel {
 
   /// q̂ per tile over the poses, their mean or their largest as `score` says (the buffer's valuation of a tile). `view_test` false:
   /// q̂ of every tile with weight > 0, as the model predicts it at that pose, not 0 outside the view (`q_client`).
-  pub fn quality(&self, poses: &[predictors::viewport::C2w], score: crate::buffer::QualityScore, view_test: bool) -> Vec<f64> {
+  pub fn quality(&self, poses: &[predictors::viewport::C2w], score: QualityScore, view_test: bool) -> Vec<f64> {
     let per_pose: Vec<Vec<f64>> = poses.iter().map(|p| self.plan_with(&p.map(|r| r.map(|v| v as f64)), view_test).q).collect();
     over_poses(&per_pose, self.n_tiles(), score.is_mean())
   }
@@ -529,16 +570,17 @@ fn round_half_even(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-  use super::{Gbdt, TileModel, VisibilityDistance, round_half_even};
+  use super::{Gbdt, QualityScore, TileModel, VisibilityDistance, round_half_even};
   use std::io::Write;
 
   /// Dump every trace frame's plan in the q_hat.csv format, to compare with the Python q̂:
-  /// TILE_MODEL_DUMP=<spec>,<catalog>,<trace>,<out.csv> cargo test -p client dump_plans -- --ignored
+  /// TILE_MODEL_DUMP=<spec>,<catalog>,<trace>,<out.csv> cargo test -p gsmoq-rank dump_plans -- --ignored
   #[test]
   #[ignore]
   fn dump_plans() {
     let a: Vec<String> = std::env::var("TILE_MODEL_DUMP").unwrap().split(',').map(String::from).collect();
-    let m = TileModel::load(&a[0], &crate::client_core::read_json(&a[1]).unwrap(), &a[2]).unwrap();
+    let cat: serde_json::Value = serde_json::from_reader(std::fs::File::open(&a[1]).unwrap()).unwrap();
+    let m = TileModel::load(&a[0], &cat, &a[2]).unwrap();
     let mut w = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
     writeln!(w, "t_s,frame,tile,q_hat,prio,dir").unwrap();
     for f in 0..m.trace.frames.len() {
@@ -641,7 +683,7 @@ mod tests {
     let m = two_tile_model();
     // relies on f_ld being exactly 0 at the stump's split for the in-view tile alone (view_test true: it is the median)
     let pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let score = crate::buffer::QualityScore::Max;
+    let score = QualityScore::Max;
     assert_eq!(m.plan_at(&m.trace.frames[0].transform_matrix).q[1], 0.0); // request priorities: out of view is 0
     let on = m.quality(&[pose], score, true);
     assert_eq!(on[1], 0.0);

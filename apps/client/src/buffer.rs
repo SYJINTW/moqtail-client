@@ -72,34 +72,7 @@ pub enum Policy {
   NoEviction,
 }
 
-/// How `Policy::Quality` and `VisibilityQuality` score a track (`--buffer-quality-score`): q̂ of its tile as the maximum or the
-/// mean over the five poses (the current and four predicted), times the share of the track's energy the client holds or not.
-#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
-pub enum QualityScore {
-  /// max over the poses
-  #[value(name = "max")]
-  Max,
-  /// mean over the poses
-  #[value(name = "mean")]
-  Mean,
-  /// max over the poses x E_held / E
-  #[value(name = "max-held")]
-  MaxHeld,
-  /// mean over the poses x E_held / E
-  #[value(name = "mean-held")]
-  MeanHeld,
-}
-
-impl QualityScore {
-  /// q̂ over the poses as their mean (else their maximum).
-  pub fn is_mean(self) -> bool {
-    matches!(self, QualityScore::Mean | QualityScore::MeanHeld)
-  }
-
-  fn held(self) -> bool {
-    matches!(self, QualityScore::MaxHeld | QualityScore::MeanHeld)
-  }
-}
+pub use gsmoq_rank::tile_model::QualityScore; // `--buffer-quality-score`; the tile quality model scores over the poses with it
 
 impl Policy {
   /// Needs the tile quality model's q̂ of the next horizon (`tick`'s `q_future`).

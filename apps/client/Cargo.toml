@@ -38,6 +38,7 @@ uuid = { version = "1", features = ["v4"] }
 
 spatial-math = { path = "../../libs/spatial-math" }
 predictors = { path = "../../libs/predictors" }
+gsmoq-rank = { path = "../../libs/gsmoq-rank", features = ["clap"] }
 lmg-format = { path = "../../libs/lmg-format" }
 
 [build-dependencies]
