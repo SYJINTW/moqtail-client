@@ -15,18 +15,21 @@
  */
 import { BaseByteBuffer, ByteBuffer, FrozenByteBuffer } from '../common/byte_buffer'
 import { Tuple } from '../common/tuple'
-import { ControlMessageType, NamespaceSubscribeOptions } from './constant'
+import { ControlMessageType } from './constant'
 import { LengthExceedsMaxError } from '../error/error'
-import { MessageParameter, MessageParameters } from '../parameter/message_parameter'
+import {
+  MessageParameter,
+  MessageParameters,
+  deserializeMessageParameterKvps,
+  serializeMessageParameterKvps,
+} from '../parameter/message_parameter'
 import { AuthorizationToken } from '../parameter/common/authorization_token'
 import { Forward } from '../parameter/message/forward'
-import { deserializeKvpList, serializeKvpList } from '../common/pair'
 
 export class SubscribeNamespace {
   constructor(
     public readonly requestId: bigint,
     public readonly trackNamespacePrefix: Tuple,
-    public readonly subscribeOptions: NamespaceSubscribeOptions,
     public readonly parameters: MessageParameter[],
   ) {}
 
@@ -40,9 +43,8 @@ export class SubscribeNamespace {
     const payload = new ByteBuffer()
     payload.putVI(this.requestId)
     payload.putTuple(this.trackNamespacePrefix)
-    payload.putVI(this.subscribeOptions)
     payload.putVI(this.parameters.length)
-    payload.putBytes(serializeKvpList(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
+    payload.putBytes(serializeMessageParameterKvps(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
     const payloadBytes = payload.toUint8Array()
     if (payloadBytes.length > 0xffff) {
       throw new LengthExceedsMaxError('SubscribeNamespace::serialize(payloadBytes.length)', 0xffff, payloadBytes.length)
@@ -55,11 +57,10 @@ export class SubscribeNamespace {
   static parsePayload(buf: BaseByteBuffer): SubscribeNamespace {
     const requestId = buf.getVI()
     const trackNamespacePrefix = buf.getTuple()
-    const subscribeOptions = Number(buf.getVI()) as NamespaceSubscribeOptions
     const paramCount = buf.getNumberVI()
-    const rawParams = deserializeKvpList(buf, paramCount)
+    const rawParams = deserializeMessageParameterKvps(buf, paramCount)
     const parameters = MessageParameters.fromKeyValuePairs(rawParams)
-    return new SubscribeNamespace(requestId, trackNamespacePrefix, subscribeOptions, parameters)
+    return new SubscribeNamespace(requestId, trackNamespacePrefix, parameters)
   }
 }
 
@@ -74,7 +75,7 @@ if (import.meta.vitest) {
       const requestId = 241421n
       const trackNamespacePrefix = Tuple.fromUtf8Path('pre/fix/me')
       const parameters = getTestParameters()
-      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, NamespaceSubscribeOptions.Both, parameters)
+      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, parameters)
       const frozen = msg.serialize()
       const msgType = frozen.getVI()
       expect(msgType).toBe(BigInt(ControlMessageType.SubscribeNamespace))
@@ -83,7 +84,6 @@ if (import.meta.vitest) {
       const deserialized = SubscribeNamespace.parsePayload(frozen)
       expect(deserialized.requestId).toBe(msg.requestId)
       expect(deserialized.trackNamespacePrefix.equals(msg.trackNamespacePrefix)).toBe(true)
-      expect(deserialized.subscribeOptions).toBe(msg.subscribeOptions)
       expect(deserialized.parameters).toEqual(msg.parameters)
       expect(frozen.remaining).toBe(0)
     })
@@ -91,7 +91,7 @@ if (import.meta.vitest) {
       const requestId = 241421n
       const trackNamespacePrefix = Tuple.fromUtf8Path('pre/fix/me')
       const parameters = getTestParameters()
-      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, NamespaceSubscribeOptions.Both, parameters)
+      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, parameters)
       const serialized = msg.serialize().toUint8Array()
       const excess = new Uint8Array([9, 1, 1])
       const buf = new ByteBuffer()
@@ -105,7 +105,6 @@ if (import.meta.vitest) {
       const deserialized = SubscribeNamespace.parsePayload(frozen)
       expect(deserialized.requestId).toBe(msg.requestId)
       expect(deserialized.trackNamespacePrefix.equals(msg.trackNamespacePrefix)).toBe(true)
-      expect(deserialized.subscribeOptions).toBe(msg.subscribeOptions)
       expect(deserialized.parameters).toEqual(msg.parameters)
       expect(frozen.remaining).toBe(3)
       expect(Array.from(frozen.getBytes(3))).toEqual([9, 1, 1])
@@ -114,7 +113,7 @@ if (import.meta.vitest) {
       const requestId = 241421n
       const trackNamespacePrefix = Tuple.fromUtf8Path('pre/fix/me')
       const parameters = getTestParameters()
-      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, NamespaceSubscribeOptions.Both, parameters)
+      const msg = new SubscribeNamespace(requestId, trackNamespacePrefix, parameters)
       const serialized = msg.serialize().toUint8Array()
       const upper = Math.floor(serialized.length / 2)
       const partial = serialized.slice(0, upper)

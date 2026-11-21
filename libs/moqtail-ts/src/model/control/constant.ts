@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-import { InvalidEnumValue } from '../error'
+import { InvalidEnumValue, StreamResetCode } from '../error'
+import { greaseValue } from '../common/grease'
 /**
  * Protocol string array exchanged in wt-available-protocols header
  */
@@ -30,41 +31,33 @@ export const SUPPORTED_VERSIONS = ['moqt-18']
  *
  * Table 5 reserves `0x01` (SETUP for version 00), `0x40`/`0x41` (CLIENT_SETUP /
  * SERVER_SETUP for versions 10 and below) and `0x20`/`0x21` (CLIENT_SETUP /
- * SERVER_SETUP for versions 16 and below). The first three stay in the enum as
- * documentation, but `tryFrom` rejects every RESERVED codepoint, which is what §10
- * requires — an endpoint receiving an unknown message type MUST close the session.
- * `0x20` and `0x21` are still live as ClientSetup / ServerSetup and become reserved
- * once they are folded into Setup (#256).
+ * SERVER_SETUP for versions 16 and below — folded into Setup by #256). All five stay
+ * in the enum as documentation, but `tryFrom` rejects every RESERVED codepoint, which
+ * is what §10 requires — an endpoint receiving an unknown message type MUST close the
+ * session.
  */
 export enum ControlMessageType {
   ReservedSetupV00 = 0x01, // RESERVED; rejected by tryFrom
   ReservedClientSetupV10 = 0x40, // RESERVED; rejected by tryFrom
   ReservedServerSetupV10 = 0x41, // RESERVED; rejected by tryFrom
+  ReservedClientSetupV16 = 0x20, // RESERVED; rejected by tryFrom
+  ReservedServerSetupV16 = 0x21, // RESERVED; rejected by tryFrom
   Setup = 0x2f00, // Control
-  ClientSetup = 0x20, // RESERVED in draft-18; folded into Setup
-  ServerSetup = 0x21, // RESERVED in draft-18; folded into Setup
   GoAway = 0x10, // Control, Request
-  MaxRequestId = 0x15, // not in draft-18
-  RequestsBlocked = 0x1a, // not in draft-18
   Subscribe = 0x03, // Request, First
   SubscribeOk = 0x04, // Request
   RequestError = 0x05, // Request
-  Unsubscribe = 0x0a, // not in draft-18
   RequestUpdate = 0x02, // Request
   PublishDone = 0x0b, // Request
   Fetch = 0x16, // Request, First
   FetchOk = 0x18, // Request
-  FetchCancel = 0x17, // not in draft-18
   TrackStatus = 0x0d, // Request, First
   PublishNamespace = 0x06, // Request, First
   RequestOk = 0x07, // Request
   Namespace = 0x08, // Request
-  PublishNamespaceDone = 0x09, // not in draft-18
   NamespaceDone = 0x0e, // Request
-  PublishNamespaceCancel = 0x0c, // not in draft-18
   SubscribeNamespace = 0x50, // Request, First
   SubscribeTracks = 0x51, // Request, First
-  UnsubscribeNamespace = 0x14, // not in draft-18
   Publish = 0x1d, // Request, First
   PublishOk = 0x1e, // Request; an alias of RequestOk (§10.5), not its own body
   PublishBlocked = 0x0f, // Request
@@ -78,29 +71,59 @@ export enum ControlMessageType {
  * @throws InvalidEnumValue if the value is not a valid control message type.
  */
 export namespace ControlMessageType {
+  /**
+   * True for the seven types marked `First` in Table 5: each one MUST be the first
+   * message on a new bidirectional request stream, and no other type may open one.
+   * Every remaining type travels on the control stream or on an already-open request
+   * stream.
+   */
+  export function isFirst(t: ControlMessageType): boolean {
+    switch (t) {
+      case ControlMessageType.Subscribe:
+      case ControlMessageType.Fetch:
+      case ControlMessageType.TrackStatus:
+      case ControlMessageType.PublishNamespace:
+      case ControlMessageType.SubscribeNamespace:
+      case ControlMessageType.SubscribeTracks:
+      case ControlMessageType.Publish:
+        return true
+      default:
+        return false
+    }
+  }
+
+  /**
+   * True for the six request types §10.9 lets a REQUEST_UPDATE modify. TRACK_STATUS
+   * opens a request stream but is not one of them, so an update on its stream is
+   * refused with a REQUEST_ERROR.
+   */
+  export function isUpdatable(t: ControlMessageType): boolean {
+    switch (t) {
+      case ControlMessageType.Subscribe:
+      case ControlMessageType.Publish:
+      case ControlMessageType.Fetch:
+      case ControlMessageType.PublishNamespace:
+      case ControlMessageType.SubscribeNamespace:
+      case ControlMessageType.SubscribeTracks:
+        return true
+      default:
+        return false
+    }
+  }
+
   /** Convert bigint discriminant to enum value or throw on invalid. */
   export function tryFrom(v: bigint): ControlMessageType {
     switch (v) {
       case 0x2f00n:
         return ControlMessageType.Setup
-      case 0x20n:
-        return ControlMessageType.ClientSetup
-      case 0x21n:
-        return ControlMessageType.ServerSetup
       case 0x10n:
         return ControlMessageType.GoAway
-      case 0x15n:
-        return ControlMessageType.MaxRequestId
-      case 0x1an:
-        return ControlMessageType.RequestsBlocked
       case 0x03n:
         return ControlMessageType.Subscribe
       case 0x04n:
         return ControlMessageType.SubscribeOk
       case 0x05n:
         return ControlMessageType.RequestError
-      case 0x0an:
-        return ControlMessageType.Unsubscribe
       case 0x02n:
         return ControlMessageType.RequestUpdate
       case 0x0bn:
@@ -109,8 +132,6 @@ export namespace ControlMessageType {
         return ControlMessageType.Fetch
       case 0x18n:
         return ControlMessageType.FetchOk
-      case 0x17n:
-        return ControlMessageType.FetchCancel
       case 0x0dn:
         return ControlMessageType.TrackStatus
       case 0x06n:
@@ -119,18 +140,12 @@ export namespace ControlMessageType {
         return ControlMessageType.RequestOk
       case 0x08n:
         return ControlMessageType.Namespace
-      case 0x09n:
-        return ControlMessageType.PublishNamespaceDone
       case 0x0en:
         return ControlMessageType.NamespaceDone
-      case 0x0cn:
-        return ControlMessageType.PublishNamespaceCancel
       case 0x50n:
         return ControlMessageType.SubscribeNamespace
       case 0x51n:
         return ControlMessageType.SubscribeTracks
-      case 0x14n:
-        return ControlMessageType.UnsubscribeNamespace
       case 0x1dn:
         return ControlMessageType.Publish
       case 0x1en:
@@ -141,20 +156,6 @@ export namespace ControlMessageType {
         throw new InvalidEnumValue('ControlMessageType.tryFrom', v)
     }
   }
-}
-
-/**
- * @public
- * Error codes for PublishNamespace control messages.
- */
-/**
- * @public
- * Subscribe options for SUBSCRIBE_NAMESPACE requests.
- */
-export enum NamespaceSubscribeOptions {
-  PublishOnly = 0x00,
-  NamespaceOnly = 0x01,
-  Both = 0x02,
 }
 
 /**
@@ -300,9 +301,10 @@ export enum PublishDoneStatusCode {
   TrackEnded = 0x2,
   SubscriptionEnded = 0x3,
   GoingAway = 0x4,
-  Expired = 0x5,
-  TooFarBehind = 0x6,
+  TooFarBehind = 0x5,
+  Expired = 0x6,
   UpdateFailed = 0x8,
+  ExcessiveLoad = 0x9,
   MalformedTrack = 0x12,
 }
 
@@ -326,15 +328,29 @@ export namespace PublishDoneStatusCode {
       case 0x4n:
         return PublishDoneStatusCode.GoingAway
       case 0x5n:
-        return PublishDoneStatusCode.Expired
-      case 0x6n:
         return PublishDoneStatusCode.TooFarBehind
+      case 0x6n:
+        return PublishDoneStatusCode.Expired
       case 0x8n:
         return PublishDoneStatusCode.UpdateFailed
+      case 0x9n:
+        return PublishDoneStatusCode.ExcessiveLoad
       case 0x12n:
         return PublishDoneStatusCode.MalformedTrack
       default:
         throw new InvalidEnumValue('PublishDoneStatusCode.tryFrom', v)
+    }
+  }
+
+  /**
+   * Maps a received status code to a known variant, treating any unknown value
+   * (including GREASE) as InternalError. An unknown code is never fatal.
+   */
+  export function fromWire(v: bigint): PublishDoneStatusCode {
+    try {
+      return tryFrom(v)
+    } catch {
+      return PublishDoneStatusCode.InternalError
     }
   }
 }
@@ -342,6 +358,9 @@ export namespace PublishDoneStatusCode {
 /**
  * @public
  * Unified error codes for REQUEST_ERROR control messages.
+ *
+ * A separate registry from {@link (StreamResetCode:enum)}, which disagrees with it on
+ * the same names: `GOING_AWAY` is `0x6` here but `0x4` as a stream reset code.
  */
 export enum RequestErrorCode {
   InternalError = 0x0,
@@ -350,13 +369,18 @@ export enum RequestErrorCode {
   NotSupported = 0x3,
   MalformedAuthToken = 0x4,
   ExpiredAuthToken = 0x5,
+  GoingAway = 0x6,
+  ExcessiveLoad = 0x9,
   DoesNotExist = 0x10,
   InvalidRange = 0x11,
   MalformedTrack = 0x12,
   DuplicateSubscription = 0x19,
   Uninterested = 0x20,
   PrefixOverlap = 0x30,
+  NamespaceTooLarge = 0x31,
   InvalidJoiningRequestId = 0x32,
+  UnsupportedExtension = 0x33,
+  Redirect = 0x34,
 }
 
 /**
@@ -380,6 +404,10 @@ export namespace RequestErrorCode {
         return RequestErrorCode.MalformedAuthToken
       case 0x5n:
         return RequestErrorCode.ExpiredAuthToken
+      case 0x6n:
+        return RequestErrorCode.GoingAway
+      case 0x9n:
+        return RequestErrorCode.ExcessiveLoad
       case 0x10n:
         return RequestErrorCode.DoesNotExist
       case 0x11n:
@@ -392,10 +420,29 @@ export namespace RequestErrorCode {
         return RequestErrorCode.Uninterested
       case 0x30n:
         return RequestErrorCode.PrefixOverlap
+      case 0x31n:
+        return RequestErrorCode.NamespaceTooLarge
       case 0x32n:
         return RequestErrorCode.InvalidJoiningRequestId
+      case 0x33n:
+        return RequestErrorCode.UnsupportedExtension
+      case 0x34n:
+        return RequestErrorCode.Redirect
       default:
         throw new InvalidEnumValue('RequestErrorCode.tryFrom', v)
+    }
+  }
+
+  /**
+   * Maps a received error code to a known variant, treating any unknown value
+   * (including GREASE) as InternalError. An unknown error code is never fatal and
+   * never closes the session.
+   */
+  export function fromWire(v: bigint): RequestErrorCode {
+    try {
+      return tryFrom(v)
+    } catch {
+      return RequestErrorCode.InternalError
     }
   }
 }
@@ -431,9 +478,68 @@ if (import.meta.vitest) {
       })
     })
 
+    test('PublishDoneStatusCode matches publish_done_codes.json', async () => {
+      const { publishDoneCodes, assertRegistry, pascalIdent } = await fixture()
+      assertRegistry(publishDoneCodes(), pascalIdent(), (codepoint) => {
+        try {
+          return PublishDoneStatusCode[Number(PublishDoneStatusCode.tryFrom(codepoint))]
+        } catch {
+          return undefined
+        }
+      })
+    })
+
+    // §14: unknown and greased codes are reported as InternalError, never thrown.
+    test('fromWire maps unknown and grease codes to InternalError', () => {
+      expect(RequestErrorCode.fromWire(0x1n)).toBe(RequestErrorCode.Unauthorized)
+      expect(PublishDoneStatusCode.fromWire(0x2n)).toBe(PublishDoneStatusCode.TrackEnded)
+      for (const raw of [0x7en, greaseValue(0)!, greaseValue(5)!]) {
+        expect(RequestErrorCode.fromWire(raw)).toBe(RequestErrorCode.InternalError)
+        expect(PublishDoneStatusCode.fromWire(raw)).toBe(PublishDoneStatusCode.InternalError)
+      }
+    })
+
+    test('the reset and request-error registries stay separate', () => {
+      expect(StreamResetCode.GoingAway).toBe(0x4)
+      expect(RequestErrorCode.GoingAway).toBe(0x6)
+      expect(StreamResetCode.ExpiredAuthToken).toBe(0x7)
+      expect(RequestErrorCode.ExpiredAuthToken).toBe(0x5)
+    })
+
     test('every message_types.json entry is exercised', async () => {
       const { messageTypes } = await fixture()
       expect(messageTypes().entries.length).toBeGreaterThan(0)
+    })
+
+    test('isFirst matches the Stream column of message_types.json', async () => {
+      const { messageTypes, parseHex } = await fixture()
+      const graded = messageTypes()
+        .entries.filter((entry) => !entry.reserved)
+        .map((entry) => {
+          const codepoint = parseHex(entry.value)
+          return {
+            name: entry.name,
+            expected: (entry.stream ?? '').includes('First'),
+            actual: ControlMessageType.isFirst(ControlMessageType.tryFrom(codepoint)),
+          }
+        })
+      expect(graded.filter((e) => e.expected).map((e) => e.name).length).toBe(7)
+      expect(graded.filter((e) => e.actual !== e.expected)).toEqual([])
+    })
+
+    test('isUpdatable covers the request types §10.9 names, and not TRACK_STATUS', () => {
+      const updatable = [
+        ControlMessageType.Subscribe,
+        ControlMessageType.Publish,
+        ControlMessageType.Fetch,
+        ControlMessageType.PublishNamespace,
+        ControlMessageType.SubscribeNamespace,
+        ControlMessageType.SubscribeTracks,
+      ]
+      expect(updatable.every(ControlMessageType.isUpdatable)).toBe(true)
+      // TRACK_STATUS opens a request stream but §10.9 no longer lets it be updated.
+      expect(ControlMessageType.isFirst(ControlMessageType.TrackStatus)).toBe(true)
+      expect(ControlMessageType.isUpdatable(ControlMessageType.TrackStatus)).toBe(false)
     })
   })
 }

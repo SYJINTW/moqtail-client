@@ -104,10 +104,22 @@ function load<T>(name: string): T {
  */
 export interface PropertyTypes extends Registry {
   provisional: Registry
+  ranges: { entries: RangeEntry[] }
+}
+
+/**
+ * One registration-policy range. Bounds are 0x-prefixed hex strings, like every other
+ * codepoint in these fixtures; `to` is null for the open-ended top range.
+ */
+export interface RangeEntry {
+  from: string
+  to: string | null
+  policy: string
 }
 
 export const messageTypes = (): Registry => load<Registry>('message_types.json')
 export const requestErrorCodes = (): Registry => load<Registry>('request_error_codes.json')
+export const publishDoneCodes = (): Registry => load<Registry>('publish_done_codes.json')
 export const terminationCodes = (): Registry => load<Registry>('termination_codes.json')
 export const streamResetCodes = (): Registry => load<Registry>('stream_reset_codes.json')
 export const propertyTypes = (): PropertyTypes => load<PropertyTypes>('property_types.json')

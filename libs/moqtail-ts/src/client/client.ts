@@ -14,35 +14,36 @@
  * limitations under the License.
  */
 
-import { ControlStream } from './control_stream'
+import { ControlRecvStream, ControlSendStream, ControlStream } from './control_stream'
 import { RequestStream } from './request_stream'
 import {
   PublishNamespace,
-  PublishNamespaceDone,
   Namespace,
   NamespaceDone,
-  NamespaceSubscribeOptions,
-  ClientSetup,
+  Setup,
   ControlMessage,
   Fetch,
-  FetchCancel,
+  FetchOk,
   FetchType,
   FilterType,
   GoAway,
   GroupOrder,
-  ServerSetup,
   Subscribe,
   SubscribeNamespace,
+  SubscribeTracks,
   RequestError,
+  RequestErrorCode,
   RequestUpdate,
-  Unsubscribe,
-  UnsubscribeNamespace,
   Publish,
   RequestOk,
   Switch,
   SubscribeOk,
+  TrackStatus,
+  ControlMessageType,
   SUPPORTED_VERSIONS,
+  PublishBlocked,
   PublishDone,
+  PublishDoneStatusCode,
 } from '../model/control'
 import {
   Datagram,
@@ -56,33 +57,39 @@ import {
   RequestIdMap,
 } from '../model/data'
 import { FrozenByteBuffer } from '../model/common/byte_buffer'
-import { TrackExtension } from '../model/extension_header/track_extension'
+import { ObjectDeliveryTimeoutProperty, TrackProperty } from '../model/property/track_property'
 import { RecvStream } from './data_stream'
 import {
   InternalError,
+  Location,
   MOQtailError,
   ProtocolViolationError,
   ReasonPhrase,
-  SetupParameters,
+  SetupOptions,
+  assertNoAuthorityOverWebTransport,
   Tuple,
   MessageParameter,
   Forward,
   SubscriberPriority,
   GroupOrderParam,
   SubscriptionFilter,
+  StreamResetCode,
+  resolveTransportUrl,
 } from '../model'
-import { PublishNamespaceCancel } from '../model/control/publish_namespace_cancel'
 import { Track } from './track/track'
+import { LiveTrackSource } from './track/content_source'
 import { PublishNamespaceRequest } from './request/publish_namespace'
 import { FetchRequest } from './request/fetch'
 import { SubscribeRequest } from './request/subscribe'
 import { PublishRequest } from './request/publish'
-import { getHandlerForControlMessage } from './handler/handler'
+import { TrackStatusRequest } from './request/track_status'
+import { getHandlerForControlMessage, getHandlerForRequestStreamMessage } from './handler/handler'
 import { SubscribePublication } from './publication/subscribe'
 import { FetchPublication } from './publication/fetch'
 import { PublishPublication } from './publication/publish'
 import { random60bitId } from './util/random_id'
 import { isValidTrackAlias } from './util/validators'
+import { PeerStreamResetError, streamResetCodeOf, streamResetReason } from './util/stream_reset'
 import {
   MOQtailRequest,
   SubscribeOptions,
@@ -146,14 +153,16 @@ export class MOQtailClient {
   readonly peerSubscribeNamespace = new Set<Tuple>()
   /**
    * Namespace prefixes this client has subscribed to (issued SUBSCRIBE_NAMESPACE). Enables automatic filtering
-   * of incoming PUBLISH_NAMESPACE / PUBLISH_NAMESPACE_DONE. Maintained locally; no dedupe of overlapping / shadowing prefixes yet.
+   * of incoming NAMESPACE / NAMESPACE_DONE. Maintained locally; no dedupe of overlapping / shadowing prefixes yet.
    */
-  readonly subscribedAnnounces = new Set<Tuple>()
+  readonly subscribedNamespaces = new Set<Tuple>()
+
+  readonly subscribedTracks = new Set<Tuple>()
   /**
-   * Track namespaces this client has successfully announced (received ANNOUNCE_OK). Source of truth for
-   * deciding what to PUBLISH_NAMESPACE_DONE on teardown or targeted withdrawal.(future optimization: prefix trie).
+   * Track namespaces this client has successfully published (received REQUEST_OK). Source of truth for
+   * deciding what to withdraw on teardown or targeted removal (future optimization: prefix trie).
    */
-  readonly announcedNamespaces = new Set<Tuple>()
+  readonly publishedNamespaces = new Set<Tuple>()
   /**
    * Locally registered track definitions keyed by full track name string. Populated via addOrUpdateTrack.
    * Does not imply the track has been announced or has active publications.
@@ -192,18 +201,41 @@ export class MOQtailClient {
    */
   readonly pendingStateUpdates: Map<bigint, (newTrackAlias: bigint) => boolean> = new Map()
 
+  /**
+   * The bidirectional request stream each locally issued request runs on, keyed by the
+   * requestId of the message that opened it (draft-18 §3.3.2). The stream stays open for
+   * the request's lifetime: responses and follow-ups arrive on it, updates are written to
+   * it, and closing it is how the request is cancelled.
+   */
+  readonly #requestStreams: Map<bigint, RequestStream> = new Map()
+
+  /**
+   * Request ids of requests re-issued after a per-request GOAWAY (§10.4), which consumes
+   * a fresh Request ID each time (§10.1). The id the caller was given stays the client's
+   * key for the request; these two maps translate it to and from the id now on the wire.
+   */
+  readonly #wireRequestIds: Map<bigint, bigint> = new Map()
+  readonly #clientRequestIds: Map<bigint, bigint> = new Map()
+
+  /**
+   * Namespace path -\> the requestId that announced or subscribed to it, so the
+   * namespace-keyed APIs ({@link MOQtailClient.unpublishNamespace}) can find the
+   * stream to close.
+   */
+  readonly #namespaceRequestIds: Map<string, bigint> = new Map()
+
   /** Underlying WebTransport session (set after successful construction in MOQtailClient.new). */
   webTransport!: WebTransport
-  /** Validated ServerSetup message captured during handshake (protocol parameters negotiated). */
-  #serverSetup!: ServerSetup
-  /** Outgoing / incoming control message bidirectional stream wrapper. */
+  /** Validated Setup message the server sent back during handshake (protocol parameters negotiated). */
+  #serverSetup!: Setup
+  /** Outgoing / incoming control message stream pair. */
   controlStream!: ControlStream
+  /** Reader over incoming uni streams: the control recv half first, data streams after. */
+  #incomingUniStreams!: ReadableStreamDefaultReader<ReadableStream<Uint8Array>>
   /** Timeout (ms) applied to reading incoming data streams; undefined =\> no explicit timeout. */
   dataStreamTimeoutMs?: number
   /** Timeout (ms) for control stream read operations; undefined =\> no explicit timeout. */
   controlStreamTimeoutMs?: number
-  /** Optional highest request id allowed (enforced externally / via configuration). */
-  maxRequestId?: bigint
 
   /** Flag indicating the client has been disconnected/destroyed and cannot accept further API calls. */
   #isDestroyed = false
@@ -221,18 +253,18 @@ export class MOQtailClient {
   onNamespacePublished?: (msg: PublishNamespace) => void
 
   /**
-   * Fired when an PUBLISH_NAMESPACE_DONE control message is processed for a namespace.
-   * Use to remove tracks from UI or stop discovery.
-   * Discovery event.
-   */
-  onNamespaceDone?: (msg: PublishNamespaceDone) => void
-
-  /**
    * Fired on GOAWAY reception signaling graceful session wind-down.
    * Use to prepare for disconnect or cleanup.
    * Lifecycle handler.
    */
   onGoaway?: (msg: GoAway) => void
+
+  /**
+   * Whether the peer has sent a GOAWAY on the control stream. Once it has, this side
+   * should not start new requests (§10.4); a second one closes the session with
+   * PROTOCOL_VIOLATION.
+   */
+  goawayReceived = false
 
   /**
    * Fired if the underlying WebTransport session fails (ready -\> closed prematurely).
@@ -298,6 +330,17 @@ export class MOQtailClient {
   /** Fired when an inbound SUBSCRIBE_NAMESPACE control message is received. */
   onPeerSubscribeNamespace?: (msg: SubscribeNamespace) => void
 
+  /** Fired when an inbound SUBSCRIBE_TRACKS control message is received. */
+  onPeerSubscribeTracks?: (msg: SubscribeTracks) => void
+
+  /**
+   * Fired when a PUBLISH_BLOCKED arrives on a {@link MOQtailClient.subscribeTracks}
+   * stream: the peer has a matching track but no bidi stream to send its PUBLISH on
+   * until its stream limit lifts (§10.20). `prefix` is the prefix this side subscribed
+   * with, which is what the message's suffix hangs off.
+   */
+  onPeerPublishBlocked?: (prefix: Tuple, msg: PublishBlocked) => void
+
   /** Fired when a NAMESPACE message arrives on a SUBSCRIBE_NAMESPACE bi-stream (prefix + suffix). */
   onPeerNamespace?: (prefix: Tuple, suffix: Tuple) => void
 
@@ -348,9 +391,9 @@ export class MOQtailClient {
   /**
    * Gets the current server setup configuration.
    *
-   * @returns The {@link ServerSetup} instance associated with this client.
+   * @returns The {@link Setup} instance the server sent back during handshake.
    */
-  get serverSetup(): ServerSetup {
+  get serverSetup(): Setup {
     return this.#serverSetup
   }
 
@@ -416,7 +459,7 @@ export class MOQtailClient {
    * ```ts
    * const client = await MOQtailClient.new({
    *   url,
-   *   setupParameters: new SetupParameters().addMaxRequestId(1000),
+   *   setupOptions: new SetupOptions().addPath('/live'),
    *   transportOptions: { congestionControl: 'default' },
    *   dataStreamTimeoutMs: 5000,
    *   controlStreamTimeoutMs: 2000,
@@ -433,7 +476,7 @@ export class MOQtailClient {
   static async new(args: MOQtailClientOptions): Promise<MOQtailClient> {
     let {
       url,
-      setupParameters,
+      setupOptions,
       transportOptions,
       dataStreamTimeoutMs,
       controlStreamTimeoutMs,
@@ -455,7 +498,14 @@ export class MOQtailClient {
 
     logger.log('MOQtailClient', 'transportOptions', transportOptions)
 
-    client.webTransport = new WebTransport(url, transportOptions)
+    const { transportUrl, moqtUrl } = resolveTransportUrl(url)
+    if (moqtUrl) {
+      logger.log('MOQtailClient', `moqt:// resolved to ${transportUrl}`)
+      if (moqtUrl.fragment)
+        logger.log('MOQtailClient', `moqt:// fragment (local-only): ${moqtUrl.fragment.kind}:${moqtUrl.fragment.value}`)
+    }
+
+    client.webTransport = new WebTransport(transportUrl, transportOptions)
 
     await client.webTransport.ready
     try {
@@ -468,22 +518,31 @@ export class MOQtailClient {
       if (dataStreamTimeoutMs) client.dataStreamTimeoutMs = dataStreamTimeoutMs
       if (controlStreamTimeoutMs) client.controlStreamTimeoutMs = controlStreamTimeoutMs
 
-      // Control stream should have the highest priority
-      const biStream = await client.webTransport.createBidirectionalStream({ sendOrder: Number.MAX_SAFE_INTEGER })
-      client.controlStream = ControlStream.new(
-        biStream,
-        client.controlStreamTimeoutMs,
-        client.onMessageSent,
-        client.onMessageReceived,
-      )
-      const params = setupParameters ? setupParameters.build() : new SetupParameters().build()
-      const clientSetup = new ClientSetup(params)
-      client.controlStream.send(clientSetup)
+      // The control plane is a pair of uni streams. Open our send half and write
+      // SETUP first so it goes out without waiting on the server's half, which the
+      // relay only opens after accepting ours. Control streams get the highest priority.
+      const sendStream = await client.webTransport.createUnidirectionalStream({
+        sendOrder: Number.MAX_SAFE_INTEGER,
+      })
+      const sendHalf = new ControlSendStream(sendStream, client.onMessageSent)
+      const params = setupOptions ? setupOptions.build() : new SetupOptions().build()
+      assertNoAuthorityOverWebTransport(params)
+      await sendHalf.send(new Setup(params))
+
+      // The server's control stream is the first uni stream it opens; every later
+      // one is a data stream, so the same reader is reused by #acceptIncomingUniStreams.
+      client.#incomingUniStreams = client.webTransport.incomingUnidirectionalStreams.getReader()
+      const { value: recvStream, done: recvStreamDone } = await client.#incomingUniStreams.read()
+      if (recvStreamDone || !recvStream)
+        throw new ProtocolViolationError('MOQtailClient.new', 'Session closed before the server control stream')
+      const recvHalf = new ControlRecvStream(recvStream, client.controlStreamTimeoutMs, client.onMessageReceived)
+      client.controlStream = new ControlStream(sendHalf, recvHalf)
+
       const reader = client.controlStream.stream.getReader()
       const { value: response, done } = await reader.read()
       if (done) throw new ProtocolViolationError('MOQtailClient.new', 'Stream closed after client setup')
-      if (!(response instanceof ServerSetup))
-        throw new ProtocolViolationError('MOQtailClient.new', 'Expected server setup after client setup')
+      if (!(response instanceof Setup))
+        throw new ProtocolViolationError('MOQtailClient.new', 'Expected setup as the first control message')
 
       client.#serverSetup = response
       reader.releaseLock()
@@ -807,6 +866,13 @@ export class MOQtailClient {
     // Stop datagrams first
     await this.stopDatagrams()
 
+    // Close every open request stream so peers see each request cancelled rather than
+    // only the session going away.
+    const openStreams = [...this.#requestStreams.values()]
+    this.#requestStreams.clear()
+    this.#namespaceRequestIds.clear()
+    await Promise.allSettled(openStreams.map((requestStream) => requestStream.close()))
+
     if (!this.webTransport.closed) this.webTransport.close()
     if (this.onSessionTerminated)
       this.onSessionTerminated(
@@ -865,7 +931,7 @@ export class MOQtailClient {
    *
    * This deletes the in-memory entry inserted via {@link MOQtailClient.addOrUpdateTrack}, so future lookups by its {@link Track.fullTrackName} will fail.
    * Does **not** automatically:
-   * - Send an {@link PublishNamespaceDone} (call {@link MOQtailClient.publishNamespaceDone} separately if you want to inform peers)
+   * - Withdraw the namespace announcement (call {@link MOQtailClient.unpublishNamespace} separately if you want to inform peers)
    * - Cancel active subscriptions or fetches (they continue until normal completion)
    * - Affect already-sent objects.
    *
@@ -883,7 +949,7 @@ export class MOQtailClient {
    * client.removeTrack(track);
    *
    * // Optionally, inform peers that the namespace is no longer available:
-   * await client.publishNamespaceDone(track.fullTrackName.namespace);
+   * await client.unpublishNamespace(track.fullTrackName.namespace);
    * ```
    */
   removeTrack(track: Track) {
@@ -998,7 +1064,7 @@ export class MOQtailClient {
       this.requestIdMap.addMapping(request.requestId, request.fullTrackName)
 
       logger.debug('MOQtailClient', `subscribe: sending SUBSCRIBE requestId=${msg.requestId} ftn="${fullTrackName}"`)
-      await this.controlStream.send(msg)
+      await this.#openRequestStream(request.requestId, msg)
       logger.debug(
         'MOQtailClient',
         `subscribe: SUBSCRIBE sent, awaiting SUBSCRIBE_OK/REQUEST_ERROR requestId=${msg.requestId}`,
@@ -1039,14 +1105,14 @@ export class MOQtailClient {
   /**
    * Stops an active subscription identified by its original SUBSCRIBE `requestId`.
    *
-   * Sends an {@link Unsubscribe} control frame if the subscription is still active. If the id is unknown or already
+   * Resets the subscription's request stream with `CANCELLED` if it is still active. If the id is unknown or already
    * cleaned up, the call is a silent no-op (hence multiple calls are idempotent).
    *
    * Use this when you no longer want incoming objects for a track (e.g. user navigated away, switching quality).
    * Canceling the consumer stream reader does **not** auto-unsubscribe; call this explicitly for prompt cleanup.
    *
    * @param requestId - The id returned from {@link MOQtailClient.subscribe}.
-   * @returns Promise that resolves when the unsubscribe control frame is sent.
+   * @returns Promise that resolves once the request stream has been reset.
    * @throws :{@link MOQtailError} If the client is destroyed.
    * @throws :{@link InternalError} Wrapped lower-level failure while attempting to send (session will be disconnected first).
    *
@@ -1081,7 +1147,10 @@ export class MOQtailClient {
           const trackAlias = this.subscriptionAliasMap.get(requestId)!
           cleanupData = { requestId, trackAlias, subscription }
 
-          await this.controlStream.send(new Unsubscribe(requestId))
+          // Draft-18 §3.3.2: there is no UNSUBSCRIBE. Resetting the subscription's
+          // request stream is what tells the publisher to stop, and the code it reads
+          // back off that reset is CANCELLED.
+          await this.#resetRequestStream(requestId, StreamResetCode.Cancelled)
           subscription.unsubscribe()
         }
       }
@@ -1143,7 +1212,7 @@ export class MOQtailClient {
   async subscribeUpdate(args: SubscribeUpdateOptions): Promise<void> {
     this.#ensureActive()
     let { subscriptionRequestId, priority, forward, parameters, startLocation, endGroup } = args
-    if (endGroup && startLocation.group >= endGroup)
+    if (endGroup && startLocation && startLocation.group >= endGroup)
       throw new ProtocolViolationError('MOQtailClient.subscribeUpdate', 'End group must be greater than start group')
     try {
       if (this.requests.has(subscriptionRequestId)) {
@@ -1160,13 +1229,15 @@ export class MOQtailClient {
           const requestId = this.#nextClientRequestId
           const updateParams: MessageParameter[] = [
             new SubscriberPriority(priority),
-            new Forward(forward),
-            new SubscriptionFilter(FilterType.AbsoluteRange, startLocation, endGroup),
+            // a parameter left out keeps its value (REQUEST_UPDATE): a priority change sends the priority alone
+            ...(forward === undefined ? [] : [new Forward(forward)]),
+            ...(startLocation ? [new SubscriptionFilter(FilterType.AbsoluteRange, startLocation, endGroup)] : []),
             ...(parameters ?? []),
           ]
           const msg = new RequestUpdate(requestId, subscriptionRequestId, updateParams)
           subscription.update(msg) // This also updates the request since both maps store the same object
-          await this.controlStream.send(msg)
+          // A REQUEST_UPDATE travels on the stream of the request it updates.
+          await this.#requestStreamFor(subscriptionRequestId, 'MOQtailClient.subscribeUpdate').send(msg)
         }
       }
       // Q: Throw? Idempotent?
@@ -1221,7 +1292,13 @@ export class MOQtailClient {
       const kvpParams = switchParams.map((p) => p.toKeyValuePair())
       const msg = new Switch(requestId, fullTrackName, subscriptionRequestId, kvpParams)
       subscription.switch(fullTrackName, switchParams)
-      await this.controlStream.send(msg)
+      // SWITCH retargets an existing subscription, so it goes on that subscription's
+      // stream and its SUBSCRIBE_OK comes back there.
+      const requestStream = this.#requestStreamFor(subscriptionRequestId, 'MOQtailClient.switch')
+      await requestStream.send(msg)
+      // The switched subscription is addressed by the new id from here on, so file the
+      // stream under it too — unsubscribe(requestId) must still find it.
+      this.#requestStreams.set(requestId, requestStream)
 
       const response = await subscription
       if (response instanceof SubscribeOk) {
@@ -1359,7 +1436,18 @@ export class MOQtailClient {
               'MOQtailClient.fetch',
               `No subscribe request for the given joiningRequestId: ${typeAndProps.props.joiningRequestId}`,
             )
-          msg = new Fetch(requestId, { type: typeAndProps.type, props: typeAndProps.props }, params)
+          // The peer knows the subscription by the id it was last issued under (§10.1).
+          msg = new Fetch(
+            requestId,
+            {
+              type: typeAndProps.type,
+              props: {
+                ...typeAndProps.props,
+                joiningRequestId: this.#wireRequestId(typeAndProps.props.joiningRequestId),
+              },
+            },
+            params,
+          )
           break
         case FetchType.Absolute:
           joiningRequest = this.requests.get(typeAndProps.props.joiningRequestId)
@@ -1368,7 +1456,17 @@ export class MOQtailClient {
               'MOQtailClient.fetch',
               `No subscribe request for the given joiningRequestId: ${typeAndProps.props.joiningRequestId}`,
             )
-          msg = new Fetch(requestId, { type: typeAndProps.type, props: typeAndProps.props }, params)
+          msg = new Fetch(
+            requestId,
+            {
+              type: typeAndProps.type,
+              props: {
+                ...typeAndProps.props,
+                joiningRequestId: this.#wireRequestId(typeAndProps.props.joiningRequestId),
+              },
+            },
+            params,
+          )
           break
       }
       const request = new FetchRequest(msg)
@@ -1386,7 +1484,7 @@ export class MOQtailClient {
       })
       this.requests.set(msg.requestId, request)
       logger.log('MOQtailClient', 'fetch: about to send fetch message to server')
-      await this.controlStream.send(msg)
+      await this.#openRequestStream(msg.requestId, msg)
       logger.log('MOQtailClient', 'fetch: fetch message sent successfully, waiting for response')
       const response = await request
       if (response instanceof RequestError) {
@@ -1408,7 +1506,7 @@ export class MOQtailClient {
    * Request early termination of an in‑flight FETCH identified by its `requestId`.
    *
    * Use when the consumer no longer needs the remaining objects (user scrubbed away, UI panel closed, replaced by a new fetch).
-   * Sends a {@link FetchCancel} control frame if the id currently maps to an active fetch; otherwise silent no-op (idempotent).
+   * Resets the fetch's request stream with `CANCELLED` if the id currently maps to an active fetch; otherwise silent no-op (idempotent).
    *
    * Parameter semantics:
    * - requestId: bigint returned from {@link MOQtailClient.fetch}. Numbers auto-converted to bigint.
@@ -1444,11 +1542,12 @@ export class MOQtailClient {
     try {
       if (typeof requestId === 'number') requestId = BigInt(requestId)
       const request = this.requests.get(requestId)
-      if (request) {
-        if (request instanceof Fetch) {
-          // TODO: Fetch cancel, mark data streams for closure
-          this.controlStream.send(new FetchCancel(requestId))
-        }
+      if (request instanceof FetchRequest) {
+        // Draft-18 §3.3.2: there is no FETCH_CANCEL. Resetting the fetch's request
+        // stream with CANCELLED is the cancellation. The FetchRequest stays in
+        // `requests` so the objects already in flight still resolve their track name.
+        // TODO: mark the fetch's data streams for closure.
+        await this.#resetRequestStream(requestId, StreamResetCode.Cancelled)
       }
       // No matching fetch request, idempotent
     } catch (error) {
@@ -1467,7 +1566,7 @@ export class MOQtailClient {
     forward: boolean,
     trackAlias: bigint,
     parameters?: MessageParameter[],
-    trackExtensions?: TrackExtension[],
+    trackProperties?: TrackProperty[],
   ) {
     this.#ensureActive()
     try {
@@ -1478,7 +1577,7 @@ export class MOQtailClient {
         fullTrackName,
         trackAlias,
         [new Forward(forward), ...(parameters ?? [])],
-        trackExtensions ?? [],
+        trackProperties ?? [],
       )
 
       const request = new PublishRequest(msg)
@@ -1488,7 +1587,7 @@ export class MOQtailClient {
       this.requestIdMap.addMapping(msg.requestId, fullTrackName)
       this.subscriptionAliasMap.set(msg.requestId, trackAlias)
 
-      await this.controlStream.send(msg)
+      await this.#openRequestStream(msg.requestId, msg)
       const response = await request
 
       if (response instanceof RequestError) {
@@ -1519,9 +1618,17 @@ export class MOQtailClient {
       if (typeof publishRequestId === 'number') publishRequestId = BigInt(publishRequestId)
 
       // Create the PublishDone message. (StreamCount is set to 0n as a default)
-      const msg = new PublishDone(publishRequestId, statusCode, 0n, new ReasonPhrase(reasonPhrase))
+      // It carries no request id: the stream it is sent on names the request it ends.
+      const msg = new PublishDone(statusCode, 0n, new ReasonPhrase(reasonPhrase))
 
-      await this.controlStream.send(msg)
+      // PUBLISH_DONE is the last message on the PUBLISH request's own stream.
+      const requestStream = this.#requestStreams.get(publishRequestId)
+      if (requestStream) {
+        await requestStream.send(msg)
+        await this.#closeRequestStream(publishRequestId)
+      } else {
+        logger.warn('MOQtailClient', `publishDone: no request stream for requestId=${publishRequestId}`)
+      }
 
       // Clean up local publisher-side state
       this.requests.delete(publishRequestId)
@@ -1583,13 +1690,13 @@ export class MOQtailClient {
    * Typical flow (publisher side):
    * 1. Prepare / register one or more {@link Track} objects locally (see {@link MOQtailClient.addOrUpdateTrack}).
    * 2. Call `publishNamespace(namespace)` once per namespace prefix to expose those tracks.
-   * 3. Later, call {@link MOQtailClient.publishNamespaceDone} when no longer publishing under that namespace.
+   * 3. Later, call {@link MOQtailClient.unpublishNamespace} when no longer publishing under that namespace.
    *
    * Parameter semantics:
    * - trackNamespace: Tuple representing the namespace prefix (e.g. ["camera","main"]). All tracks whose full names start with this tuple are considered within the announce scope.
    * - parameters: Optional {@link MessageParameters}; omitted =\> default instance.
    *
-   * Returns: {@link RequestOk} on success (namespace added to `announcedNamespaces`) or {@link RequestError} explaining refusal.
+   * Returns: {@link RequestOk} on success (namespace added to `publishedNamespaces`) or {@link RequestError} explaining refusal.
    *
    * Use cases:
    * - Make a camera or sensor namespace available before any objects are pushed.
@@ -1601,7 +1708,7 @@ export class MOQtailClient {
    *
    * @remarks
    * - Duplicate announce detection is TODO (currently a second call will still send another PUBLISH_NAMESPACE; receiver behavior may vary).
-   * - Successful announces are tracked in `announcedNamespaces`; manual removal occurs via {@link MOQtailClient.publishNamespaceDone}.
+   * - Successful announces are tracked in `publishedNamespaces`; manual removal occurs via {@link MOQtailClient.unpublishNamespace}.
    * - Discovery subscribers (those who issued {@link MOQtailClient.subscribeNamespace}) will receive the resulting {@link PublishNamespace} message.
    *
    * @example Minimal announce
@@ -1626,11 +1733,16 @@ export class MOQtailClient {
       const msg = new PublishNamespace(this.#nextClientRequestId, trackNamespace, params)
       const request = new PublishNamespaceRequest(msg.requestId, msg)
       this.requests.set(msg.requestId, request)
-      this.controlStream.send(msg)
+      await this.#openRequestStream(msg.requestId, msg)
       const response = await request
 
       if (response instanceof RequestOk) {
-        this.announcedNamespaces.add(msg.trackNamespace)
+        this.publishedNamespaces.add(msg.trackNamespace)
+        // The stream stays open for as long as the namespace is announced; closing it
+        // is what withdraws the announcement (see unpublishNamespace).
+        this.#namespaceRequestIds.set(msg.trackNamespace.toUtf8Path(), msg.requestId)
+      } else {
+        await this.#closeRequestStream(msg.requestId)
       }
 
       this.requests.delete(msg.requestId)
@@ -1647,7 +1759,9 @@ export class MOQtailClient {
    * Withdraw a previously announced namespace so new subscribers no longer discover its tracks.
    *
    * Use when shutting down publishing for a logical scope (camera offline, room closed, session ended).
-   * Removes the namespace from `announcedNamespaces` locally and sends an {@link PublishNamespaceDone} control frame.
+   * Removes the namespace from `publishedNamespaces` locally and closes the stream its PUBLISH_NAMESPACE opened,
+   * which is what withdraws the announcement (§3.3.2). This is also how an announce is retracted before the peer
+   * has finished processing it.
    *
    * Parameter semantics:
    * - trackNamespace: Exact tuple used during {@link MOQtailClient.publishNamespace}. Must match to be removed from internal set.
@@ -1661,26 +1775,27 @@ export class MOQtailClient {
    * @throws (rethrows original error) Any lower-level failure while sending results in a disconnect (unwrapped TODO: future wrap with InternalError for consistency).
    *
    * @remarks
-   * Peers that issued {@link MOQtailClient.subscribeNamespace} for a matching prefix should receive the resulting {@link PublishNamespaceDone}.
+   * Peers that issued {@link MOQtailClient.subscribeNamespace} for a matching prefix should receive the resulting NAMESPACE_DONE.
    * Consider calling this before {@link MOQtailClient.disconnect} to give consumers prompt notice.
    *
    * @example Basic usage
    * ```ts
-   * await client.publishNamespaceDone(["camera","main"])
+   * await client.unpublishNamespace(["camera","main"])
    * ```
    *
    * @example Idempotent
    * ```ts
-   * await client.publishNamespaceDone(["camera","main"]) // first time
-   * await client.publishNamespaceDone(["camera","main"]) // no error, already removed
+   * await client.unpublishNamespace(["camera","main"]) // first time
+   * await client.unpublishNamespace(["camera","main"]) // no error, already removed
    * ```
    */
-  async publishNamespaceDone(trackNamespace: Tuple) {
+  async unpublishNamespace(trackNamespace: Tuple) {
     this.#ensureActive()
     try {
-      const msg = new PublishNamespaceDone(trackNamespace)
-      this.announcedNamespaces.delete(msg.trackNamespace)
-      await this.controlStream.send(msg)
+      this.publishedNamespaces.delete(trackNamespace)
+      // Draft-18 §3.3.2: there is no PUBLISH_NAMESPACE_DONE. Closing the stream the
+      // PUBLISH_NAMESPACE opened withdraws the announcement.
+      await this.#closeNamespaceRequestStream(trackNamespace)
     } catch (err) {
       // TODO: Match against error cases
       await this.disconnect()
@@ -1689,60 +1804,25 @@ export class MOQtailClient {
   }
 
   /**
-   * Send an {@link PublishNamespaceCancel} to abort a previously issued ANNOUNCE before (or after) the peer fully processes it.
-   *
-   * Use when an announce was sent prematurely (e.g. validation failed locally, namespace no longer needed) and you want
-   * to retract it without waiting for normal announce lifecycle or before publishing any objects.
-   *
-   * Parameter semantics:
-   * - msg: Pre-constructed {@link PublishNamespaceCancel} referencing the original announce request id / namespace (builder provided elsewhere).
-   *
-   * Behavior:
-   * - Simply forwards the control frame; does not modify `announcedNamespaces` (call {@link MOQtailClient.publishNamespaceDone} for local bookkeeping removal).
-   * - Safe to send even if the announce already succeeded; peer may ignore duplicates per spec guidance.
-   *
-   * @throws MOQtailError If client is destroyed.
-   * @throws InternalError Wrapped transport/control send failure (client disconnects first) then rethrows.
-   *
-   * @remarks
-   * Use in tandem with internal tracking if you want to prevent subsequent object publication until a new announce is issued.
-   *
-   * @example Cancel immediately after a mistaken announce
-   * ```ts
-   * const publishNamespaceResp = await client.publishNamespace(["camera","temp"]) // wrong namespace
-   * // Assume you kept the original announce requestId (e.g. from PublishNamespaceRequest)
-   * const cancelMsg = new PublishNamespaceCancel(publishNamespaceResp.requestId as bigint)
-   * await client.publishNamespaceCancel(cancelMsg)
-   * ```
+   * Subscribes to namespace announcements under a prefix (§10.18). Discovery only: the
+   * peer answers NAMESPACE and NAMESPACE_DONE for matching namespaces, and nothing is
+   * subscribed to. To be sent the tracks themselves, use
+   * {@link MOQtailClient.subscribeTracks}.
    */
-  async publishNamespaceCancel(msg: PublishNamespaceCancel) {
-    this.#ensureActive()
-    try {
-      await this.controlStream.send(msg)
-    } catch (error) {
-      await this.disconnect(
-        new InternalError(
-          'MOQtailClient.publishNamespaceCancel',
-          error instanceof Error ? error.message : String(error),
-        ),
-      )
-      throw error
-    }
-  }
-
   async subscribeNamespace(
     trackNamespacePrefix: Tuple,
-    subscribeOptions: NamespaceSubscribeOptions = NamespaceSubscribeOptions.Both,
     parameters?: MessageParameter[],
   ): Promise<{ response: RequestOk | RequestError; cancel: () => Promise<void> }> {
     this.#ensureActive()
     try {
       const params: MessageParameter[] = parameters ?? []
-      const msg = new SubscribeNamespace(this.#nextClientRequestId, trackNamespacePrefix, subscribeOptions, params)
+      const msg = new SubscribeNamespace(this.#nextClientRequestId, trackNamespacePrefix, params)
 
-      const biStream = await this.webTransport.createBidirectionalStream()
-      const requestStream = new RequestStream(biStream)
-      await requestStream.send(msg)
+      // No #openRequestStream here: NAMESPACE / NAMESPACE_DONE carry only a suffix, so
+      // they are only meaningful next to the prefix that opened this stream. The generic
+      // pump has no prefix to hand them, hence the bespoke drain below.
+      const requestStream = await RequestStream.open(this.webTransport, msg)
+      this.#requestStreams.set(msg.requestId, requestStream)
 
       logger.log(
         'MOQtailClient',
@@ -1752,11 +1832,9 @@ export class MOQtailClient {
         msg.requestId,
       )
 
-      const reader = requestStream.stream.getReader()
-      const { value: response, done } = await reader.read()
-      reader.releaseLock()
+      const response = await requestStream.next()
 
-      if (done || !response) {
+      if (!response) {
         throw new InternalError('MOQtailClient.subscribeNamespace', 'Stream closed before response')
       }
       if (!(response instanceof RequestOk || response instanceof RequestError)) {
@@ -1766,15 +1844,19 @@ export class MOQtailClient {
       logger.log('MOQtailClient', 'subscribeNamespace | got response', response)
 
       if (response instanceof RequestOk) {
-        this.subscribedAnnounces.add(trackNamespacePrefix)
-        void this.#drainNamespaceStream(requestStream, trackNamespacePrefix)
+        this.subscribedNamespaces.add(trackNamespacePrefix)
+        this.#namespaceRequestIds.set(trackNamespacePrefix.toUtf8Path(), msg.requestId)
+        void this.#drainNamespaceStream(requestStream, msg.requestId, trackNamespacePrefix)
+      } else {
+        await this.#closeRequestStream(msg.requestId)
       }
 
       return {
         response,
-        cancel: () => {
-          this.subscribedAnnounces.delete(trackNamespacePrefix)
-          return requestStream.close()
+        cancel: async () => {
+          this.subscribedNamespaces.delete(trackNamespacePrefix)
+          this.#namespaceRequestIds.delete(trackNamespacePrefix.toUtf8Path())
+          await this.#closeRequestStream(msg.requestId)
         },
       }
     } catch (error) {
@@ -1785,12 +1867,51 @@ export class MOQtailClient {
     }
   }
 
-  async #drainNamespaceStream(requestStream: RequestStream, prefix: Tuple): Promise<void> {
-    const reader = requestStream.stream.getReader()
+  async subscribeTracks(
+    trackNamespacePrefix: Tuple,
+    parameters?: MessageParameter[],
+  ): Promise<{ response: RequestOk | RequestError; cancel: () => Promise<void> }> {
+    this.#ensureActive()
+    try {
+      const msg = new SubscribeTracks(this.#nextClientRequestId, trackNamespacePrefix, parameters ?? [])
+      const requestStream = await RequestStream.open(this.webTransport, msg)
+      this.#requestStreams.set(msg.requestId, requestStream)
+
+      const response = await requestStream.next()
+      if (!response) {
+        throw new InternalError('MOQtailClient.subscribeTracks', 'Stream closed before response')
+      }
+      if (!(response instanceof RequestOk || response instanceof RequestError)) {
+        throw new ProtocolViolationError('MOQtailClient.subscribeTracks', 'Unexpected response message type')
+      }
+
+      if (response instanceof RequestOk) {
+        this.subscribedTracks.add(trackNamespacePrefix)
+        void this.#pumpRequestStream(msg.requestId, requestStream)
+      } else {
+        await this.#closeRequestStream(msg.requestId)
+      }
+
+      return {
+        response,
+        cancel: async () => {
+          this.subscribedTracks.delete(trackNamespacePrefix)
+          await this.#closeRequestStream(msg.requestId)
+        },
+      }
+    } catch (error) {
+      await this.disconnect(
+        new InternalError('MOQtailClient.subscribeTracks', error instanceof Error ? error.message : String(error)),
+      )
+      throw error
+    }
+  }
+
+  async #drainNamespaceStream(requestStream: RequestStream, requestId: bigint, prefix: Tuple): Promise<void> {
     try {
       while (true) {
-        const { value: msg, done } = await reader.read()
-        if (done || !msg) break
+        const msg = await requestStream.next()
+        if (!msg) break
         if (msg instanceof Namespace && this.onPeerNamespace) {
           this.onPeerNamespace(prefix, msg.trackNamespaceSuffix)
         } else if (msg instanceof NamespaceDone && this.onPeerNamespaceDone) {
@@ -1798,14 +1919,23 @@ export class MOQtailClient {
         }
       }
     } finally {
-      reader.releaseLock()
+      this.#requestStreams.delete(requestId)
+      this.#namespaceRequestIds.delete(prefix.toUtf8Path())
     }
   }
 
-  async unsubscribeNamespace(msg: UnsubscribeNamespace) {
+  /**
+   * Ends a prefix subscription started with {@link MOQtailClient.subscribeNamespace}.
+   *
+   * @param trackNamespacePrefix - The prefix that subscription was opened with.
+   */
+  async unsubscribeNamespace(trackNamespacePrefix: Tuple) {
     this.#ensureActive()
     try {
-      await this.controlStream.send(msg)
+      // Draft-18 §3.3.2: there is no UNSUBSCRIBE_NAMESPACE. Closing the stream the
+      // SUBSCRIBE_NAMESPACE opened ends the prefix subscription.
+      this.subscribedNamespaces.delete(trackNamespacePrefix)
+      await this.#closeNamespaceRequestStream(trackNamespacePrefix)
     } catch (error) {
       await this.disconnect(
         new InternalError('MOQtailClient.unsubscribeNamespace', error instanceof Error ? error.message : String(error)),
@@ -1814,6 +1944,209 @@ export class MOQtailClient {
     }
   }
 
+  /**
+   * Asks the peer for the current status of a track.
+   *
+   * TRACK_STATUS is the seventh `First`-marked type: it opens its own bidi stream and
+   * the REQUEST_OK answering it comes back there, after which the stream is closed.
+   *
+   * @param fullTrackName - The track to report on.
+   * @param trackAlias - Alias to carry in the request.
+   * @param parameters - Optional message parameters.
+   * @returns A {@link RequestOk} on success or a {@link RequestError} on refusal.
+   *
+   * @example
+   * ```ts
+   * const status = await client.trackStatus(fullTrackName, trackAlias)
+   * if (!(status instanceof RequestError)) {
+   *   // track exists
+   * }
+   * ```
+   */
+  async trackStatus(
+    fullTrackName: FullTrackName,
+    trackAlias: bigint,
+    parameters?: MessageParameter[],
+  ): Promise<RequestOk | RequestError> {
+    this.#ensureActive()
+    try {
+      const msg = TrackStatus.newLatestObject(
+        this.#nextClientRequestId,
+        trackAlias,
+        fullTrackName,
+        128,
+        GroupOrder.Original,
+        false,
+        parameters ?? [],
+      )
+      const request = new TrackStatusRequest(msg)
+      this.requests.set(msg.requestId, request)
+      await this.#openRequestStream(msg.requestId, msg)
+      const response = await request
+      await this.#closeRequestStream(msg.requestId)
+      this.requests.delete(msg.requestId)
+      return response
+    } catch (error) {
+      await this.disconnect(
+        new InternalError('MOQtailClient.trackStatus', error instanceof Error ? error.message : String(error)),
+      )
+      throw error
+    }
+  }
+
+  /**
+   * Opens a bidi request stream for `first` and starts reading responses off it.
+   *
+   * @param requestId - The requestId carried by `first`; the key the stream is filed under.
+   */
+  async #openRequestStream(requestId: bigint, first: ControlMessage): Promise<RequestStream> {
+    const requestStream = await RequestStream.open(this.webTransport, first)
+    this.#requestStreams.set(requestId, requestStream)
+    void this.#pumpRequestStream(requestId, requestStream)
+    return requestStream
+  }
+
+  /**
+   * Re-issues one request on a fresh stream after the peer sent a GOAWAY on its request
+   * stream (§10.4). Only that request moves: the session, and every other request on it,
+   * are left alone.
+   *
+   * The re-issued request consumes a new Request ID (§10.1), so the opening message is
+   * re-stamped with it. The id the caller holds keeps naming the request; only the id on
+   * the wire changes.
+   *
+   * @returns True if the request was re-issued here. A GOAWAY naming a new session URI
+   * is not: opening a session is the application's call, so it is surfaced through
+   * {@link MOQtailClient.onGoaway} and the request stream is closed.
+   *
+   * @internal
+   */
+  async migrateRequest(requestId: bigint, goAway: GoAway): Promise<boolean> {
+    const oldStream = this.#requestStreams.get(requestId)
+    const first = oldStream?.first
+    if (!oldStream || !first) {
+      logger.warn('MOQtailClient', `GOAWAY on a request stream this side did not open (request id ${requestId})`)
+      return false
+    }
+
+    if (goAway.newSessionUri) {
+      logger.log('MOQtailClient', `GOAWAY migrates request ${requestId} to ${goAway.newSessionUri}`)
+      this.onGoaway?.(goAway)
+      await this.#closeRequestStream(requestId)
+      return false
+    }
+
+    // A copy, not the original: the caller still holds that message and its id.
+    const wireRequestId = this.#nextClientRequestId
+    const reissued = ControlMessage.deserialize(ControlMessage.serialize(first))
+    ;(reissued as { requestId: bigint }).requestId = wireRequestId
+    this.#wireRequestIds.set(requestId, wireRequestId)
+    this.#clientRequestIds.set(wireRequestId, requestId)
+
+    oldStream.migrated = true
+    await oldStream.close()
+    await this.#openRequestStream(requestId, reissued)
+    logger.log('MOQtailClient', `re-issued request ${requestId} as request id ${wireRequestId}`)
+    return true
+  }
+
+  /** The Request ID `requestId` currently travels under, which a migration has moved on. */
+  #wireRequestId(requestId: bigint): bigint {
+    return this.#wireRequestIds.get(requestId) ?? requestId
+  }
+
+  /** The request a peer-supplied Request ID belongs to, undoing any migration. */
+  #clientRequestId(wireRequestId: bigint): bigint {
+    return this.#clientRequestIds.get(wireRequestId) ?? wireRequestId
+  }
+
+  /**
+   * The stream a previously issued request runs on.
+   *
+   * @throws :{@link InternalError} If the request has no open stream — it was never
+   * issued, or it has already completed or been cancelled.
+   */
+  #requestStreamFor(requestId: bigint, context: string): RequestStream {
+    const requestStream = this.#requestStreams.get(requestId)
+    if (!requestStream) throw new InternalError(context, `No open request stream for request id ${requestId}`)
+    return requestStream
+  }
+
+  /**
+   * Reads responses and follow-ups off a locally opened request stream until the peer
+   * closes it. Each message belongs to this request by virtue of the stream it arrived
+   * on, so no request id is consulted to route it.
+   */
+  async #pumpRequestStream(requestId: bigint, requestStream: RequestStream): Promise<void> {
+    // §10.5: the response is the first message on the response stream, so anything
+    // arriving here means the request was answered.
+    let answered = false
+    try {
+      while (true) {
+        const msg = await requestStream.next()
+        if (!msg) break
+        const handler = getHandlerForRequestStreamMessage(msg)
+        if (!handler) {
+          throw new ProtocolViolationError(
+            'MOQtailClient',
+            `${msg.constructor.name} is not valid on a request stream (request id ${requestId})`,
+          )
+        }
+        await handler(this, msg, requestStream, requestId)
+        answered = true
+      }
+      logger.debug('MOQtailClient', `request stream for requestId=${requestId} closed by peer`)
+    } catch (error) {
+      logger.error('MOQtailClient', `request stream for requestId=${requestId} failed`, error)
+    } finally {
+      // A migrated request lives on under the same id on its new stream, so this one
+      // ending is not the request ending.
+      if (!requestStream.migrated) {
+        this.#requestStreams.delete(requestId)
+        // A stream that dies before answering leaves the caller awaiting forever.
+        if (!answered) {
+          this.requests
+            .get(requestId)
+            ?.reject(new InternalError('MOQtailClient', `Request stream closed before answering request ${requestId}`))
+        }
+      }
+    }
+  }
+
+  /** Closes the request stream filed under `requestId`, if it is still open. */
+  async #closeRequestStream(requestId: bigint): Promise<void> {
+    const requestStream = this.#requestStreams.get(requestId)
+    if (!requestStream) return
+    this.#requestStreams.delete(requestId)
+    await requestStream.close()
+  }
+
+  /**
+   * Resets the request stream filed under `requestId` with `code`, if it is still open.
+   * §3.3.2: this is how draft-18 cancels a request now that the cancel messages are
+   * gone — the peer reads the code back off the RESET_STREAM.
+   */
+  async #resetRequestStream(requestId: bigint, code: StreamResetCode): Promise<void> {
+    const requestStream = this.#requestStreams.get(requestId)
+    if (!requestStream) return
+    this.#requestStreams.delete(requestId)
+    await requestStream.reset(code)
+  }
+
+  /** Closes the request stream opened for `namespace`, if there is one. */
+  async #closeNamespaceRequestStream(namespace: Tuple): Promise<void> {
+    const path = namespace.toUtf8Path()
+    const requestId = this.#namespaceRequestIds.get(path)
+    if (requestId === undefined) return
+    this.#namespaceRequestIds.delete(path)
+    await this.#closeRequestStream(requestId)
+  }
+
+  /**
+   * Reads the shared control stream, which after draft-18 §3.3 carries only SETUP and
+   * GOAWAY. SETUP is consumed by the handshake, so GOAWAY is all that is handled here;
+   * every request type has its own bidi stream.
+   */
   async #handleIncomingControlMessages(): Promise<void> {
     this.#ensureActive()
     try {
@@ -1822,7 +2155,16 @@ export class MOQtailClient {
         const { done, value: msg } = await reader.read()
         if (done) throw new MOQtailError('WebTransport session is terminated')
         const handler = getHandlerForControlMessage(msg)
-        if (!handler) throw new ProtocolViolationError('MOQtailClient', 'No handler for the received message')
+        if (!handler) {
+          // Strictly a PROTOCOL_VIOLATION, but the relay still pushes a few messages
+          // here (PUBLISH_DONE, REQUEST_UPDATE fan-out) that draft-18 puts on request
+          // streams. Warn rather than tear the session down until that is cleaned up.
+          logger.warn(
+            'MOQtailClient',
+            `${msg.constructor.name} on the control stream; draft-18 allows only SETUP and GOAWAY there`,
+          )
+          continue
+        }
         await handler(this, msg)
       }
     } catch (error) {
@@ -1833,8 +2175,7 @@ export class MOQtailClient {
 
   async #acceptIncomingUniStreams() {
     this.#ensureActive()
-    const uds = this.webTransport.incomingUnidirectionalStreams
-    const reader = uds.getReader()
+    const reader = this.#incomingUniStreams
     let isDone = false
     while (!isDone) {
       try {
@@ -1843,7 +2184,18 @@ export class MOQtailClient {
           isDone = true
           throw new MOQtailError('WebTransport session is terminated')
         }
-        this.#handleRecvStreams(stream)
+        // Not awaited -- streams are served concurrently -- so its rejection has to be
+        // handled here rather than by the enclosing catch, or it surfaces as an
+        // unhandled rejection. A peer reset is an ordinary way for a data stream to
+        // end (the subscription was dropped, TooFarBehind, a delivery timeout), so it
+        // is reported, not escalated: one stream ending must not stop the accept loop.
+        this.#handleRecvStreams(stream).catch((error) => {
+          if (error instanceof PeerStreamResetError) {
+            logger.debug('MOQtailClient', `data stream ended: ${error.message}`)
+            return
+          }
+          logger.error('MOQtailClient', 'handleRecvStreams error', error)
+        })
       } catch (error) {
         logger.error('MOQtailClient', 'acceptIncomingUniStreams error', error)
         if (this.#isDestroyed) break
@@ -1861,19 +2213,49 @@ export class MOQtailClient {
     })()
   }
 
+  /**
+   * Serves one peer-opened request stream: the first message must be a `First`-marked
+   * type, its handler answers on this same stream, and follow-ups are read until the
+   * peer closes it. That close is the peer's cancellation, so it tears down whatever
+   * the first message started.
+   */
   async #dispatchIncomingRequestStream(requestStream: RequestStream): Promise<void> {
-    const reader = requestStream.stream.getReader()
-    const { value: msg, done } = await reader.read()
-    reader.releaseLock()
-    if (done || !msg) return
+    const first = await requestStream.next()
+    if (!first) return
 
-    if (msg instanceof SubscribeNamespace) {
-      if (this.onPeerSubscribeNamespace) {
-        this.onPeerSubscribeNamespace(msg)
+    if (!ControlMessageType.isFirst(first.getType())) {
+      logger.warn('MOQtailClient', `${first.constructor.name} may not open a request stream; resetting it`)
+      await requestStream.reset(StreamResetCode.InternalError)
+      return
+    }
+
+    // The first message names the request; everything later on this stream belongs to it.
+    const openingRequestId = (first as { requestId: bigint }).requestId
+    requestStream.openingType = first.getType()
+
+    try {
+      let msg: ControlMessage | undefined = first
+      while (msg) {
+        const handler = getHandlerForRequestStreamMessage(msg)
+        if (!handler) {
+          throw new ProtocolViolationError(
+            'MOQtailClient',
+            `No handler for ${msg.constructor.name} on a request stream`,
+          )
+        }
+        await handler(this, msg, requestStream, openingRequestId)
+        msg = await requestStream.next()
       }
-      await requestStream.send(new RequestOk(msg.requestId))
-    } else {
-      logger.warn('MOQtailClient', 'Unsupported message type on incoming request bi-stream')
+    } catch (error) {
+      logger.error('MOQtailClient', 'incoming request stream failed', error)
+    } finally {
+      // The peer closed or reset the stream: cancel whatever it was serving. Every
+      // First-marked type carries a request id, but the union as a whole does not.
+      const requestId = 'requestId' in first ? first.requestId : undefined
+      if (requestId !== undefined) {
+        this.publications.get(requestId)?.cancel()
+        this.publications.delete(requestId)
+      }
       await requestStream.close()
     }
   }
@@ -1883,12 +2265,24 @@ export class MOQtailClient {
   async #handleRecvStreams(incomingUniStream: ReadableStream): Promise<void> {
     this.#ensureActive()
     try {
-      const recvStream = await RecvStream.new(incomingUniStream, this.dataStreamTimeoutMs, this.onDataReceived)
+      const recvStream = await RecvStream.new(
+        incomingUniStream,
+        this.dataStreamTimeoutMs,
+        this.onDataReceived,
+        (header) => {
+          if (!(header instanceof FetchHeader)) return GroupOrder.Original
+          const request = this.requests.get(this.#clientRequestId(header.requestId))
+          if (!(request instanceof FetchRequest)) return GroupOrder.Original
+          return MessageParameter.groupOrderOf(request.message.parameters)
+        },
+      )
       const header = recvStream.header
       const reader = recvStream.stream.getReader()
 
       if (header instanceof FetchHeader) {
-        const request = this.requests.get(header.requestId)
+        // The header names the fetch by the id it was issued under, which a migration
+        // may have moved on from.
+        const request = this.requests.get(this.#clientRequestId(header.requestId))
         if (request && request instanceof FetchRequest) {
           let fullTrackName: FullTrackName
           switch (request.message.typeAndProps.type) {
@@ -1963,7 +2357,7 @@ export class MOQtailClient {
           const effectiveDiscardPolicy = subscription.earlyDiscardPolicy ?? this.#earlyDiscardPolicy
           if (effectiveDiscardPolicy?.subgroupReceiveTimeout !== undefined) {
             subgroupTimeoutId = setTimeout(() => {
-              reader.cancel('early discard: subgroupReceiveTimeout exceeded').catch(() => {})
+              reader.cancel(streamResetReason(StreamResetCode.DeliveryTimeout)).catch(() => {})
             }, effectiveDiscardPolicy.subgroupReceiveTimeout)
           }
 
@@ -2030,4 +2424,652 @@ export class MOQtailClient {
       throw error
     }
   }
+}
+
+if (import.meta.vitest) {
+  const { describe, it, expect, afterEach, vi } = import.meta.vitest
+
+  /** One bidirectional stream: what the client wrote, and a way to answer on it. */
+  class MockBidiStream {
+    readonly sentChunks: Uint8Array[] = []
+    readonly readable: ReadableStream<Uint8Array>
+    readonly writable: WritableStream<Uint8Array>
+    isClosed = false
+    /** The reason the client aborted the send side with, if it did. */
+    abortReason: unknown
+    /** The reason the client cancelled the receive side with, if it did. */
+    cancelReason: unknown
+    #peer!: ReadableStreamDefaultController<Uint8Array>
+
+    constructor() {
+      this.readable = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          this.#peer = controller
+        },
+        cancel: (reason) => {
+          this.cancelReason = reason
+        },
+      })
+      this.writable = new WritableStream<Uint8Array>({
+        write: (chunk) => {
+          this.sentChunks.push(chunk)
+        },
+        close: () => {
+          this.isClosed = true
+        },
+        abort: (reason) => {
+          this.isClosed = true
+          this.abortReason = reason
+        },
+      })
+    }
+
+    /** Delivers `msg` to the client on this stream, as the peer would. */
+    respond(msg: ControlMessage): void {
+      this.#peer.enqueue(ControlMessage.serialize(msg).toUint8Array())
+    }
+
+    /** Everything the client has written to this stream so far. */
+    get messages(): ControlMessage[] {
+      return this.sentChunks.map((chunk) => ControlMessage.deserialize(new FrozenByteBuffer(chunk)))
+    }
+  }
+
+  class MockWebTransport {
+    static last: MockWebTransport
+    readonly ready = Promise.resolve()
+    readonly closed = new Promise<void>(() => {})
+    readonly sentChunks: Uint8Array[] = []
+    readonly uniStreamOptions: unknown[] = []
+    /** Bidi streams the client opened, in order. */
+    readonly biStreams: MockBidiStream[] = []
+    readonly incomingBidirectionalStreams: ReadableStream<WebTransportBidirectionalStream>
+    readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>
+    #incoming!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>
+    #incomingBi!: ReadableStreamDefaultController<WebTransportBidirectionalStream>
+
+    async createBidirectionalStream(): Promise<WebTransportBidirectionalStream> {
+      const biStream = new MockBidiStream()
+      this.biStreams.push(biStream)
+      return biStream as unknown as WebTransportBidirectionalStream
+    }
+
+    /** Opens a peer-initiated bidi stream, as the relay would for a forwarded request. */
+    openIncomingBiStream(): MockBidiStream {
+      const biStream = new MockBidiStream()
+      this.#incomingBi.enqueue(biStream as unknown as WebTransportBidirectionalStream)
+      return biStream
+    }
+
+    constructor() {
+      this.incomingBidirectionalStreams = new ReadableStream<WebTransportBidirectionalStream>({
+        start: (controller) => {
+          this.#incomingBi = controller
+        },
+      })
+      this.incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({
+        start: (controller) => {
+          this.#incoming = controller
+        },
+      })
+      MockWebTransport.last = this
+    }
+
+    async createUnidirectionalStream(options?: unknown): Promise<WritableStream<Uint8Array>> {
+      this.uniStreamOptions.push(options)
+      return new WritableStream<Uint8Array>({
+        write: (chunk) => {
+          this.sentChunks.push(chunk)
+        },
+      })
+    }
+
+    /** Reasons the client cancelled peer uni streams with, in order. */
+    readonly uniCancelReasons: unknown[] = []
+
+    /**
+     * Opens a peer uni stream carrying `bytes`, left open so the reader keeps waiting.
+     * The returned controller writes more onto that same stream, which is how a second
+     * control message reaches the client after the handshake.
+     */
+    openIncomingUniStream(bytes: Uint8Array): ReadableStreamDefaultController<Uint8Array> {
+      let streamController!: ReadableStreamDefaultController<Uint8Array>
+      this.#incoming.enqueue(
+        new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            streamController = controller
+            controller.enqueue(bytes)
+          },
+          cancel: (reason) => {
+            this.uniCancelReasons.push(reason)
+          },
+        }),
+      )
+      return streamController
+    }
+
+    close(): void {}
+  }
+
+  describe('MOQtailClient control plane', () => {
+    const originalWebTransport = globalThis.WebTransport
+
+    afterEach(() => {
+      globalThis.WebTransport = originalWebTransport
+    })
+
+    function connect(): Promise<MOQtailClient> {
+      globalThis.WebTransport = MockWebTransport as unknown as typeof WebTransport
+      return MOQtailClient.new({ url: 'https://relay.example/moq' })
+    }
+
+    it('handshakes over a pair of uni streams, SETUP first in both directions', async () => {
+      const connecting = connect()
+      const transport = MockWebTransport.last
+      await vi.waitFor(() => expect(transport.sentChunks).toHaveLength(1))
+
+      transport.openIncomingUniStream(new Setup(new SetupOptions().build()).serialize().toUint8Array())
+      const client = await connecting
+
+      expect(transport.uniStreamOptions).toEqual([{ sendOrder: Number.MAX_SAFE_INTEGER }])
+      expect(ControlMessage.deserialize(new FrozenByteBuffer(transport.sentChunks[0]!))).toBeInstanceOf(Setup)
+      await client.disconnect()
+    })
+
+    it('rejects a peer control stream that does not begin with SETUP', async () => {
+      const connecting = connect()
+      const transport = MockWebTransport.last
+      await vi.waitFor(() => expect(transport.sentChunks).toHaveLength(1))
+
+      transport.openIncomingUniStream(new GoAway('https://elsewhere.example').serialize().toUint8Array())
+      await expect(connecting).rejects.toThrow('Expected setup as the first control message')
+    })
+  })
+
+  describe('MOQtailClient request streams', () => {
+    const originalWebTransport = globalThis.WebTransport
+    const ftn = FullTrackName.tryNew('room/alice', 'video')
+
+    afterEach(() => {
+      globalThis.WebTransport = originalWebTransport
+    })
+
+    /** A connected client whose handshake is already done, plus its peer control stream. */
+    async function connected(): Promise<{
+      client: MOQtailClient
+      transport: MockWebTransport
+      control: ReadableStreamDefaultController<Uint8Array>
+    }> {
+      globalThis.WebTransport = MockWebTransport as unknown as typeof WebTransport
+      const connecting = MOQtailClient.new({ url: 'https://relay.example/moq' })
+      const transport = MockWebTransport.last
+      await vi.waitFor(() => expect(transport.sentChunks).toHaveLength(1))
+      const control = transport.openIncomingUniStream(new Setup(new SetupOptions().build()).serialize().toUint8Array())
+      return { client: await connecting, transport, control }
+    }
+
+    /** Waits for the client to open its n-th bidi stream and write its first message. */
+    async function openedStream(transport: MockWebTransport, index: number): Promise<MockBidiStream> {
+      await vi.waitFor(() => {
+        expect(transport.biStreams.length).toBeGreaterThan(index)
+        expect(transport.biStreams[index]!.sentChunks.length).toBeGreaterThan(0)
+      })
+      return transport.biStreams[index]!
+    }
+
+    it('opens a stream per request and answers each on the stream it came from', async () => {
+      const { client, transport } = await connected()
+
+      const subscribing = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const subscribeStream = await openedStream(transport, 0)
+      const subscribeMsg = subscribeStream.messages[0]
+      expect(subscribeMsg).toBeInstanceOf(Subscribe)
+      subscribeStream.respond(SubscribeOk.create(7n, [], []))
+      expect(await subscribing).toMatchObject({ requestId: (subscribeMsg as Subscribe).requestId })
+
+      const fetching = client.fetch({
+        priority: 0,
+        groupOrder: GroupOrder.Original,
+        typeAndProps: {
+          type: FetchType.Standalone,
+          props: { fullTrackName: ftn, startLocation: new Location(0n, 0n), endLocation: new Location(1n, 0n) },
+        },
+      })
+      const fetchStream = await openedStream(transport, 1)
+      const fetchMsg = fetchStream.messages[0]
+      expect(fetchMsg).toBeInstanceOf(Fetch)
+      fetchStream.respond(new FetchOk(false, new Location(1n, 0n), []))
+      expect(await fetching).toMatchObject({ requestId: (fetchMsg as Fetch).requestId })
+
+      const publishing = client.publish(ftn, true, 9n)
+      const publishStream = await openedStream(transport, 2)
+      const publishMsg = publishStream.messages[0]
+      expect(publishMsg).toBeInstanceOf(Publish)
+      publishStream.respond(new RequestOk())
+      expect(await publishing).toMatchObject({ trackAlias: 9n })
+
+      const announcing = client.publishNamespace(Tuple.fromUtf8Path('room/alice'))
+      const announceStream = await openedStream(transport, 3)
+      const announceMsg = announceStream.messages[0]
+      expect(announceMsg).toBeInstanceOf(PublishNamespace)
+      announceStream.respond(new RequestOk())
+      expect(await announcing).toBeInstanceOf(RequestOk)
+
+      const subscribingNs = client.subscribeNamespace(Tuple.fromUtf8Path('room'))
+      const subscribeNsStream = await openedStream(transport, 4)
+      const subscribeNsMsg = subscribeNsStream.messages[0]
+      expect(subscribeNsMsg).toBeInstanceOf(SubscribeNamespace)
+      subscribeNsStream.respond(new RequestOk())
+      expect((await subscribingNs).response).toBeInstanceOf(RequestOk)
+
+      const statusing = client.trackStatus(ftn, 11n)
+      const statusStream = await openedStream(transport, 5)
+      const statusMsg = statusStream.messages[0]
+      expect(statusMsg).toBeInstanceOf(TrackStatus)
+      statusStream.respond(new RequestOk())
+      expect(await statusing).toBeInstanceOf(RequestOk)
+
+      const subscribingTracks = client.subscribeTracks(Tuple.fromUtf8Path('room'))
+      const subscribeTracksStream = await openedStream(transport, 6)
+      expect(subscribeTracksStream.messages[0]).toBeInstanceOf(SubscribeTracks)
+      subscribeTracksStream.respond(new RequestOk())
+      expect((await subscribingTracks).response).toBeInstanceOf(RequestOk)
+
+      // All seven First-marked types, one stream each, and the control stream still
+      // carries only the SETUP written during the handshake.
+      expect(transport.biStreams).toHaveLength(7)
+      expect(transport.sentChunks).toHaveLength(1)
+      expect(ControlMessage.deserialize(new FrozenByteBuffer(transport.sentChunks[0]!))).toBeInstanceOf(Setup)
+
+      await client.disconnect()
+    })
+
+    it('holds one prefix under both SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS', async () => {
+      const { client, transport } = await connected()
+      const prefix = Tuple.fromUtf8Path('room')
+
+      const subscribingNs = client.subscribeNamespace(prefix)
+      const nsStream = await openedStream(transport, 0)
+      expect(nsStream.messages[0]).toBeInstanceOf(SubscribeNamespace)
+      nsStream.respond(new RequestOk())
+      expect((await subscribingNs).response).toBeInstanceOf(RequestOk)
+
+      const subscribingTracks = client.subscribeTracks(prefix)
+      const tracksStream = await openedStream(transport, 1)
+      expect(tracksStream.messages[0]).toBeInstanceOf(SubscribeTracks)
+      tracksStream.respond(new RequestOk())
+      expect((await subscribingTracks).response).toBeInstanceOf(RequestOk)
+
+      // Independent overlap spaces (§10.19), so the prefix is tracked twice over.
+      expect(client.subscribedNamespaces.has(prefix)).toBe(true)
+      expect(client.subscribedTracks.has(prefix)).toBe(true)
+
+      await client.disconnect()
+    })
+
+    it('surfaces PUBLISH_BLOCKED on the SUBSCRIBE_TRACKS response stream', async () => {
+      const { client, transport } = await connected()
+      const prefix = Tuple.fromUtf8Path('room')
+      const blocked: { prefix: Tuple; msg: PublishBlocked }[] = []
+      client.onPeerPublishBlocked = (subscribedPrefix, msg) => {
+        blocked.push({ prefix: subscribedPrefix, msg })
+      }
+
+      const subscribingTracks = client.subscribeTracks(prefix)
+      const tracksStream = await openedStream(transport, 0)
+      tracksStream.respond(new RequestOk())
+      expect((await subscribingTracks).response).toBeInstanceOf(RequestOk)
+
+      tracksStream.respond(new PublishBlocked(Tuple.fromUtf8Path('alice'), new TextEncoder().encode('video')))
+
+      await vi.waitFor(() => expect(blocked).toHaveLength(1))
+      // The message carries the suffix only; the prefix comes from the stream it
+      // arrived on, so the blocked track is room/alice:video.
+      expect(blocked[0]!.prefix.equals(prefix)).toBe(true)
+      expect(blocked[0]!.msg.trackNamespaceSuffix.toUtf8Path()).toBe('/alice')
+      expect(new TextDecoder().decode(blocked[0]!.msg.trackName)).toBe('video')
+
+      await client.disconnect()
+    })
+
+    it('surfaces PREFIX_OVERLAP for a second overlapping SUBSCRIBE_TRACKS', async () => {
+      const { client, transport } = await connected()
+
+      const first = client.subscribeTracks(Tuple.fromUtf8Path('room'))
+      const firstStream = await openedStream(transport, 0)
+      firstStream.respond(new RequestOk())
+      expect((await first).response).toBeInstanceOf(RequestOk)
+
+      const second = client.subscribeTracks(Tuple.fromUtf8Path('room/alice'))
+      const secondStream = await openedStream(transport, 1)
+      expect(secondStream.messages[0]).toBeInstanceOf(SubscribeTracks)
+      secondStream.respond(new RequestError(RequestErrorCode.PrefixOverlap, 0n, new ReasonPhrase('overlaps')))
+
+      const { response } = await second
+      expect(response).toBeInstanceOf(RequestError)
+      expect((response as RequestError).errorCode).toBe(RequestErrorCode.PrefixOverlap)
+      expect(client.subscribedTracks.size).toBe(1)
+
+      await client.disconnect()
+    })
+
+    it('routes two concurrent SUBSCRIBE_OKs by stream, not by request id', async () => {
+      const { client, transport } = await connected()
+      const otherFtn = FullTrackName.tryNew('room/bob', 'video')
+
+      const subscribingAlice = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const aliceStream = await openedStream(transport, 0)
+      const subscribingBob = client.subscribe({
+        fullTrackName: otherFtn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const bobStream = await openedStream(transport, 1)
+
+      const aliceId = (aliceStream.messages[0] as Subscribe).requestId
+      const bobId = (bobStream.messages[0] as Subscribe).requestId
+      expect(aliceId).not.toBe(bobId)
+
+      // Neither SUBSCRIBE_OK carries a request id, and they come back in the opposite
+      // order to the requests: only the stream each arrives on can tell them apart.
+      bobStream.respond(SubscribeOk.create(8n, [], []))
+      aliceStream.respond(SubscribeOk.create(7n, [], []))
+
+      expect(await subscribingAlice).toMatchObject({ requestId: aliceId })
+      expect(await subscribingBob).toMatchObject({ requestId: bobId })
+
+      // Each track alias resolved to the subscription that actually asked for it.
+      expect(client.subscriptions.get(7n).fullTrackName.toString()).toBe(ftn.toString())
+      expect(client.subscriptions.get(8n).fullTrackName.toString()).toBe(otherFtn.toString())
+      expect(client.subscriptionAliasMap.get(aliceId)).toBe(7n)
+      expect(client.subscriptionAliasMap.get(bobId)).toBe(8n)
+
+      await client.disconnect()
+    })
+
+    it('sends REQUEST_UPDATE on the subscription stream and cancels by closing it', async () => {
+      const { client, transport } = await connected()
+
+      const subscribing = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const subscribeStream = await openedStream(transport, 0)
+      const requestId = (subscribeStream.messages[0] as Subscribe).requestId
+      subscribeStream.respond(SubscribeOk.create(7n, [], []))
+      await subscribing
+
+      await client.subscribeUpdate({
+        subscriptionRequestId: requestId,
+        startLocation: new Location(1n, 0n),
+        endGroup: 5n,
+        forward: false,
+        priority: 200,
+      })
+      expect(subscribeStream.messages[1]).toBeInstanceOf(RequestUpdate)
+      expect(transport.biStreams).toHaveLength(1)
+
+      await client.unsubscribe(requestId)
+      // No UNSUBSCRIBE message: closing the stream is the cancellation.
+      expect(subscribeStream.messages).toHaveLength(2)
+      expect(subscribeStream.isClosed).toBe(true)
+
+      await client.disconnect()
+    })
+
+    it('refuses a REQUEST_OK carrying Track Properties outside a TRACK_STATUS_OK', async () => {
+      const { client, transport } = await connected()
+
+      const announcing = client.publishNamespace(Tuple.fromUtf8Path('room/alice'))
+      const announceStream = await openedStream(transport, 0)
+      // §10.5 populates Track Properties in a TRACK_STATUS_OK and nowhere else, so this
+      // PUBLISH_NAMESPACE_OK is a protocol violation: the request fails rather than
+      // resolving with a namespace the peer never really accepted.
+      announceStream.respond(new RequestOk([], [new ObjectDeliveryTimeoutProperty(5000n)]))
+
+      // Without the properties the same exchange resolves; see the request-per-stream
+      // test above.
+      await expect(announcing).rejects.toThrow()
+    })
+
+    it('answers a peer-opened request stream on that stream', async () => {
+      const { client, transport } = await connected()
+
+      const incoming = transport.openIncomingBiStream()
+      const subscribe = Subscribe.newLatestObject(4n, ftn, [])
+      incoming.respond(subscribe)
+
+      // No such track is registered, so the refusal comes back here rather than on the
+      // control stream.
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(1))
+      expect(incoming.messages[0]).toBeInstanceOf(RequestError)
+      expect(transport.sentChunks).toHaveLength(1)
+
+      await client.disconnect()
+    })
+
+    it('refuses a REQUEST_UPDATE on a TRACK_STATUS stream', async () => {
+      const { client, transport } = await connected()
+
+      const incoming = transport.openIncomingBiStream()
+      incoming.respond(TrackStatus.newLatestObject(4n, 11n, ftn, 128, GroupOrder.Original, false, []))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(1))
+      expect(incoming.messages[0]).toBeInstanceOf(RequestOk)
+
+      // §10.9 dropped TRACK_STATUS from the request types an update may modify.
+      incoming.respond(new RequestUpdate(5n, 4n, [new SubscriberPriority(200)]))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(2))
+      const refusal = incoming.messages[1]
+      expect(refusal).toBeInstanceOf(RequestError)
+      expect((refusal as RequestError).errorCode).toBe(RequestErrorCode.NotSupported)
+      // Refused, not failed: the TRACK_STATUS itself is left alone.
+      expect(incoming.isClosed).toBe(false)
+
+      await client.disconnect()
+    })
+
+    it('applies a REQUEST_UPDATE on a SUBSCRIBE stream', async () => {
+      const { client, transport } = await connected()
+      client.addOrUpdateTrack({
+        fullTrackName: ftn,
+        trackSource: { live: new LiveTrackSource(new ReadableStream<MoqtObject>()) },
+        publisherPriority: 0,
+        trackAlias: 7n,
+      })
+
+      const incoming = transport.openIncomingBiStream()
+      incoming.respond(Subscribe.newLatestObject(4n, ftn, []))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(1))
+      expect(incoming.messages[0]).toBeInstanceOf(SubscribeOk)
+
+      incoming.respond(new RequestUpdate(5n, 4n, [new SubscriberPriority(200)]))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(2))
+      expect(incoming.messages[1]).toBeInstanceOf(RequestOk)
+      expect(client.publications.get(4n)).toBeInstanceOf(SubscribePublication)
+
+      await client.disconnect()
+    })
+
+    it('ends a subscription whose REQUEST_UPDATE fails with PUBLISH_DONE(UPDATE_FAILED)', async () => {
+      const { client, transport } = await connected()
+
+      const incoming = transport.openIncomingBiStream()
+      // No such track, so the SUBSCRIBE is refused and leaves no subscription to update.
+      incoming.respond(Subscribe.newLatestObject(4n, ftn, []))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(1))
+      expect(incoming.messages[0]).toBeInstanceOf(RequestError)
+
+      incoming.respond(new RequestUpdate(5n, 4n, [new SubscriberPriority(200)]))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(3))
+      expect((incoming.messages[1] as RequestError).errorCode).toBe(RequestErrorCode.NotSupported)
+      // §10.9.1: a failed update also terminates the subscription.
+      const done = incoming.messages[2]
+      expect(done).toBeInstanceOf(PublishDone)
+      expect((done as PublishDone).statusCode).toBe(PublishDoneStatusCode.UpdateFailed)
+
+      await client.disconnect()
+    })
+
+    it('closes the bidi stream when a namespace request update fails', async () => {
+      const { client, transport } = await connected()
+
+      const incoming = transport.openIncomingBiStream()
+      incoming.respond(new SubscribeNamespace(4n, Tuple.fromUtf8Path('room'), []))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(1))
+      expect(incoming.messages[0]).toBeInstanceOf(RequestOk)
+
+      // The client keeps no prefix-subscription state to update, so §10.9.1 ends the
+      // request by closing its stream.
+      incoming.respond(new RequestUpdate(5n, 4n, []))
+      await vi.waitFor(() => expect(incoming.messages).toHaveLength(2))
+      expect(incoming.messages[1]).toBeInstanceOf(RequestError)
+      await vi.waitFor(() => expect(incoming.isClosed).toBe(true))
+
+      await client.disconnect()
+    })
+
+    it('re-issues the one request a GOAWAY migrates and leaves the session up', async () => {
+      const { client, transport } = await connected()
+
+      const subscribing = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const subscribeStream = await openedStream(transport, 0)
+      const requestId = (subscribeStream.messages[0] as Subscribe).requestId
+
+      const subscribingTracks = client.subscribeTracks(Tuple.fromUtf8Path('room'))
+      const tracksStream = await openedStream(transport, 1)
+
+      // §10.4: a GOAWAY on a request stream migrates that request and nothing else. No
+      // URI, so it is re-issued on this same session.
+      subscribeStream.respond(new GoAway(undefined, 250n))
+
+      const reissuedStream = await openedStream(transport, 2)
+      const reissued = reissuedStream.messages[0]
+      expect(reissued).toBeInstanceOf(Subscribe)
+      expect((reissued as Subscribe).fullTrackName.toString()).toBe(ftn.toString())
+      // A re-issued request consumes a fresh Request ID (§10.1)...
+      expect((reissued as Subscribe).requestId).not.toBe(requestId)
+      expect(subscribeStream.isClosed).toBe(true)
+
+      // ...but the caller keeps the id it was handed, and the answer on the new stream
+      // completes the call it made.
+      reissuedStream.respond(SubscribeOk.create(7n, [], []))
+      expect(await subscribing).toMatchObject({ requestId })
+      expect(client.subscriptionAliasMap.get(requestId)).toBe(7n)
+
+      // The other request rode through untouched, and the session was never torn down.
+      tracksStream.respond(new RequestOk())
+      expect((await subscribingTracks).response).toBeInstanceOf(RequestOk)
+      expect(transport.biStreams).toHaveLength(3)
+      expect(client.goawayReceived).toBe(false)
+
+      await client.disconnect()
+    })
+
+    it('closes the session on a second GOAWAY on the control stream', async () => {
+      const { client, control } = await connected()
+      const seen: GoAway[] = []
+      const terminated: unknown[] = []
+      client.onGoaway = (msg) => seen.push(msg)
+      client.onSessionTerminated = (reason) => terminated.push(reason)
+
+      control.enqueue(new GoAway('https://elsewhere.example', 5000n, 4n).serialize().toUint8Array())
+      await vi.waitFor(() => expect(seen).toHaveLength(1))
+      expect(seen[0]!.newSessionUri).toBe('https://elsewhere.example')
+      expect(seen[0]!.timeout).toBe(5000n)
+      expect(seen[0]!.requestId).toBe(4n)
+      expect(client.goawayReceived).toBe(true)
+
+      // §10.4: more than one GOAWAY on the control stream is a protocol violation.
+      control.enqueue(new GoAway(undefined, 0n, 6n).serialize().toUint8Array())
+      await vi.waitFor(() => expect(terminated).toHaveLength(1))
+      expect(seen).toHaveLength(1)
+    })
+
+    it('unsubscribes by resetting the SUBSCRIBE stream with CANCELLED', async () => {
+      const { client, transport } = await connected()
+
+      const subscribing = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      const subscribeStream = await openedStream(transport, 0)
+      subscribeStream.respond(SubscribeOk.create(7n, [], []))
+      const subscribed = await subscribing
+      expect(subscribed).not.toBeInstanceOf(RequestError)
+
+      await client.unsubscribe((subscribed as { requestId: bigint }).requestId)
+
+      // §3.3.2: UNSUBSCRIBE is gone. Nothing follows the SUBSCRIBE on the wire — the
+      // publisher learns the subscription ended from the reset code.
+      expect(subscribeStream.messages).toHaveLength(1)
+      expect(streamResetCodeOf(subscribeStream.abortReason)).toBe(StreamResetCode.Cancelled)
+      expect(streamResetCodeOf(subscribeStream.cancelReason)).toBe(StreamResetCode.Cancelled)
+
+      await client.disconnect()
+    })
+
+    it('cancels a fetch by resetting the FETCH stream with CANCELLED', async () => {
+      const { client, transport } = await connected()
+
+      const fetching = client.fetch({
+        priority: 0,
+        groupOrder: GroupOrder.Original,
+        typeAndProps: {
+          type: FetchType.Standalone,
+          props: { fullTrackName: ftn, startLocation: new Location(0n, 0n), endLocation: new Location(1n, 0n) },
+        },
+      })
+      const fetchStream = await openedStream(transport, 0)
+      fetchStream.respond(new FetchOk(false, new Location(1n, 0n), []))
+      const fetched = await fetching
+      expect(fetched).not.toBeInstanceOf(RequestError)
+
+      await client.fetchCancel((fetched as { requestId: bigint }).requestId)
+
+      expect(fetchStream.messages).toHaveLength(1)
+      expect(streamResetCodeOf(fetchStream.abortReason)).toBe(StreamResetCode.Cancelled)
+
+      await client.disconnect()
+    })
+
+    it('refuses a peer-opened stream that does not begin with a First-marked type', async () => {
+      const { client, transport } = await connected()
+
+      const incoming = transport.openIncomingBiStream()
+      incoming.respond(new RequestOk())
+
+      await vi.waitFor(() => expect(incoming.isClosed).toBe(true))
+      expect(incoming.messages).toHaveLength(0)
+      expect(streamResetCodeOf(incoming.abortReason)).toBe(StreamResetCode.InternalError)
+      expect(streamResetCodeOf(incoming.cancelReason)).toBe(StreamResetCode.InternalError)
+
+      await client.disconnect()
+    })
+  })
 }

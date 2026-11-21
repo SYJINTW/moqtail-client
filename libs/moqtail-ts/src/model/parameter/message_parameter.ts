@@ -14,12 +14,17 @@
  * limitations under the License.
  */
 
-import { KeyValuePair, deserializeKvpList, serializeKvpList } from '../common/pair'
-import { ByteBuffer } from '../common/byte_buffer'
-import { FilterType } from '../control/constant'
+import { KeyValuePair, deserializeKvpList, isBytes, isVarInt, serializeKvpList } from '../common/pair'
+import { BaseByteBuffer, ByteBuffer, FrozenByteBuffer } from '../common/byte_buffer'
+import { greaseValue } from '../common/grease'
+import { ProtocolViolationError } from '../error/error'
+import { FilterType, GroupOrder } from '../control/constant'
 import { Location } from '../common'
 import { AuthorizationToken } from './common'
-import { DeliveryTimeout } from './message/delivery_timeout'
+import { FillTimeout } from './message/fill_timeout'
+import { ObjectDeliveryTimeout } from './message/object_delivery_timeout'
+import { RendezvousTimeout } from './message/rendezvous_timeout'
+import { SubgroupDeliveryTimeout } from './message/subgroup_delivery_timeout'
 import { Expires } from './message/expires'
 import { Forward } from './message/forward'
 import { GroupOrderParam } from './message/group_order_param'
@@ -29,7 +34,10 @@ import { SubscriberPriority } from './message/subscriber_priority'
 import { SubscriptionFilter } from './message/subscription_filter'
 
 export type MessageParameter =
-  | DeliveryTimeout
+  | ObjectDeliveryTimeout
+  | SubgroupDeliveryTimeout
+  | RendezvousTimeout
+  | FillTimeout
   | AuthorizationToken
   | Expires
   | LargestObject
@@ -47,7 +55,10 @@ export namespace MessageParameter {
    */
   export function fromKeyValuePair(pair: KeyValuePair): MessageParameter | undefined {
     return (
-      DeliveryTimeout.fromKeyValuePair(pair) ??
+      ObjectDeliveryTimeout.fromKeyValuePair(pair) ??
+      SubgroupDeliveryTimeout.fromKeyValuePair(pair) ??
+      RendezvousTimeout.fromKeyValuePair(pair) ??
+      FillTimeout.fromKeyValuePair(pair) ??
       AuthorizationToken.fromKeyValuePair(pair) ??
       Expires.fromKeyValuePair(pair) ??
       LargestObject.fromKeyValuePair(pair) ??
@@ -63,8 +74,20 @@ export namespace MessageParameter {
     return param.toKeyValuePair()
   }
 
-  export function isDeliveryTimeout(param: MessageParameter): param is DeliveryTimeout {
-    return param instanceof DeliveryTimeout
+  export function isObjectDeliveryTimeout(param: MessageParameter): param is ObjectDeliveryTimeout {
+    return param instanceof ObjectDeliveryTimeout
+  }
+
+  export function isSubgroupDeliveryTimeout(param: MessageParameter): param is SubgroupDeliveryTimeout {
+    return param instanceof SubgroupDeliveryTimeout
+  }
+
+  export function isRendezvousTimeout(param: MessageParameter): param is RendezvousTimeout {
+    return param instanceof RendezvousTimeout
+  }
+
+  export function isFillTimeout(param: MessageParameter): param is FillTimeout {
+    return param instanceof FillTimeout
   }
 
   export function isAuthorizationToken(param: MessageParameter): param is AuthorizationToken {
@@ -91,6 +114,11 @@ export namespace MessageParameter {
     return param instanceof GroupOrderParam
   }
 
+  /** The negotiated Group Order, or {@link (GroupOrder:enum).Original} when unparameterized. */
+  export function groupOrderOf(params: readonly MessageParameter[]): GroupOrder {
+    return params.find(isGroupOrderParam)?.order ?? GroupOrder.Original
+  }
+
   export function isSubscriptionFilter(param: MessageParameter): param is SubscriptionFilter {
     return param instanceof SubscriptionFilter
   }
@@ -102,7 +130,7 @@ export namespace MessageParameter {
 
 /**
  * Builder for constructing a list of MessageParameters.
- * Mirrors the SetupParameters builder pattern.
+ * Mirrors the SetupOptions builder pattern.
  */
 export class MessageParameters {
   private params: MessageParameter[] = []
@@ -112,8 +140,20 @@ export class MessageParameters {
     return this
   }
 
-  addDeliveryTimeout(timeout: bigint | number): this {
-    return this.add(new DeliveryTimeout(BigInt(timeout)))
+  addObjectDeliveryTimeout(timeout: bigint | number): this {
+    return this.add(new ObjectDeliveryTimeout(BigInt(timeout)))
+  }
+
+  addSubgroupDeliveryTimeout(timeout: bigint | number): this {
+    return this.add(new SubgroupDeliveryTimeout(BigInt(timeout)))
+  }
+
+  addRendezvousTimeout(timeout: bigint | number): this {
+    return this.add(new RendezvousTimeout(BigInt(timeout)))
+  }
+
+  addFillTimeout(timeout: bigint | number): this {
+    return this.add(new FillTimeout(BigInt(timeout)))
   }
 
   addAuthorizationToken(token: AuthorizationToken): this {
@@ -164,6 +204,82 @@ export class MessageParameters {
 }
 
 /**
+ * LARGEST_OBJECT (0x09) is a bare Location -- two consecutive varints with no
+ * length prefix. Its Type is odd, so the generic KVP parity rule would read a
+ * length prefix and desync. This is a message-parameter encoding: the same Type
+ * number in the setup-option namespace means something else, so the rule lives
+ * here rather than in the shared codec.
+ */
+function isLocationMessageParam(typeValue: bigint): boolean {
+  return typeValue === 0x09n
+}
+
+/**
+ * FORWARD (0x10), SUBSCRIBER_PRIORITY (0x20) and GROUP_ORDER (0x22) carry a
+ * single uint8, not the generic even-Type varint. These Types are even, so
+ * without this the parity rule would read a varint and desync on any value
+ * >= 64 (e.g. the default SUBSCRIBER_PRIORITY of 128 = 0x80).
+ */
+function isUint8MessageParam(typeValue: bigint): boolean {
+  return typeValue === 0x10n || typeValue === 0x20n || typeValue === 0x22n
+}
+
+/**
+ * Serializes a list of message-parameter KVPs, delta-encoding the Types.
+ * Mirrors {@link serializeKvpList} but honours per-parameter value encodings.
+ */
+export function serializeMessageParameterKvps(items: KeyValuePair[]): FrozenByteBuffer {
+  const sorted = [...items].sort((a, b) => (a.typeValue < b.typeValue ? -1 : a.typeValue > b.typeValue ? 1 : 0))
+  const buf = new ByteBuffer()
+  let prevType = 0n
+  for (const kvp of sorted) {
+    buf.putVI(kvp.typeValue - prevType)
+    if (isVarInt(kvp) && isUint8MessageParam(kvp.typeValue)) {
+      if (kvp.value < 0n || kvp.value > 255n) {
+        throw new ProtocolViolationError(
+          'serializeMessageParameterKvps',
+          `uint8 parameter 0x${kvp.typeValue.toString(16)} value ${kvp.value} exceeds 255`,
+        )
+      }
+      buf.putU8(Number(kvp.value))
+    } else if (isVarInt(kvp)) {
+      buf.putVI(kvp.value)
+    } else if (isBytes(kvp) && isLocationMessageParam(kvp.typeValue)) {
+      buf.putBytes(kvp.value)
+    } else if (isBytes(kvp)) {
+      buf.putLengthPrefixedBytes(kvp.value)
+    }
+    prevType = kvp.typeValue
+  }
+  return buf.freeze()
+}
+
+/**
+ * Reads exactly `count` delta-encoded message-parameter KVPs.
+ * Mirrors {@link deserializeKvpList} but honours per-parameter value encodings.
+ */
+export function deserializeMessageParameterKvps(buf: BaseByteBuffer, count: number | bigint): KeyValuePair[] {
+  const n = typeof count === 'bigint' ? Number(count) : count
+  const items: KeyValuePair[] = new Array(n)
+  let prevType = 0n
+  for (let i = 0; i < n; i++) {
+    const typeValue = prevType + buf.getVI()
+    if (isUint8MessageParam(typeValue)) {
+      items[i] = KeyValuePair.tryNewVarInt(typeValue, BigInt(buf.getU8()))
+    } else if (isLocationMessageParam(typeValue)) {
+      const loc = new ByteBuffer()
+      loc.putVI(buf.getVI())
+      loc.putVI(buf.getVI())
+      items[i] = KeyValuePair.tryNewBytes(typeValue, loc.toUint8Array())
+    } else {
+      items[i] = KeyValuePair.deserializeValue(buf, typeValue)
+    }
+    prevType = typeValue
+  }
+  return items
+}
+
+/**
  * Applies a set of parameter updates to an existing parameter list.
  * For each update, replaces the matching parameter (by wire type value) or appends it.
  * Per spec: "If omitted from REQUEST_UPDATE/SUBSCRIBE_UPDATE, the value is unchanged."
@@ -190,10 +306,41 @@ if (import.meta.vitest) {
     })
   })
 
+  describe('message parameter wire encodings', () => {
+    test('LARGEST_OBJECT is an unprefixed Location', () => {
+      // Type Delta 0x09 then the Group and Object varints, no length prefix.
+      // These are the bytes another implementation put on the wire for {1, 13}.
+      const wire = new Uint8Array([0x09, 0x01, 0x0d])
+
+      const buf = new ByteBuffer()
+      buf.putBytes(wire)
+      const frozen = buf.freeze()
+      const params = MessageParameters.fromKeyValuePairs(deserializeMessageParameterKvps(frozen, 1))
+
+      expect(params).toEqual([new LargestObject(new Location(1n, 13n))])
+      expect(frozen.remaining).toBe(0)
+      expect(serializeMessageParameterKvps(params.map((p) => p.toKeyValuePair())).toUint8Array()).toEqual(wire)
+    })
+
+    test('SUBSCRIBER_PRIORITY is a single byte, not a varint', () => {
+      // 128 is the default priority and the first value where uint8 and varint
+      // encodings differ: one byte 0x80 rather than the two bytes 0x40 0x80.
+      const params = [new SubscriberPriority(128)]
+      const wire = serializeMessageParameterKvps(params.map((p) => p.toKeyValuePair())).toUint8Array()
+
+      expect(wire).toEqual(new Uint8Array([0x20, 0x80]))
+
+      const buf = new ByteBuffer()
+      buf.putBytes(wire)
+      const frozen = buf.freeze()
+      expect(MessageParameters.fromKeyValuePairs(deserializeMessageParameterKvps(frozen, 1))).toEqual(params)
+    })
+  })
+
   describe('MessageParameters builder', () => {
     test('builds and roundtrips parameters', () => {
       const kvps = new MessageParameters()
-        .addDeliveryTimeout(150n)
+        .addObjectDeliveryTimeout(150n)
         .addForward(false)
         .addSubscriberPriority(42)
         .addSubscriptionFilter(new SubscriptionFilter(FilterType.AbsoluteRange, new Location(10n, 0n), 20n))
@@ -202,29 +349,36 @@ if (import.meta.vitest) {
 
       const parsed = MessageParameters.fromKeyValuePairs(kvps)
       expect(parsed.length).toBe(4)
-      expect(MessageParameter.isDeliveryTimeout(parsed[0]!) && parsed[0].timeout).toBe(150n)
+      expect(MessageParameter.isObjectDeliveryTimeout(parsed[0]!) && parsed[0].timeout).toBe(150n)
       expect(MessageParameter.isForward(parsed[1]!) && parsed[1].forward).toBe(false)
       expect(MessageParameter.isSubscriberPriority(parsed[2]!) && parsed[2].priority).toBe(42)
       expect(MessageParameter.isSubscriptionFilter(parsed[3]!) && parsed[3].filterType).toBe(FilterType.AbsoluteRange)
     })
 
+    // §14: a greased parameter is just another unknown one -- skipped, never fatal.
+    test('fromKeyValuePairs skips a greased type', () => {
+      const grease = KeyValuePair.tryNewVarInt(greaseValue(1)!, 1n)
+      const valid = new ObjectDeliveryTimeout(100n).toKeyValuePair()
+      expect(MessageParameters.fromKeyValuePairs([grease, valid])).toEqual([new ObjectDeliveryTimeout(100n)])
+    })
+
     test('fromKeyValuePairs skips unknown types', () => {
       const unknown = KeyValuePair.tryNewVarInt(998n, 1n)
-      const valid = new DeliveryTimeout(100n).toKeyValuePair()
+      const valid = new ObjectDeliveryTimeout(100n).toKeyValuePair()
       const parsed = MessageParameters.fromKeyValuePairs([unknown, valid])
       expect(parsed.length).toBe(1)
-      expect(MessageParameter.isDeliveryTimeout(parsed[0]!)).toBe(true)
+      expect(MessageParameter.isObjectDeliveryTimeout(parsed[0]!)).toBe(true)
     })
   })
 
   describe('applyMessageParameterUpdate', () => {
     test('replaces existing parameter and appends new ones', () => {
       const current: MessageParameter[] = [new SubscriberPriority(100), new Forward(true)]
-      applyMessageParameterUpdate(current, [new SubscriberPriority(50), new DeliveryTimeout(500n)])
+      applyMessageParameterUpdate(current, [new SubscriberPriority(50), new ObjectDeliveryTimeout(500n)])
       expect(current.length).toBe(3)
       expect(current.some((p) => MessageParameter.isSubscriberPriority(p) && p.priority === 50)).toBe(true)
       expect(current.some((p) => MessageParameter.isForward(p) && p.forward === true)).toBe(true)
-      expect(current.some((p) => MessageParameter.isDeliveryTimeout(p) && p.timeout === 500n)).toBe(true)
+      expect(current.some((p) => MessageParameter.isObjectDeliveryTimeout(p) && p.timeout === 500n)).toBe(true)
     })
   })
 

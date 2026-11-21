@@ -16,29 +16,23 @@
 
 import { FrozenByteBuffer } from '../common/byte_buffer'
 import { ControlMessageType, FetchType } from './constant'
+import { PublishBlocked } from './publish_blocked'
 import { PublishNamespace } from './publish_namespace'
-import { PublishNamespaceCancel } from './publish_namespace_cancel'
 import { Namespace } from './namespace'
 import { NamespaceDone } from './namespace_done'
-import { ClientSetup } from './client_setup'
+import { Setup } from './setup'
 import { Fetch } from './fetch'
-import { FetchCancel } from './fetch_cancel'
 import { FetchOk } from './fetch_ok'
 import { GoAway } from './goaway'
-import { MaxRequestId } from './max_request_id'
-import { ServerSetup } from './server_setup'
 import { Subscribe } from './subscribe'
 import { PublishDone } from './publish_done'
 import { Publish } from './publish'
-import { PublishOk } from './publish_ok'
 import { SubscribeOk } from './subscribe_ok'
 import { RequestUpdate } from './request_update'
-import { RequestsBlocked } from './requests_blocked'
 import { TrackStatus } from './track_status'
-import { PublishNamespaceDone } from './publish_namespace_done'
-import { Unsubscribe } from './unsubscribe'
 import { SubscribeNamespace } from './subscribe_namespace'
-import { UnsubscribeNamespace } from './unsubscribe_namespace'
+import { SubscribeTracks } from './subscribe_tracks'
+import { Switch } from './switch'
 import { NotEnoughBytesError } from '../error/error'
 import { Tuple } from '../common'
 import { AuthorizationToken } from '../parameter/common/authorization_token'
@@ -47,30 +41,26 @@ import { RequestError } from './request_error'
 
 export type ControlMessage =
   | Publish
-  | PublishOk
+  | PublishBlocked
   | PublishDone
   | PublishNamespace
-  | PublishNamespaceCancel
   | Namespace
   | NamespaceDone
-  | ClientSetup
+  | Setup
   | Fetch
-  | FetchCancel
   | FetchOk
   | GoAway
-  | MaxRequestId
-  | ServerSetup
   | Subscribe
   | RequestError
   | SubscribeOk
   | RequestUpdate
-  | RequestsBlocked
   | TrackStatus
-  | PublishNamespaceDone
-  | Unsubscribe
   | SubscribeNamespace
-  | UnsubscribeNamespace
+  | SubscribeTracks
   | RequestOk
+  // moqtail-local extension (0x22), not a draft-18 type: it is sent but never parsed,
+  // so `deserialize` below has no case for it and `tryFrom` rejects the codepoint.
+  | Switch
 
 export namespace ControlMessage {
   export function deserialize(buf: FrozenByteBuffer): ControlMessage {
@@ -84,14 +74,14 @@ export namespace ControlMessage {
     switch (messageType) {
       case ControlMessageType.Publish:
         return Publish.parsePayload(payload)
+      // PUBLISH_OK (0x1E) is a REQUEST_OK alias with no body of its own: PUBLISH is
+      // answered by REQUEST_OK. Parse its body as REQUEST_OK.
       case ControlMessageType.PublishOk:
-        return PublishOk.parsePayload(payload)
+        return RequestOk.parsePayload(payload)
       case ControlMessageType.PublishDone:
         return PublishDone.parsePayload(payload)
       case ControlMessageType.PublishNamespace:
         return PublishNamespace.parsePayload(payload)
-      case ControlMessageType.PublishNamespaceCancel:
-        return PublishNamespaceCancel.parsePayload(payload)
       case ControlMessageType.Namespace:
         return Namespace.parsePayload(payload)
       case ControlMessageType.NamespaceDone:
@@ -100,44 +90,28 @@ export namespace ControlMessage {
         return RequestOk.parsePayload(payload)
       case ControlMessageType.RequestError:
         return RequestError.parsePayload(payload)
-      case ControlMessageType.ClientSetup:
-        return ClientSetup.parsePayload(payload)
       case ControlMessageType.Fetch:
         return Fetch.parsePayload(payload)
-      case ControlMessageType.FetchCancel:
-        return FetchCancel.parsePayload(payload)
       case ControlMessageType.FetchOk:
         return FetchOk.parsePayload(payload)
       case ControlMessageType.GoAway:
         return GoAway.parsePayload(payload)
-      case ControlMessageType.MaxRequestId:
-        return MaxRequestId.parsePayload(payload)
-      case ControlMessageType.ServerSetup:
-        return ServerSetup.parsePayload(payload)
       case ControlMessageType.Subscribe:
         return Subscribe.parsePayload(payload)
       case ControlMessageType.SubscribeOk:
         return SubscribeOk.parsePayload(payload)
       case ControlMessageType.RequestUpdate:
         return RequestUpdate.parsePayload(payload)
-      case ControlMessageType.RequestsBlocked:
-        return RequestsBlocked.parsePayload(payload)
       case ControlMessageType.TrackStatus:
         return TrackStatus.parsePayload(payload)
-      case ControlMessageType.PublishNamespaceDone:
-        return PublishNamespaceDone.parsePayload(payload)
-      case ControlMessageType.Unsubscribe:
-        return Unsubscribe.parsePayload(payload)
       case ControlMessageType.SubscribeNamespace:
         return SubscribeNamespace.parsePayload(payload)
-      case ControlMessageType.UnsubscribeNamespace:
-        return UnsubscribeNamespace.parsePayload(payload)
-      case ControlMessageType.Setup:
-        throw new Error('ControlMessageType.Setup (0x2F00) has no message body yet (#256)')
       case ControlMessageType.SubscribeTracks:
-        throw new Error('ControlMessageType.SubscribeTracks (0x51) has no message body yet (#266)')
+        return SubscribeTracks.parsePayload(payload)
+      case ControlMessageType.Setup:
+        return Setup.parsePayload(payload)
       case ControlMessageType.PublishBlocked:
-        throw new Error('ControlMessageType.PublishBlocked (0xF) has no message body yet (#271)')
+        return PublishBlocked.parsePayload(payload)
       default:
         throw new Error(`Unknown or unhandled ControlMessageType: ${messageType}`)
     }
@@ -186,6 +160,19 @@ if (import.meta.vitest) {
         const partial = serialized.slice(0, Math.floor(serialized.length / 2))
         const buf = new FrozenByteBuffer(partial)
         expect(() => ControlMessage.deserialize(buf)).toThrow(NotEnoughBytesError)
+      })
+    })
+
+    describe('RequestOk', () => {
+      test('PUBLISH_OK (0x1E) parses as RequestOk', () => {
+        const requestOk = new RequestOk()
+        const bytes = ControlMessage.serialize(requestOk).toUint8Array()
+        // Table 5 keeps 0x1E but points it at §10.5, REQUEST_OK. Both codepoints are
+        // one-byte varints, so retyping the message is a single-byte edit.
+        bytes[0] = ControlMessageType.PublishOk
+        const deserialized = ControlMessage.deserialize(new FrozenByteBuffer(bytes))
+        expect(deserialized).toBeInstanceOf(RequestOk)
+        expect(deserialized).toEqual(requestOk)
       })
     })
 

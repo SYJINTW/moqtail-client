@@ -26,6 +26,7 @@ import {
   applyMessageParameterUpdate,
 } from '@/model'
 import { SendStream } from '../data_stream'
+import { RequestStream } from '../request_stream'
 import { SubgroupHeader } from '@/model/data/subgroup_header'
 import { MoqtObject } from '@/model/data/object'
 import { SimpleLock } from '../../util/simple_lock'
@@ -114,16 +115,26 @@ export class SubscribePublication {
   #id = Math.floor(Math.random() * 1000000)
 
   /**
+   * Highest group this publication has already opened a stream for or skipped objects of.
+   * A stream for a group at or below it either reopens a subgroup or starts past the
+   * subgroup's first object, so it cannot claim FIRST_OBJECT.
+   */
+  #highestGroupSeen: bigint | undefined
+
+  /**
    * Creates a new SubscribePublication instance.
    * @param client - The MOQT client managing the subscription.
    * @param track - The track being published.
    * @param subscribeMsg - The subscribe message containing subscription details.
+   * @param requestStream - The bidi request stream the SUBSCRIBE arrived on. Every
+   * message this publication sends back to the subscriber goes on it.
    * @param largestLocation - The largest location seen so far, used for determining start location.
    */
   constructor(
     private readonly client: MOQtailClient,
     readonly track: Track,
     private readonly subscribeMsg: Subscribe,
+    private readonly requestStream: RequestStream,
     largestLocation?: Location,
   ) {
     this.#trackAlias = track.trackAlias!
@@ -189,14 +200,9 @@ export class SubscribePublication {
    */
   async done(statusCode: PublishDoneStatusCode): Promise<void> {
     this.#isCompleted = true
-    const publishDone = new PublishDone(
-      this.subscribeMsg.requestId,
-      statusCode,
-      BigInt(this.#streamsOpened),
-      new ReasonPhrase('Subscription ended'),
-    )
+    const publishDone = new PublishDone(statusCode, BigInt(this.#streamsOpened), new ReasonPhrase('Subscription ended'))
     // TODO: Handle track completion, there might be ongoing streams. Wait for all to finish before cleaning the state
-    await this.client.controlStream.send(publishDone)
+    await this.requestStream.send(publishDone)
   }
 
   /**
@@ -218,6 +224,13 @@ export class SubscribePublication {
 
     applyMessageParameterUpdate(this.#parameters, msg.parameters)
   }
+
+  #markGroupSeen(group: bigint): void {
+    if (this.#highestGroupSeen === undefined || group > this.#highestGroupSeen) {
+      this.#highestGroupSeen = group
+    }
+  }
+
   /**
    * Publishes MOQT objects to the subscriber as they become available.
    * Handles stream creation, object writing, and stream closure based on subscription parameters.
@@ -232,12 +245,20 @@ export class SubscribePublication {
       this.done(PublishDoneStatusCode.TrackEnded)
     })
 
+    // Objects produced before the subscription started are never forwarded, so the group they
+    // belong to cannot claim to start at its first object.
+    this.#highestGroupSeen = this.track.trackSource.live.largestLocation?.group
+
     this.#cancelPublishing = this.track.trackSource.live.onNewObject(async (obj: MoqtObject) => {
       if (this.#isCompleted) return
-      if (!this.#forward) return
+      if (!this.#forward) {
+        this.#markGroupSeen(obj.location.group)
+        return
+      }
       if (!this.#isStarted && this.#startLocation.compare(obj.location) <= 0) {
         this.#isStarted = true
       }
+      if (!this.#isStarted) this.#markGroupSeen(obj.location.group)
       if (this.#isStarted) {
         try {
           if (!this.#streams.has(obj.location.group)) {
@@ -247,11 +268,13 @@ export class SubscribePublication {
               const writeStream = await this.client.webTransport.createUnidirectionalStream({
                 sendOrder: this.#streamPriority,
               })
+              const firstObject = this.#highestGroupSeen === undefined || obj.location.group > this.#highestGroupSeen
+              const headerType = obj.getSubgroupHeaderType(true, false, firstObject)
+
               let subgroupId: bigint | undefined
-              if (SubgroupHeaderType.hasExplicitSubgroupId(obj.getSubgroupHeaderType(true)))
-                subgroupId = obj.subgroupId!
+              if (SubgroupHeaderType.hasExplicitSubgroupId(headerType)) subgroupId = obj.subgroupId!
               const header = new SubgroupHeader(
-                obj.getSubgroupHeaderType(true),
+                headerType,
                 this.#trackAlias,
                 obj.location.group,
                 subgroupId,
@@ -260,6 +283,7 @@ export class SubscribePublication {
               const sendStream = await SendStream.new(writeStream, header)
               this.#streams.set(obj.location.group, sendStream)
               this.#streamsOpened++
+              this.#markGroupSeen(obj.location.group)
             }
             await this.#lock.release()
           }

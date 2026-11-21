@@ -17,43 +17,48 @@
 import { BaseByteBuffer, ByteBuffer, FrozenByteBuffer } from '../common/byte_buffer'
 import { ControlMessageType } from './constant'
 import { LengthExceedsMaxError } from '../error/error'
-import { MessageParameter, MessageParameters } from '../parameter/message_parameter'
-import { TrackExtension } from '../extension_header/track_extension'
-import { deserializeKvpList, serializeKvpList } from '../common/pair'
+import {
+  MessageParameter,
+  MessageParameters,
+  deserializeMessageParameterKvps,
+  serializeMessageParameterKvps,
+} from '../parameter/message_parameter'
+import { TrackProperty } from '../property/track_property'
 
 import { Location } from '../common/location'
 import { GroupOrder } from './constant'
-import { DeliveryTimeoutExtension } from '../extension_header/track_extension'
+import { ObjectDeliveryTimeoutProperty } from '../property/track_property'
 import { Expires } from '../parameter/message/expires'
 import { LargestObject } from '../parameter/message/largest_object'
 import { GroupOrderParam } from '../parameter/message/group_order_param'
-import { DeliveryTimeout } from '../parameter/message/delivery_timeout'
+import { ObjectDeliveryTimeout } from '../parameter/message/object_delivery_timeout'
 
+/**
+ * SUBSCRIBE_OK (0x4) keeps a body of its own rather than folding into REQUEST_OK, but
+ * like every other response it carries no Request ID: the request stream it arrives on
+ * identifies the request (§10.1).
+ */
 export class SubscribeOk {
-  requestId: bigint
   trackAlias: bigint
   parameters: MessageParameter[]
-  trackExtensions: TrackExtension[]
+  trackProperties: TrackProperty[]
 
-  private constructor(
-    requestId: bigint,
-    trackAlias: bigint,
-    parameters: MessageParameter[],
-    trackExtensions: TrackExtension[],
-  ) {
-    this.requestId = requestId
+  private constructor(trackAlias: bigint, parameters: MessageParameter[], trackProperties: TrackProperty[]) {
     this.trackAlias = trackAlias
     this.parameters = parameters
-    this.trackExtensions = trackExtensions
+    this.trackProperties = trackProperties
   }
 
   static create(
-    requestId: bigint,
     trackAlias: bigint,
     parameters: MessageParameter[],
-    trackExtensions: TrackExtension[] = [],
+    trackProperties: TrackProperty[] = [],
   ): SubscribeOk {
-    return new SubscribeOk(requestId, trackAlias, parameters, trackExtensions)
+    return new SubscribeOk(trackAlias, parameters, trackProperties)
+  }
+
+  getType(): ControlMessageType {
+    return ControlMessageType.SubscribeOk
   }
 
   serialize(): FrozenByteBuffer {
@@ -61,11 +66,10 @@ export class SubscribeOk {
     buf.putVI(ControlMessageType.SubscribeOk)
 
     const payload = new ByteBuffer()
-    payload.putVI(this.requestId)
     payload.putVI(this.trackAlias)
     payload.putVI(this.parameters.length)
-    payload.putBytes(serializeKvpList(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
-    TrackExtension.serializeInto(this.trackExtensions, payload)
+    payload.putBytes(serializeMessageParameterKvps(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
+    TrackProperty.serializeInto(this.trackProperties, payload)
     const payloadBytes = payload.toUint8Array()
     if (payloadBytes.length > 0xffff) {
       throw new LengthExceedsMaxError('SubscribeOk::serialize(payloadBytes.length)', 0xffff, payloadBytes.length)
@@ -76,13 +80,12 @@ export class SubscribeOk {
   }
 
   static parsePayload(buf: BaseByteBuffer): SubscribeOk {
-    const requestId = buf.getVI()
     const trackAlias = buf.getVI()
     const paramCount = buf.getNumberVI()
-    const rawParams = deserializeKvpList(buf, paramCount)
+    const rawParams = deserializeMessageParameterKvps(buf, paramCount)
     const parameters = MessageParameters.fromKeyValuePairs(rawParams)
-    const trackExtensions = TrackExtension.deserializeAll(buf)
-    return new SubscribeOk(requestId, trackAlias, parameters, trackExtensions)
+    const trackProperties = TrackProperty.deserializeAll(buf)
+    return new SubscribeOk(trackAlias, parameters, trackProperties)
   }
 }
 
@@ -91,53 +94,49 @@ if (import.meta.vitest) {
 
   describe('SubscribeOk', () => {
     test('roundtrip', () => {
-      const requestId = 145136n
       const trackAlias = 999n
       const largestLocation = new Location(34n, 0n)
       const parameters = [
         new Expires(16n),
         new GroupOrderParam(GroupOrder.Ascending),
         new LargestObject(largestLocation),
-        new DeliveryTimeout(100n),
+        new ObjectDeliveryTimeout(100n),
       ]
-      const subscribeOk = SubscribeOk.create(requestId, trackAlias, parameters)
+      const subscribeOk = SubscribeOk.create(trackAlias, parameters)
       const frozen = subscribeOk.serialize()
       const msgType = frozen.getVI()
       expect(msgType).toBe(BigInt(ControlMessageType.SubscribeOk))
       const msgLength = frozen.getU16()
       expect(msgLength).toBe(frozen.remaining)
       const deserialized = SubscribeOk.parsePayload(frozen)
-      expect(deserialized.requestId).toBe(subscribeOk.requestId)
       expect(deserialized.trackAlias).toBe(subscribeOk.trackAlias)
       expect(deserialized.parameters.length).toBe(4)
-      expect(deserialized.trackExtensions.length).toBe(0)
+      expect(deserialized.trackProperties.length).toBe(0)
       expect(frozen.remaining).toBe(0)
     })
 
-    test('roundtrip with track extensions', () => {
+    test('roundtrip with track properties', () => {
       const subscribeOk = SubscribeOk.create(
-        145136n,
         999n,
         [new Expires(16n), new LargestObject(new Location(34n, 0n))],
-        [new DeliveryTimeoutExtension(5000n)],
+        [new ObjectDeliveryTimeoutProperty(5000n)],
       )
       const frozen = subscribeOk.serialize()
       frozen.getVI() // message type
       const msgLength = frozen.getU16()
       const payload = new FrozenByteBuffer(frozen.getBytes(msgLength))
       const deserialized = SubscribeOk.parsePayload(payload)
-      expect(deserialized.trackExtensions.length).toBe(1)
-      expect(deserialized.trackExtensions[0]).toBeInstanceOf(DeliveryTimeoutExtension)
+      expect(deserialized.trackProperties.length).toBe(1)
+      expect(deserialized.trackProperties[0]).toBeInstanceOf(ObjectDeliveryTimeoutProperty)
       expect(payload.remaining).toBe(0)
     })
 
     test('excess roundtrip', () => {
-      const requestId = 145136n
       const trackAlias = 999n
-      const subscribeOk = SubscribeOk.create(requestId, trackAlias, [
+      const subscribeOk = SubscribeOk.create(trackAlias, [
         new Expires(16n),
         new LargestObject(new Location(34n, 0n)),
-        new DeliveryTimeout(100n),
+        new ObjectDeliveryTimeout(100n),
       ])
       const serialized = subscribeOk.serialize().toUint8Array()
       const excess = new Uint8Array([9, 1, 1])
@@ -151,7 +150,6 @@ if (import.meta.vitest) {
       expect(msgLength).toBe(frozen.remaining - 3)
       const payload = new FrozenByteBuffer(frozen.getBytes(msgLength))
       const deserialized = SubscribeOk.parsePayload(payload)
-      expect(deserialized.requestId).toBe(subscribeOk.requestId)
       expect(deserialized.trackAlias).toBe(subscribeOk.trackAlias)
       expect(deserialized.parameters.length).toBe(3)
       expect(payload.remaining).toBe(0)
@@ -159,10 +157,7 @@ if (import.meta.vitest) {
     })
 
     test('partial message', () => {
-      const subscribeOk = SubscribeOk.create(145136n, 999n, [
-        new Expires(16n),
-        new LargestObject(new Location(34n, 0n)),
-      ])
+      const subscribeOk = SubscribeOk.create(999n, [new Expires(16n), new LargestObject(new Location(34n, 0n))])
       const serialized = subscribeOk.serialize().toUint8Array()
       const upper = Math.floor(serialized.length / 2)
       const partial = serialized.slice(0, upper)

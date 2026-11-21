@@ -18,11 +18,15 @@ import { BaseByteBuffer, ByteBuffer, FrozenByteBuffer } from '../common/byte_buf
 import { LengthExceedsMaxError } from '../error/error'
 import { ControlMessageType } from './constant'
 import { FullTrackName } from '../data'
-import { MessageParameter, MessageParameters } from '../parameter/message_parameter'
-import { TrackExtension, DeliveryTimeoutExtension } from '../extension_header/track_extension'
-import { DeliveryTimeout } from '../parameter/message/delivery_timeout'
+import {
+  MessageParameter,
+  MessageParameters,
+  deserializeMessageParameterKvps,
+  serializeMessageParameterKvps,
+} from '../parameter/message_parameter'
+import { TrackProperty, ObjectDeliveryTimeoutProperty } from '../property/track_property'
+import { ObjectDeliveryTimeout } from '../parameter/message/object_delivery_timeout'
 import { Forward } from '../parameter/message/forward'
-import { deserializeKvpList, serializeKvpList } from '../common/pair'
 
 export class Publish {
   constructor(
@@ -30,7 +34,7 @@ export class Publish {
     public readonly fullTrackName: FullTrackName,
     public readonly trackAlias: bigint,
     public readonly parameters: MessageParameter[],
-    public readonly trackExtensions: TrackExtension[] = [],
+    public readonly trackProperties: TrackProperty[] = [],
   ) {}
 
   getType(): ControlMessageType {
@@ -45,8 +49,8 @@ export class Publish {
     payload.putBytes(this.fullTrackName.serialize().toUint8Array())
     payload.putVI(this.trackAlias)
     payload.putVI(this.parameters.length)
-    payload.putBytes(serializeKvpList(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
-    TrackExtension.serializeInto(this.trackExtensions, payload)
+    payload.putBytes(serializeMessageParameterKvps(this.parameters.map((p) => p.toKeyValuePair())).toUint8Array())
+    TrackProperty.serializeInto(this.trackProperties, payload)
     const payloadBytes = payload.toUint8Array()
     if (payloadBytes.length > 0xffff) {
       throw new LengthExceedsMaxError('Publish::serialize(payloadBytes.length)', 0xffff, payloadBytes.length)
@@ -61,10 +65,10 @@ export class Publish {
     const fullTrackName = buf.getFullTrackName()
     const trackAlias = buf.getVI()
     const paramCount = buf.getNumberVI()
-    const rawParams = deserializeKvpList(buf, paramCount)
+    const rawParams = deserializeMessageParameterKvps(buf, paramCount)
     const parameters = MessageParameters.fromKeyValuePairs(rawParams)
-    const trackExtensions = TrackExtension.deserializeAll(buf)
-    return new Publish(requestId, fullTrackName, trackAlias, parameters, trackExtensions)
+    const trackProperties = TrackProperty.deserializeAll(buf)
+    return new Publish(requestId, fullTrackName, trackAlias, parameters, trackProperties)
   }
 }
 
@@ -76,7 +80,7 @@ if (import.meta.vitest) {
       const requestId = 12345n
       const fullTrackName = FullTrackName.tryNew('video/stream', 'camera1')
       const trackAlias = 123n
-      const parameters = [new DeliveryTimeout(500n), new Forward(true)]
+      const parameters = [new ObjectDeliveryTimeout(500n), new Forward(true)]
       const publish = new Publish(requestId, fullTrackName, trackAlias, parameters)
 
       const frozen = publish.serialize()
@@ -90,7 +94,7 @@ if (import.meta.vitest) {
       expect(deserialized.fullTrackName.name).toEqual(publish.fullTrackName.name)
       expect(deserialized.trackAlias).toBe(publish.trackAlias)
       expect(deserialized.parameters.length).toBe(2)
-      expect(deserialized.trackExtensions.length).toBe(0)
+      expect(deserialized.trackProperties.length).toBe(0)
       expect(frozen.remaining).toBe(0)
     })
 
@@ -111,17 +115,17 @@ if (import.meta.vitest) {
       expect(frozen.remaining).toBe(0)
     })
 
-    test('roundtrip with track extensions', () => {
+    test('roundtrip with track properties', () => {
       const requestId = 12345n
       const fullTrackName = FullTrackName.tryNew('video/stream', 'camera1')
-      const publish = new Publish(requestId, fullTrackName, 1n, [], [new DeliveryTimeoutExtension(3000n)])
+      const publish = new Publish(requestId, fullTrackName, 1n, [], [new ObjectDeliveryTimeoutProperty(3000n)])
       const frozen = publish.serialize()
       frozen.getVI() // message type
       const msgLength = frozen.getU16()
       const payload = new FrozenByteBuffer(frozen.getBytes(msgLength))
       const deserialized = Publish.parsePayload(payload)
-      expect(deserialized.trackExtensions.length).toBe(1)
-      expect(deserialized.trackExtensions[0]).toBeInstanceOf(DeliveryTimeoutExtension)
+      expect(deserialized.trackProperties.length).toBe(1)
+      expect(deserialized.trackProperties[0]).toBeInstanceOf(ObjectDeliveryTimeoutProperty)
       expect(payload.remaining).toBe(0)
     })
 
@@ -129,7 +133,7 @@ if (import.meta.vitest) {
       const requestId = 12345n
       const fullTrackName = FullTrackName.tryNew('video/stream', 'camera1')
       const trackAlias = 123n
-      const parameters = [new DeliveryTimeout(500n)]
+      const parameters = [new ObjectDeliveryTimeout(500n)]
       const publish = new Publish(requestId, fullTrackName, trackAlias, parameters)
       const serialized = publish.serialize().toUint8Array()
       const excess = new Uint8Array([9, 1, 1])
@@ -153,7 +157,7 @@ if (import.meta.vitest) {
     test('partial message', () => {
       const requestId = 12345n
       const fullTrackName = FullTrackName.tryNew('video/stream', 'camera1')
-      const publish = new Publish(requestId, fullTrackName, 123n, [new DeliveryTimeout(500n)])
+      const publish = new Publish(requestId, fullTrackName, 123n, [new ObjectDeliveryTimeout(500n)])
       const serialized = publish.serialize().toUint8Array()
       const upper = Math.floor(serialized.length / 2)
       const partial = serialized.slice(0, upper)

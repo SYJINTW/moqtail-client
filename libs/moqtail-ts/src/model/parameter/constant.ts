@@ -16,51 +16,70 @@
 
 import { InvalidTypeError } from '../error'
 
-export enum SetupParameterType {
+export enum SetupOptionType {
   Path = 0x01,
-  MaxRequestId = 0x02,
   AuthorizationToken = 0x03,
   MaxAuthTokenCacheSize = 0x04,
+  /** Raw-QUIC only. Client-only; MUST NOT be sent over WebTransport (draft-18 §10.3.1.1). */
+  Authority = 0x05,
+  MoqtImplementation = 0x07,
 }
 
-export function setupParameterTypeFromNumber(value: number): SetupParameterType {
+export function setupOptionTypeFromNumber(value: number): SetupOptionType {
   switch (value) {
     case 0x01:
-      return SetupParameterType.Path
-    case 0x02:
-      return SetupParameterType.MaxRequestId
+      return SetupOptionType.Path
     case 0x03:
-      return SetupParameterType.AuthorizationToken
+      return SetupOptionType.AuthorizationToken
     case 0x04:
-      return SetupParameterType.MaxAuthTokenCacheSize
+      return SetupOptionType.MaxAuthTokenCacheSize
+    case 0x05:
+      return SetupOptionType.Authority
+    case 0x07:
+      return SetupOptionType.MoqtImplementation
     default:
-      throw new InvalidTypeError('setupParameterTypeFromNumber', `Invalid setup parameter type: ${value}`)
+      throw new InvalidTypeError('setupOptionTypeFromNumber', `Invalid setup option type: ${value}`)
   }
 }
 
 export enum MessageParameterType {
-  DeliveryTimeout = 0x02,
+  ObjectDeliveryTimeout = 0x02,
   AuthorizationToken = 0x03,
+  RendezvousTimeout = 0x04,
+  SubgroupDeliveryTimeout = 0x06,
   Expires = 0x08,
   LargestObject = 0x09,
+  FillTimeout = 0x0a,
   Forward = 0x10,
   SubscriberPriority = 0x20,
   SubscriptionFilter = 0x21,
   GroupOrder = 0x22,
   NewGroupRequest = 0x32,
+  /**
+   * Registered codepoint with no typed parameter yet: its consumer is REQUEST_UPDATE for
+   * SUBSCRIBE_TRACKS (TS-11), and the value is a Track Namespace tuple rather than the
+   * varint its even Type implies.
+   */
+  TrackNamespacePrefix = 0x34,
 }
 
 export function messageParameterTypeFromNumber(value: bigint | number): MessageParameterType {
   const numValue = Number(value)
   switch (numValue) {
     case 0x02:
-      return MessageParameterType.DeliveryTimeout
+      return MessageParameterType.ObjectDeliveryTimeout
     case 0x03:
       return MessageParameterType.AuthorizationToken
+    case 0x04:
+      return MessageParameterType.RendezvousTimeout
+    case 0x06:
+      return MessageParameterType.SubgroupDeliveryTimeout
     case 0x08:
       return MessageParameterType.Expires
     case 0x09:
       return MessageParameterType.LargestObject
+    case 0x0a:
+      return MessageParameterType.FillTimeout
     case 0x10:
       return MessageParameterType.Forward
     case 0x20:
@@ -71,6 +90,8 @@ export function messageParameterTypeFromNumber(value: bigint | number): MessageP
       return MessageParameterType.GroupOrder
     case 0x32:
       return MessageParameterType.NewGroupRequest
+    case 0x34:
+      return MessageParameterType.TrackNamespacePrefix
     default:
       throw new InvalidTypeError('messageParameterTypeFromNumber', `Unknown message parameter type: ${value}`)
   }
@@ -106,13 +127,9 @@ if (import.meta.vitest) {
   describe('draft-18 conformance', () => {
     const fixture = async () => await import('../../../test/conformance')
 
-    test('SetupParameterType matches parameter_types.json', async () => {
+    test('SetupOptionType matches parameter_types.json', async () => {
       const { parameterTypes, assertRegistry, pascalIdent } = await fixture()
-      assertRegistry(
-        parameterTypes().setup_options,
-        pascalIdent(),
-        (codepoint) => SetupParameterType[Number(codepoint)],
-      )
+      assertRegistry(parameterTypes().setup_options, pascalIdent(), (codepoint) => SetupOptionType[Number(codepoint)])
     })
 
     test('MessageParameterType matches parameter_types.json', async () => {

@@ -24,42 +24,49 @@ import {
   SubgroupObject,
 } from '../model/data'
 import { FetchObjectContext } from '../model/data/fetch_object'
+import { GroupOrder } from '../model/control/constant'
 import { ObjectForwardingPreference } from '../model/data/constant'
 import { Header } from '../model/data/header'
 import { NotEnoughBytesError, ProtocolViolationError, TimeoutError } from '../model/error/error'
+import { StreamResetCode } from '../model/error/stream_reset'
+import { asStreamResetError, streamResetCodeOf, streamResetReason } from './util/stream_reset'
 import { logger } from '../util/logger'
 
 export class SendStream {
   #lastObjectId?: bigint
   #fetchPrevCtx?: FetchObjectContext
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>
+  readonly #groupOrder: GroupOrder
   readonly onDataSent?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void
   private constructor(
     readonly header: Header,
     writer: WritableStreamDefaultWriter<Uint8Array>,
     onDataSent?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void,
+    groupOrder: GroupOrder = GroupOrder.Original,
   ) {
     if (onDataSent) this.onDataSent = onDataSent
     this.#writer = writer
+    this.#groupOrder = groupOrder
   }
 
   static async new(
     writeStream: WritableStream<Uint8Array>,
     header: Header,
     onDataSent?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void,
+    groupOrder: GroupOrder = GroupOrder.Original,
   ): Promise<SendStream> {
     const writer = writeStream.getWriter()
     const serializedHeader = header.serialize().toUint8Array()
     await writer.write(serializedHeader)
     if (onDataSent) onDataSent(header)
     logger.debug('data_stream', `SendStream opened type=${header.type}`)
-    return new SendStream(header, writer, onDataSent)
+    return new SendStream(header, writer, onDataSent, groupOrder)
   }
 
   async write(object: FetchObject | SubgroupObject): Promise<void> {
     let serializedObject: Uint8Array
     if (object instanceof FetchObject) {
-      serializedObject = object.serialize(this.#fetchPrevCtx).toUint8Array()
+      serializedObject = object.serialize(this.#fetchPrevCtx, this.#groupOrder).toUint8Array()
       const newCtx = object.toContext()
       if (newCtx) this.#fetchPrevCtx = newCtx
     } else {
@@ -87,6 +94,12 @@ export class SendStream {
       await this.#writer.close()
     }
   }
+
+  /** Abruptly tears the stream down, so the peer reads back `code` (§3.3.3). */
+  async reset(code: StreamResetCode): Promise<void> {
+    logger.debug('data_stream', `SendStream reset type=${this.header.type} code=${code}`)
+    await this.#writer.abort(streamResetReason(code)).catch(() => {})
+  }
 }
 
 function withTimeout<T>(promise: Promise<T>, ms?: number, errorMsg?: string): Promise<T> {
@@ -103,6 +116,7 @@ export class RecvStream {
   readonly #partialDataTimeout: number | undefined
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>
   readonly #internalBuffer: ByteBuffer
+  readonly #groupOrder: GroupOrder
   readonly onDataReceived?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void
   private constructor(
     readonly header: Header,
@@ -110,21 +124,29 @@ export class RecvStream {
     internalBuffer: ByteBuffer,
     partialDataTimeout?: number,
     onDataReceived?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void,
+    groupOrder: GroupOrder = GroupOrder.Original,
   ) {
     this.#reader = reader
     this.#internalBuffer = internalBuffer
     this.#partialDataTimeout = partialDataTimeout
+    this.#groupOrder = groupOrder
     if (onDataReceived) this.onDataReceived = onDataReceived
     this.stream = new ReadableStream<FetchObject | SubgroupObject>({
       start: (controller) => this.#ingestLoop(controller),
-      cancel: () => this.#reader.cancel(),
+      // Forwarded, not dropped: the reason is what carries the reset code to the peer.
+      cancel: (reason) => this.#reader.cancel(reason),
     })
   }
 
+  /**
+   * @param resolveGroupOrder - Consulted once the FETCH header names its request, since
+   *   Group ID deltas on the stream are signed by the Group Order the request negotiated.
+   */
   static async new(
     readStream: ReadableStream<Uint8Array>,
     partialDataTimeout?: number,
     onDataReceived?: (data: SubgroupObject | SubgroupHeader | FetchObject | FetchHeader) => void,
+    resolveGroupOrder?: (header: Header) => GroupOrder,
   ): Promise<RecvStream> {
     const reader = readStream.getReader()
     const internalBuffer = new ByteBuffer()
@@ -171,14 +193,16 @@ export class RecvStream {
         }
       }
     } catch (error) {
-      // Cleanup on error
-      await reader.cancel(error).catch(() => {})
+      await reader.cancel(streamResetReason(StreamResetCode.InternalError)).catch(() => {})
       reader.releaseLock()
-      throw error
+      throw asStreamResetError('RecvStream.new', error)
     }
     if (onDataReceived) onDataReceived(headerInstance)
     logger.debug('data_stream', `RecvStream opened type=${headerInstance.type}`)
-    return new RecvStream(headerInstance, reader, internalBuffer, partialDataTimeout, onDataReceived)
+    // Resolved before the ingest loop starts: the first object may already be buffered.
+    const groupOrder =
+      Header.isFetch(headerInstance) && resolveGroupOrder ? resolveGroupOrder(headerInstance) : GroupOrder.Original
+    return new RecvStream(headerInstance, reader, internalBuffer, partialDataTimeout, onDataReceived, groupOrder)
   }
 
   async #ingestLoop(controller: ReadableStreamDefaultController<FetchObject | SubgroupObject>) {
@@ -192,13 +216,13 @@ export class RecvStream {
             this.#internalBuffer.checkpoint()
             let object: FetchObject | SubgroupObject
             if (Header.isFetch(this.header)) {
-              object = FetchObject.deserialize(this.#internalBuffer, fetchPrevCtx)
+              object = FetchObject.deserialize(this.#internalBuffer, fetchPrevCtx, this.#groupOrder)
               const newCtx = object.toContext()
               if (newCtx) fetchPrevCtx = newCtx
             } else {
               object = SubgroupObject.deserialize(
                 this.#internalBuffer,
-                SubgroupHeaderType.hasExtensions(this.header.type),
+                SubgroupHeaderType.hasProperties(this.header.type),
                 previousObjectId,
               )
               previousObjectId = object.objectId
@@ -253,11 +277,27 @@ export class RecvStream {
         }
       }
     } catch (error) {
-      logger.error('data_stream', 'RecvStream ingest loop error', error)
-      // Cleanup on error
-      await this.#reader.cancel(error).catch(() => {})
-      controller.error(error)
+      const peerReset = streamResetCodeOf(error)
+      if (peerReset !== undefined) {
+        // The peer reset the stream. That is an ordinary way for one to end in
+        // draft-18, which replaced UNSUBSCRIBE and FETCH_CANCEL with resets, so it is
+        // not an error here -- and there is nothing to cancel back on a stream the
+        // peer has already torn down.
+        logger.debug('data_stream', `RecvStream reset by peer code=${StreamResetCode[peerReset]}`)
+      } else {
+        logger.error('data_stream', 'RecvStream ingest loop error', error)
+        await this.#reader.cancel(streamResetReason(StreamResetCode.InternalError)).catch(() => {})
+      }
+      // Either way the consumer is told, so a half-read stream is never mistaken for
+      // one that ended cleanly.
+      controller.error(asStreamResetError('RecvStream', error))
     }
+  }
+
+  /** Asks the peer to stop sending on this stream, reporting `code` (§3.3.3). */
+  async stopSending(code: StreamResetCode): Promise<void> {
+    logger.debug('data_stream', `RecvStream stopSending type=${this.header.type} code=${code}`)
+    await this.#reader.cancel(streamResetReason(code)).catch(() => {})
   }
 }
 
@@ -377,6 +417,53 @@ if (import.meta.vitest) {
       ).rejects.toThrow(/Out-of-order object detected/)
 
       await sendStream.close()
+    })
+  })
+
+  describe('stream reset codes', () => {
+    const header = () => Header.newFetch(FetchHeaderType.Type0x05, 5n)
+
+    /** A SendStream over a writable that records what it was aborted with. */
+    async function sender(): Promise<{ send: SendStream; reason: () => unknown }> {
+      let reason: unknown
+      const writable = new WritableStream<Uint8Array>({
+        write: () => {},
+        abort: (r) => {
+          reason = r
+        },
+      })
+      return { send: await SendStream.new(writable, header()), reason: () => reason }
+    }
+
+    /** A RecvStream over a readable that records what it was cancelled with. */
+    async function receiver(): Promise<{ recv: RecvStream; reason: () => unknown }> {
+      let reason: unknown
+      const bytes = header().serialize().toUint8Array()
+      const readable = new ReadableStream<Uint8Array>({
+        start: (controller) => controller.enqueue(bytes),
+        cancel: (r) => {
+          reason = r
+        },
+      })
+      return { recv: await RecvStream.new(readable), reason: () => reason }
+    }
+
+    test('SendStream.reset aborts with a numeric code the peer can read back', async () => {
+      const { send, reason } = await sender()
+      await send.reset(StreamResetCode.DeliveryTimeout)
+      expect(streamResetCodeOf(reason())).toBe(StreamResetCode.DeliveryTimeout)
+    })
+
+    test('RecvStream.stopSending cancels with a numeric code', async () => {
+      const { recv, reason } = await receiver()
+      await recv.stopSending(StreamResetCode.TooFarBehind)
+      expect(streamResetCodeOf(reason())).toBe(StreamResetCode.TooFarBehind)
+    })
+
+    test('cancelling the object stream forwards the code to the transport', async () => {
+      const { recv, reason } = await receiver()
+      await recv.stream.getReader().cancel(streamResetReason(StreamResetCode.DeliveryTimeout))
+      expect(streamResetCodeOf(reason())).toBe(StreamResetCode.DeliveryTimeout)
     })
   })
 }

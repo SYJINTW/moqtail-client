@@ -22,9 +22,12 @@ import {
   InternalError,
   Location,
   MOQtailError,
+  MessageParameter,
   MoqtObject,
 } from '@/model'
 import { FetchObjectContext } from '@/model/data/fetch_object'
+import { StreamResetCode } from '@/model/error/stream_reset'
+import { streamResetReason } from '../util/stream_reset'
 import { MOQtailClient } from '../client'
 import { Track } from '../track/track'
 import { SubscribePublication } from './subscribe'
@@ -90,6 +93,16 @@ export class FetchPublication {
     this.#isCanceled = true
   }
 
+  /**
+   * Resets the data stream this fetch is being delivered on, which §10.9.1 requires when
+   * a REQUEST_UPDATE for a FETCH fails.
+   */
+  async resetDataStream(code: StreamResetCode): Promise<void> {
+    logger.debug('publication/fetch', `reset data stream requestId=${this.#requestId} code=${code}`)
+    this.#isCanceled = true
+    await this.#writer?.abort(streamResetReason(code)).catch(() => {})
+  }
+
   async publish(): Promise<void> {
     if (this.#isCanceled) return
     if (!this.#track.trackSource.past) throw new MOQtailError('FetchPublication.publish, Track does not support fetch')
@@ -104,16 +117,19 @@ export class FetchPublication {
       this.#writer = this.#stream.getWriter()
       const header = new FetchHeader(FetchHeaderType.Type0x05, this.#requestId)
       await this.#writer.write(header)
+      // Signs the Group ID deltas below. Note the objects are not yet reordered to match
+      // (see the TODO above), so a Descending request is rejected by the encoder.
+      const groupOrder = MessageParameter.groupOrderOf(this.#msg.parameters)
       let fetchPrevCtx: FetchObjectContext | undefined = undefined
       for (const obj of this.#objects) {
         if (this.#isCanceled) {
           logger.debug('publication/fetch', `aborted during publish requestId=${this.#requestId}`)
-          await this.#writer.abort('Fetch cancelled during publish')
+          await this.#writer.abort(streamResetReason(StreamResetCode.Cancelled))
           this.#client.publications.delete(this.#requestId)
           return
         }
         const fetchObj = obj.tryIntoFetchObject()
-        await this.#writer.write(fetchObj.serialize(fetchPrevCtx).toUint8Array())
+        await this.#writer.write(fetchObj.serialize(fetchPrevCtx, groupOrder).toUint8Array())
         const newCtx = fetchObj.toContext()
         if (newCtx) fetchPrevCtx = newCtx
       }
@@ -121,7 +137,9 @@ export class FetchPublication {
       logger.debug('publication/fetch', `published requestId=${this.#requestId} objects=${this.#objects.length}`)
       this.#client.publications.delete(this.#requestId)
     } catch (error: unknown) {
-      await this.#writer?.abort('Fetch failed during publish')
+      // A write that fails because the stream was reset on purpose is not a failure.
+      if (this.#isCanceled) return
+      await this.#writer?.abort(streamResetReason(StreamResetCode.InternalError))
       const message = error instanceof Error ? error.message : String(error)
       logger.error('publication/fetch', `publish failed requestId=${this.#requestId}`, message)
       throw new InternalError('FetchPublication.publish', `Failed to publish: ${message}`)
