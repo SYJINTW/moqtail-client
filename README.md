@@ -4,7 +4,7 @@ This repository is a fork of [MOQtail](https://github.com/moqtail/moqtail) that 
 
 **Keep this README fresh: update it in the same change as the code (user 2026-11-14).** Allowed values of every flag are enums in the code (`apps/*/src/cli.rs`, `apps/relay/src/server/config.rs`) and shown by `--help`; this file does not list them. Agent-facing code map: `CLAUDE.md`.
 
-This README covers the three programs used by the testbed. For the upstream protocol library and the TypeScript client, see [README.old.md](README.old.md).
+This README covers the three programs used by the testbed. For the upstream protocol library and the TypeScript client, see [README.old.md](README.old.md). The client README as it stood on `main` before the testbed rewrite (YC's, commit dce0d94 "Update readme": LapisGS, LMG and mesh renderers, live window) is kept in [README_old.md](README_old.md).
 
 ## The three programs
 
