@@ -77,10 +77,12 @@ pub enum Command {
   SubscribeTracks,
   /// Fetch specific object ranges from a track
   Fetch,
-  /// Publish the pose from MOQ_TRACE_PATH, log the Gaussians the server sends (viewer.rs)
-  VcutsView,
-  /// Subscribe to catalog tracks and set their priorities; logs arrivals (moqsplat_view.rs)
-  MoqsplatView,
+  /// Publish the pose from MOQ_TRACE_PATH, log the Gaussians the server sends (policy/server_ranked.rs)
+  #[value(alias = "vcuts-view")]
+  ServerRanked,
+  /// Subscribe to catalog tracks and set their priorities; logs arrivals (policy/client_ranked.rs)
+  #[value(alias = "moqsplat-view")]
+  ClientRanked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -285,11 +287,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 15)]
     pub fps: u32,
 
-    /// Render width in pixels (subscribe; moqsplat-view, vcuts-view: the in-view tests' image: visibility-distance ranking, buffer, whole tiles)
+    /// Render width in pixels (subscribe; client-ranked, server-ranked: the in-view tests' image: visibility-distance ranking, buffer, whole tiles)
     #[arg(long, default_value_t = 800)]
     pub width: u32,
 
-    /// Render height in pixels (subscribe; moqsplat-view, vcuts-view: the in-view tests' image, as --width)
+    /// Render height in pixels (subscribe; client-ranked, server-ranked: the in-view tests' image, as --width)
     #[arg(long, default_value_t = 800)]
     pub height: u32,
 
@@ -301,83 +303,83 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "original")]
     pub request_policy: RequestPolicyKind,
 
-    /// vcuts-view only: subscriber id (delivery track edge/<sid>, pose namespace pose/<sid>)
+    /// server-ranked only: subscriber id (delivery track edge/<sid>, pose namespace pose/<sid>)
     #[arg(long, default_value_t = 0)]
     pub sid: u32,
 
-    /// moqsplat-view: catalog.json of the dataset it streams; vcuts-view: of the server dataset (data/<scene>_equal_count; its tile offsets are checked against every batch)
+    /// client-ranked: catalog.json of the dataset it streams; server-ranked: of the server dataset (data/<scene>_equal_count; its tile offsets are checked against every batch)
     #[arg(long, default_value = "")]
     pub catalog: String,
 
-    /// moqsplat-view only: subscribe every track once and hold (fills the relay cache); no trace needed
+    /// client-ranked only: subscribe every track once and hold (fills the relay cache); no trace needed
     #[arg(long, default_value_t = false)]
     pub guard: bool,
 
-    /// moqsplat-view: priority loop period in ms (paper: 100); vcuts-view: buffer tick
+    /// client-ranked: priority loop period in ms (paper: 100); server-ranked: buffer tick
     #[arg(long, default_value_t = 100)]
     pub loop_ms: u64,
 
-    /// moqsplat-view only: distance weight W_d of the priority (MoQSplat Eq. 1)
+    /// client-ranked only: distance weight W_d of the priority (MoQSplat Eq. 1)
     #[arg(long, default_value_t = 0.5)]
     pub w_d: f64,
-    /// moqsplat-view only: angle weight W_a (Eq. 1)
+    /// client-ranked only: angle weight W_a (Eq. 1)
     #[arg(long, default_value_t = 0.5)]
     pub w_a: f64,
-    /// moqsplat-view only: maximum viewing distance D_max (Eq. 1)
+    /// client-ranked only: maximum viewing distance D_max (Eq. 1)
     #[arg(long, default_value_t = 50.0)]
     pub d_max: f64,
 
-    /// moqsplat-view only: JSON of per-frame tile priorities and orders, instead of Eq. 1
+    /// client-ranked only: JSON of per-frame tile priorities and orders, instead of Eq. 1
     #[arg(long, default_value = "")]
     pub priorities: String,
 
-    /// moqsplat-view with --priorities or --tile-model online: how tiles are requested
+    /// client-ranked with --priorities or --tile-model online: how tiles are requested
     #[arg(long, value_enum, default_value = "rank")]
     pub delivery: Delivery,
 
-    /// moqsplat-view, --delivery window: tiles in flight (VCUTS T)
+    /// client-ranked, --delivery window: tiles in flight (VCUTS T)
     #[arg(long, default_value_t = 4)]
     pub tiles_in_flight: usize,
 
-    /// moqsplat-view: most tracks subscribed and not complete at once (0 = no limit)
+    /// client-ranked: most tracks subscribed and not complete at once (0 = no limit)
     #[arg(long, default_value_t = 0)]
     pub max_subscribed: usize,
 
-    /// moqsplat-view: tracks allowed in the first tick when ramping up
+    /// client-ranked: tracks allowed in the first tick when ramping up
     #[arg(long, default_value_t = 10)]
     pub ramp_start: usize,
-    /// moqsplat-view: tracks added to the limit every tick (0 = no ramp)
+    /// client-ranked: tracks added to the limit every tick (0 = no ramp)
     #[arg(long, default_value_t = 0)]
     pub ramp_step: usize,
 
-    /// moqsplat-view: source of tile quality, priorities and orders
+    /// client-ranked: source of tile quality, priorities and orders
     #[arg(long, value_enum, default_value = "file")]
     pub tile_model: TileModelSource,
 
-    /// moqsplat-view, vcuts-view: client bandwidth estimate from bytes received, sent to the relay and logged to bw_estimate.csv
+    /// client-ranked, server-ranked: client bandwidth estimate from bytes received, sent to the relay and logged to bw_estimate.csv
     #[arg(long, value_enum, default_value = "off")]
     pub bw_estimator: BwEstimator,
 
-    /// moqsplat-view: rank tiles at the predicted pose this many seconds ahead plus the connection's smoothed RTT (measured every
+    /// client-ranked: rank tiles at the predicted pose this many seconds ahead plus the connection's smoothed RTT (measured every
     /// tick; the time the requested data needs to arrive); 0 = the true pose, no RTT (not with --priorities). Logs predict_horizon.csv
     #[arg(long, default_value_t = 0.0)]
     pub predict_base_s: f64,
 
-    /// moqsplat-view, vcuts-view: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
+    /// client-ranked, server-ranked: client buffer limit in MB of decoded Gaussians (236 B each; 1000 = 4.2 M); 0 = no limit
     #[arg(long, default_value_t = 0.0)]
     pub buffer_mb: f64,
 
-    /// moqsplat-view, vcuts-view with --buffer-mb: seconds ahead the visibility and quality policies look
+    /// client-ranked, server-ranked with --buffer-mb: seconds ahead the visibility and quality policies look
     #[arg(long, default_value_t = 1.0)]
     pub buffer_horizon_s: f64,
 
-    /// moqsplat-view, vcuts-view with --buffer-policy quality | visibility-quality: how a track is scored (buffer.rs `QualityScore`):
+    /// client-ranked, server-ranked with --buffer-policy quality | visibility-quality: how a track is scored (buffer.rs `QualityScore`):
     /// q̂ of its tile as the max or the mean over the current and four predicted poses, `_held`: times the share of the track's
     /// energy the client holds. `_held` needs a client-ranked dataset (catalog `object_weight`)
     #[arg(long, value_enum, default_value = "max")]
     pub buffer_quality_score: crate::buffer::QualityScore,
 
-    /// moqsplat-view, vcuts-view with --buffer-policy quality | visibility-quality: the buffer's score is the max or mean over the
+    /// client-ranked, server-ranked with --buffer-policy quality | visibility-quality: the buffer's score is the max or mean over the
     /// current and four predicted poses of q̂. true: a pose where the tile is out of view contributes 0; false: every pose
     /// contributes the model's prediction for every tile with weight > 0. The request priorities keep the view test; a
     /// client-ranked viewer whose buffer is full admits a new track by this score too. With visibility-quality a tile out of
@@ -385,17 +387,17 @@ pub struct Cli {
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub buffer_quality_view_test: bool,
 
-    /// moqsplat-view, vcuts-view with --buffer-mb: the buffer's four future poses are the camera path's own frames (perfect
+    /// client-ranked, server-ranked with --buffer-mb: the buffer's four future poses are the camera path's own frames (perfect
     /// prediction); the request loop's ranking keeps its pose source (--predict-base-s)
     #[arg(long)]
     pub buffer_true_future_poses: bool,
 
-    /// moqsplat-view, vcuts-view with --buffer-mb: which track (vcuts-view: which tile) is evicted first when full (buffer.rs)
+    /// client-ranked, server-ranked with --buffer-mb: which track (server-ranked: which tile) is evicted first when full (buffer.rs)
     #[arg(long, value_enum, default_value = "lru")]
     pub buffer_policy: crate::buffer::Policy,
 
-    /// moqsplat-view, vcuts-view with --buffer-policy quality: folder with catalog.json and tile_model_online.json of the tile quality model
-    /// (data/export_tile_model.py); default the --catalog's folder (moqsplat-view). vcuts-view: required, with the same tiles as --catalog
+    /// client-ranked, server-ranked with --buffer-policy quality: folder with catalog.json and tile_model_online.json of the tile quality model
+    /// (data/export_tile_model.py); default the --catalog's folder (client-ranked). server-ranked: required, with the same tiles as --catalog
     #[arg(long)]
     pub tile_quality_dir: Option<String>,
 }

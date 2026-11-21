@@ -1,4 +1,4 @@
-//! Server-ranked delivery (`-c vcuts-view`: peer-to-peer, tile-based, VCUTS): the server decides which Gaussians go in
+//! Server-ranked delivery (`-c server-ranked`: peer-to-peer, tile-based, VCUTS): the server decides which Gaussians go in
 //! which order; this client reports what the server lacks and receives what it sends. The pose reporter.
 //!
 //! - publishes namespace `pose/<sid>`; on the relay's SUBSCRIBE for track `pose` it sends one object per trace frame
@@ -202,7 +202,7 @@ impl DeliveryPolicy for ServerRanked {
     // SUBSCRIBE send time on the arrivals.csv clock (negative: before t0)
     ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("edge/{}", self.sid));
     let alias = tokio::time::timeout(Duration::from_secs(10), self.pose_alias.take().unwrap()).await??;
-    let trace = ctx.trace.clone().ok_or_else(|| anyhow::anyhow!("vcuts-view needs MOQ_TRACE_PATH"))?;
+    let trace = ctx.trace.clone().ok_or_else(|| anyhow::anyhow!("server-ranked needs MOQ_TRACE_PATH"))?;
     self.pose_task = Some(tokio::spawn(send_poses(ctx.conn.clone(), alias, trace, ctx.fps, ctx.received.clone(), ctx.bw_estimate.clone(), ctx.report.clone())));
     Ok(())
   }

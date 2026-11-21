@@ -1,4 +1,4 @@
-//! The client both delivery policies run on (`-c moqsplat-view`, `-c vcuts-view`): trace, client buffer, clock, camera path
+//! The client both delivery policies run on (`-c client-ranked`, `-c server-ranked`): trace, client buffer, clock, camera path
 //! and pose source, bandwidth estimate, receive loop, arrival, subscribe and link logs, and the periodic loop. `main.rs`
 //! opens the connection; `prepare` reads the trace and the catalog and builds the buffer before the policy connects, `run`
 //! drives the session. A `DeliveryPolicy` supplies only what differs: how arriving objects map to tiles and Gaussians, and

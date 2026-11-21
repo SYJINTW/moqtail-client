@@ -124,19 +124,19 @@ async fn main() -> Result<(), anyhow::Error> {
     Command::SubscribeTracks => {
       subscriber::run_subscribe_tracks(moq_conn, cli.namespace, cli.duration).await
     }
-    Command::VcutsView => {
-      anyhow::ensure!(!cli.guard, "vcuts-view has no --guard");
+    Command::ServerRanked => {
+      anyhow::ensure!(!cli.guard, "server-ranked has no --guard");
       anyhow::ensure!(
         cli.predict_base_s == 0.0,
-        "vcuts-view has no --predict-base-s: the server predicts (origin-edge --predict-base-s)"
+        "server-ranked has no --predict-base-s: the server predicts (origin-edge --predict-base-s)"
       );
       let prepared = client_core::prepare(client_core::CoreConfig::from_cli(&cli))?;
-      anyhow::ensure!(prepared.cfg().trace.is_some(), "vcuts-view needs MOQ_TRACE_PATH");
+      anyhow::ensure!(prepared.cfg().trace.is_some(), "server-ranked needs MOQ_TRACE_PATH");
       let mut quality = None;
       if let Some(b) = prepared.buffer() {
-        anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "vcuts-view buffer: one layer per tile");
+        anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "server-ranked buffer: one layer per tile");
         if prepared.cfg().buffer_policy.uses_quality() {
-          let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("vcuts-view --buffer-policy {:?} needs --tile-quality-dir", prepared.cfg().buffer_policy))?;
+          let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("server-ranked --buffer-policy {:?} needs --tile-quality-dir", prepared.cfg().buffer_policy))?;
           let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog);
           let catalog = client_core::read_json(&catalog)?;
           let trace = prepared.cfg().trace.as_deref().expect("checked above");
@@ -152,7 +152,7 @@ async fn main() -> Result<(), anyhow::Error> {
       let policy = policy::server_ranked::ServerRanked::connect(&moq_conn.connection, cli.sid, prepared.tile_offsets(), tiling, quality).await?;
       client_core::run(moq_conn, prepared, policy).await
     }
-    Command::MoqsplatView => {
+    Command::ClientRanked => {
       let core = client_core::CoreConfig::from_cli(&cli);
       let config = policy::client_ranked::ClientRankedConfig {
         catalog: cli.catalog,

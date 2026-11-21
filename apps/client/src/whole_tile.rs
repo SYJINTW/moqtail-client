@@ -1,4 +1,4 @@
-//! LTS-like whole-tile requests for `-c moqsplat-view --delivery whole` (GS-MOQT todo item 14; Decisions 2026-11-10):
+//! LTS-like whole-tile requests for `-c client-ranked --delivery whole` (GS-MOQT todo item 14; Decisions 2026-11-10):
 //! tile-based, non-progressive. Tile value = the ranking from `--tile-model visibility-distance` (V/d² from the client's
 //! own pose, `tile_model.rs VisibilityDistance`); only tiles with V = 1 are requested (the tile's box overlaps the
 //! view, `tile_model::tiles_in_view`, the same V as the rank; LTS §4.1: "only considers visible TUs"); a requested tile is sent

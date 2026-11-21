@@ -35,7 +35,7 @@
 //! - Objects of a track that is not subscribed now (evicted, still in flight) are dropped; an object already held is
 //!   not counted twice.
 //!
-//! Server-ranked methods (`-c vcuts-view`, `policy/server_ranked.rs`): the unit is one tile (one layer), the server sends batches of
+//! Server-ranked methods (`-c server-ranked`, `policy/server_ranked.rs`): the unit is one tile (one layer), the server sends batches of
 //! Gaussians, so no request loop: `on_rows` counts the rows of a tile that arrived in a batch, `take_report` hands the
 //! tiles evicted since the last pose object and whether the buffer is full to the pose object (the server marks them
 //! not sent), and a batch whose `pose_frame` is older than the pose object that reported a tile's eviction is dropped

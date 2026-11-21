@@ -1,4 +1,4 @@
-//! Tile quality model on the client (`moqsplat-view --tile-model online`): q̂_k for every tile from the client's own
+//! Tile quality model on the client (`client-ranked --tile-model online`): q̂_k for every tile from the client's own
 //! pose, as `data/client_tile_model.py` computes it offline.
 //!
 //! Inputs (all on the client): the pose, the catalog (tile centroids, per-track tile weight, axis directions) and

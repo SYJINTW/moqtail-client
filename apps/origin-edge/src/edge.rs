@@ -10,7 +10,7 @@
 //! count x u32 flat positions, then the rows: count x row bytes (codec raw) or one SPZ blob of the batch's Gaussians
 //! (codec spz; self-contained, positions stay raw).
 //! The relay's QUIC rate toward the viewer (`--bw-source relay`): track `rate/<sid>`, objects of `predictors::link_rate::LinkRate`.
-//! Pose track objects (`client -c vcuts-view`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
+//! Pose track objects (`client -c server-ranked`): t f64, frame u32, c2w 16 x f32, fov_x f32, bytes_rx u64, client bandwidth
 //! estimate f64 bytes/s (96 B; 88 B objects of older clients carry no estimate), then the client buffer report: full u32,
 //! n u32, n x u32 tiles evicted since the previous pose object (`parse_report`; every one is forwarded to the selector,
 //! `PoseState`). `--predict-base-s`: the selector gets

@@ -1,4 +1,4 @@
-//! Client-ranked delivery (`-c moqsplat-view`: MoQSplat, single-order, canonical-D, tile-based, LTS-like): the client
+//! Client-ranked delivery (`-c client-ranked`: MoQSplat, single-order, canonical-D, tile-based, LTS-like): the client
 //! ranks tiles and asks the server for tracks. The group priority loop. No rendering; quality is rendered offline.
 //!
 //! - catalog (`--catalog`): one track `tile_g_0_0_L` per (group g, layer L)
