@@ -18,6 +18,14 @@ All three are built from this one Cargo workspace (until 2026-10-28 the publishe
 
 MoQ terms used below: a **track** is one named stream of data (here: one layer of one tile, e.g. `tile_0_1_0_2`); tracks are grouped under a **namespace** (`mymoqtail`). **SUBSCRIBE** asks for a track's data, now and as it is published; **FETCH** asks once for a range that already exists (only what the relay holds).
 
+## What lives outside this repository
+
+The relay, the server's `-c publish-namespace` and the client's `-c subscribe` run from this repository alone (build below, a scene directory, a camera path). Everything our experiments add on top lives in the GS-MOQT harness, a private repository with this one as its `moqtail-client/` folder. On mario it is `/mnt/data1/samk/gs-quic/GS-MOQT` (setup: its `.claude/SETUP.md`); ask samk for access:
+
+- `origin-edge -c edge` (server-ranked sender) asks a Gaussian selector over a Unix socket: `edge/scheduler.py`.
+- `client -c moqsplat-view` and `-c vcuts-view` stream the harness's datasets: SPZ-coded tiles with a `catalog.json` (`--catalog`) and, for the quality buffer, `tile_model_online.json` (`--tile-model`), made by the scripts in `data/` (`data/export_tile_model.py`). The datasets themselves are not in either repository (they are on mario under the harness's `data/`).
+- Rendering in those modes is a separate process, `edge/live_viewer.py`; the launch of a run (`edge/run_round.py`, `edge/methods.py`), the link cap (`shaper/gsmoqt-shape`, root) and the scorers (`edge/eval_scene.py`, `edge/score_runs.py`) are harness scripts too.
+
 ## What the client does
 
 `apps/client` is a single Rust binary (`client`) that can act as a MOQT publisher, subscriber, or fetcher. Its main use case in this fork is the **subscriber pipeline** for volumetric video playback:
@@ -40,6 +48,8 @@ Both raw QUIC (`moqt://`) and WebTransport (`https://`) are supported, since the
 - A CUDA toolchain (`nvcc`) and an NVIDIA GPU — the Original, LapisGS, and LMG renderer backends are compiled as CUDA static libraries in [apps/client/build.rs](apps/client/build.rs)
 - The vendored submodules under `apps/client/submodules/` (`diff-gaussian-rasterization`, `diff-gaussian-rasterization-lapisgs`, `diff-gaussian-rasterization-lmg`, `Draco-for-3DGS`) must be checked out and, for Draco, built (a `libdraco.a` in `Draco-for-3DGS/build_dir`) before compiling the client
 - `ffmpeg`, if you want to turn dumped frames into a video
+- A UDP receive buffer of 7.5 MB: all three programs refuse to start when Linux caps it lower. Once per machine: `echo net.core.rmem_max=7500000 | sudo tee /etc/sysctl.d/90-gsmoqt-udp.conf && sudo sysctl --system`.
+- Relay certificates: `apps/relay/cert/{cert,key}.pem` are gitignored, so a clone has none; make them as in [apps/relay/cert/README.md](apps/relay/cert/README.md) (clients pass `--no-cert-validation`).
 
 > The CUDA build flags in `build.rs` default to `-arch=sm_86` (RTX 30-series). If you have a different GPU generation, edit that flag to match your architecture (e.g. `sm_75` for RTX 20-series, `sm_89` for RTX 40-series) before building.
 
@@ -306,7 +316,7 @@ sudo tc qdisc show dev veth-host
 
 ## Run our experiments without building
 
-On the machine where our pinned binaries and datasets live (mario), see `.claude/SETUP.md` section A in the GS-MOQT workspace; it is not part of this repository.
+On the machine where our pinned binaries and datasets live (mario), see section A of `/mnt/data1/samk/gs-quic/GS-MOQT/.claude/SETUP.md` (the GS-MOQT harness, above); section B sets up a new machine.
 
 ## Further reading
 
