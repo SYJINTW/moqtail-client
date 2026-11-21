@@ -1,0 +1,91 @@
+// End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
+//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] --out <dir>
+//   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
+//   --host <name>: the name browsers reach the relay by (certificate and URL; default localhost); the relay then listens
+//   on every address and a remote browser needs UDP <port> open. The page itself is always opened as http://localhost:...
+//   (WebTransport needs a secure context, which plain http is only on localhost): from another machine, forward its
+//   port first (ssh -L 5190:localhost:5190 <this machine>).
+// Writes <out>/stats.csv (once a second: Gaussians, objects, bytes, failed SUBSCRIBEs), <out>/last.png, <out>/run.webm,
+// relay.log, publisher.log, console.log. The relay gets a fresh self-signed ECDSA certificate (valid 10 days: WebTransport's
+// serverCertificateHashes accepts at most 14), so no CA is involved.
+import { spawn, execFileSync } from 'node:child_process'
+import { createHash, X509Certificate } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync, appendFileSync, openSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { createServer } from 'vite'
+import { chromium } from 'playwright'
+
+const { values: a } = parseArgs({
+  options: {
+    data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
+    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' },
+    serve: { type: 'boolean', default: false }, host: { type: 'string', default: 'localhost' },
+  },
+})
+const here = resolve(import.meta.dirname), repo = resolve(here, '../..'), out = resolve(a.out)
+mkdirSync(out, { recursive: true })
+
+const key = join(out, 'key.pem'), cert = join(out, 'cert.pem')
+execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '10',
+  '-subj', `/CN=${a.host}`, '-addext', `subjectAltName=DNS:localhost,IP:127.0.0.1${a.host === 'localhost' ? '' : `,DNS:${a.host}`}`, '-keyout', key, '-out', cert], { stdio: 'ignore' })
+const hash = createHash('sha256').update(new X509Certificate(readFileSync(cert)).raw).digest('base64')
+
+const procs = []
+const start = (name, cmd, args, env = {}) => {
+  const log = openSync(join(out, `${name}.log`), 'w')
+  const p = spawn(cmd, args, { cwd: repo, env: { ...process.env, RUST_LOG: process.env.RUST_LOG ?? 'warn', ...env }, stdio: ['ignore', log, log] })
+  procs.push(p)
+  return p
+}
+const stop = () => procs.forEach((p) => p.exitCode === null && p.kill('SIGTERM'))
+process.on('exit', stop)
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const remote = a.host !== 'localhost'
+start('relay', join(repo, 'target/release/relay'), ['--port', a.port, '--cert-file', cert, '--key-file', key, ...(remote ? ['--host', '::'] : [])])
+await sleep(1000)
+start('publisher', join(repo, 'target/release/origin-edge'),
+  ['-c', 'publish-namespace', '--namespace', 'mymoqtail', '--server', `moqt://127.0.0.1:${a.port}`, '--no-cert-validation', '--send-policy', 'base_first'],
+  { MOQ_DATASET_DIR: resolve(a.data) })
+await sleep(3000)
+
+process.env.GSMOQ_DATA = resolve(a.data)
+if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
+const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
+await vite.listen()
+const q = new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: '/trace.json' } : {}), ...(a.rank ? { rank: a.rank } : {}) })
+const url = `http://localhost:${vite.config.server.port}/?${q}`
+if (a.serve) {
+  console.log(`open ${url}\n(Ctrl-C stops relay, publisher and page server; logs in ${out})`)
+  process.on('SIGINT', () => process.exit(0))
+  await new Promise(() => {})
+}
+// WebGL on the machine's GPU (ANGLE over EGL); headless Chromium's default is the CPU renderer, 30 s and more per frame at 6 M Gaussians
+const browser = await chromium.launch({ args: ['--use-angle=gl-egl', '--ignore-gpu-blocklist'] })
+const ctx = await browser.newContext({ viewport: { width: 960, height: 540 }, recordVideo: { dir: out, size: { width: 960, height: 540 } } })
+const page = await ctx.newPage()
+const consoleLog = []
+page.on('console', (m) => consoleLog.push(`${m.type()} ${m.text()}`))
+page.on('pageerror', (e) => consoleLog.push(`pageerror ${e.message}`))
+await page.goto(url)
+
+const rows = ['t_s,stage,gaussians,objects,bytes,failed']
+writeFileSync(join(out, 'stats.csv'), rows[0] + '\n')
+for (let s = 1; s <= Number(a.seconds); s++) {
+  await sleep(1000)
+  // a page whose main thread is busy answers late: a missing answer is an empty row, not a stalled run
+  const st = await Promise.race([page.evaluate(() => window.GSMOQ ?? null), sleep(2000).then(() => null)])
+  rows.push(st ? `${s},${st.stage},${st.gaussians},${st.objects},${st.bytes},${st.failed}` : `${s},,,,,`)
+  appendFileSync(join(out, 'stats.csv'), rows.at(-1) + '\n')
+}
+await page.screenshot({ path: join(out, 'last.png') })
+const video = page.video()
+await ctx.close()
+if (video) execFileSync('mv', [await video.path(), join(out, 'run.webm')])
+await browser.close()
+await vite.close()
+writeFileSync(join(out, 'console.log'), consoleLog.join('\n') + '\n')
+stop()
+console.log(rows.at(-1), `| failed console lines: ${consoleLog.filter((l) => /error|warn/i.test(l)).length}`)
+process.exit(0)

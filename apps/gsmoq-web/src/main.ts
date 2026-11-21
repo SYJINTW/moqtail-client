@@ -1,0 +1,134 @@
+// GS-MoQ web client: the client-ranked loop of `client -c client-ranked` in a browser. The ranking is the Rust
+// client's own code compiled to WASM (libs/gsmoq-rank-wasm); this file only moves bytes and draws them.
+// URL parameters: relay (https://host:port/), hash (base64 SHA-256 of the relay's certificate, for a self-signed one),
+// data (URL of the dataset folder: catalog.json, tile_model_online.json, model.txt = the trees its model_txt names), trace (optional camera path
+// JSON, replayed at its fps; without it the mouse moves the camera), ns (namespace, default mymoqtail),
+// rank=all (no ranking: every track once at priority 128, as the Rust client's --guard).
+import * as THREE from 'three'
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
+import { MOQtailClient, FullTrackName, Location, FilterType, GroupOrder } from 'moqtail'
+// built by `wasm-pack build libs/gsmoq-rank-wasm --target web --release --out-dir pkg`
+import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank_wasm.js'
+
+const LOOP_MS = 100 // client.priority_loop_ms of config/gsmoqt.yaml
+const p = new URLSearchParams(location.search)
+const relay = p.get('relay') ?? 'https://localhost:4433/'
+const data = (p.get('data') ?? '/data/').replace(/\/?$/, '/')
+const ns = p.get('ns') ?? 'mymoqtail'
+
+// stage: how far start-up got (e2e.mjs logs it)
+const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0 }
+;(window as any).GSMOQ = stats
+type Trace = { camera_angle_x: number; fps?: number; frames: { transform_matrix: number[][] }[] }
+const getJson = async (u: string) => (await fetch(u)).json()
+const catalogText = await (await fetch(data + 'catalog.json')).text()
+const catalog = JSON.parse(catalogText)
+const names: string[] = catalog.track_names
+const trace: Trace | null = p.get('trace') ? await getJson(p.get('trace')!) : null
+
+const width = innerWidth, height = innerHeight
+const fovX = trace?.camera_angle_x ?? Math.PI / 2
+const renderer = new THREE.WebGLRenderer({ preserveDrawingBuffer: true })
+renderer.setSize(width, height)
+document.body.appendChild(renderer.domElement)
+const scene = new THREE.Scene()
+scene.add(new SparkRenderer({ renderer }))
+// NeRF camera-to-world = three.js camera convention (looks along -z, y up); three wants the vertical field of view
+const camera = new THREE.PerspectiveCamera((2 * Math.atan(Math.tan(fovX / 2) / (width / height)) * 180) / Math.PI, width / height, 0.01, 1000)
+const controls = trace ? null : new OrbitControls(camera, renderer.domElement)
+if (!trace) camera.position.set(0, 0, 5)
+
+async function makeRanker() {
+  if (p.get('rank') === 'all') return null
+  await initRanker()
+  const specText = await (await fetch(data + 'tile_model_online.json')).text()
+  const modelText = await (await fetch(data + 'model.txt')).text()
+  return new Ranker(catalogText, specText, modelText, width, height, fovX, 'share')
+}
+stats.stage = 'ranker'
+const ranker = await makeRanker()
+stats.stage = 'connect'
+
+const client = await MOQtailClient.new({
+  url: relay,
+  transportOptions: p.get('hash')
+    ? { serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(p.get('hash')!), (c) => c.charCodeAt(0)) }] }
+    : {},
+})
+stats.stage = 'streaming'
+const got = new Float64Array(names.length)
+const requestId: (bigint | undefined)[] = new Array(names.length)
+
+async function receive(track: number, stream: ReadableStream<any>) {
+  const reader = stream.getReader()
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) return
+    const payload: Uint8Array | null = value.payload
+    if (!payload) continue
+    got[track] += payload.length
+    stats.bytes += payload.length
+    stats.objects += 1
+    const mesh = new SplatMesh({ fileBytes: payload })
+    await mesh.initialized
+    stats.gaussians += mesh.packedSplats!.numSplats
+    scene.add(mesh)
+  }
+}
+
+async function subscribe(track: number, prio: number) {
+  const r = await client.subscribe({
+    fullTrackName: FullTrackName.tryNew(ns, names[track]),
+    priority: prio,
+    groupOrder: GroupOrder.Ascending,
+    forward: true,
+    filterType: FilterType.AbsoluteStart,
+    startLocation: new Location(0, 0), // from the first object: the relay serves the cached track
+  })
+  if (!('stream' in r)) {
+    stats.failed += 1
+    console.warn('SUBSCRIBE', names[track], r)
+    return
+  }
+  requestId[track] = r.requestId
+  ranker?.subscribed(track, prio)
+  receive(track, r.stream)
+}
+
+let frame = 0
+function pose(): number[] {
+  if (trace) {
+    const f = trace.frames[Math.min(frame, trace.frames.length - 1)].transform_matrix
+    // position and rotation, not only the world matrix: Spark reads the camera's own fields
+    new THREE.Matrix4().fromArray(f.flat()).transpose().decompose(camera.position, camera.quaternion, camera.scale)
+    camera.updateMatrixWorld()
+    return f.flat()
+  }
+  camera.updateMatrixWorld()
+  return camera.matrixWorld.clone().transpose().toArray() // row-major
+}
+
+if (!ranker) names.forEach((_, i) => subscribe(i, 128))
+setInterval(() => {
+  frame = Math.floor(((performance.now() - stats.t0) / 1000) * (trace?.fps ?? 30))
+  if (!ranker) return
+  const acts = ranker.tick(Float64Array.from(pose()), got)
+  for (let k = 0; k < acts.length; k += 3) {
+    const [kind, track, prio] = [acts[k], acts[k + 1], acts[k + 2]]
+    if (kind === 0) subscribe(track, prio)
+    else if (requestId[track] !== undefined)
+      client.subscribeUpdate({ subscriptionRequestId: requestId[track]!, priority: prio })
+  }
+}, LOOP_MS)
+
+const hud = document.createElement('pre')
+hud.style.cssText = 'position:fixed;top:0;left:0;margin:4px;color:#fff;font:12px monospace;text-shadow:0 0 2px #000'
+document.body.appendChild(hud)
+renderer.setAnimationLoop(() => {
+  if (trace) pose()
+  controls?.update()
+  renderer.render(scene, camera)
+  const s = (performance.now() - stats.t0) / 1000
+  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s`
+})

@@ -1,0 +1,20 @@
+{
+  "name": "gsmoq-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "e2e": "node e2e.mjs"
+  },
+  "dependencies": {
+    "@sparkjsdev/spark": "2.4.0",
+    "moqtail": "*",
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.56.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.1.0"
+  }
+}
