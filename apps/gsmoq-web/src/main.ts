@@ -123,7 +123,7 @@ setInterval(() => {
 }, LOOP_MS)
 
 const hud = document.createElement('pre')
-hud.style.cssText = 'position:fixed;top:0;left:0;margin:4px;color:#fff;font:12px monospace;text-shadow:0 0 2px #000'
+hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
 document.body.appendChild(hud)
 renderer.setAnimationLoop(() => {
   if (trace) pose()

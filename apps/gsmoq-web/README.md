@@ -31,5 +31,6 @@ reachable from the laptop. On the laptop: `ssh -L 5190:localhost:5190 <server ma
 ## Headless check
 
 `node e2e.mjs --data <dataset> --trace <camera path json> --seconds 30 --out <dir>` (Playwright Chromium on the GPU):
-`stats.csv` (Gaussians, objects, bytes once a second), `last.png`, `run.webm`, the relay's and publisher's logs.
+`stats.csv` (Gaussians, objects, bytes once a second), `last.png`, `run.mp4` (every frame the page drew, `--size`, default
+1920x1080), the relay's and publisher's logs.
 `--rank all` subscribes every track at priority 128 instead of ranking (as the Rust client's `--guard`).

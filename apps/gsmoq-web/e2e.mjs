@@ -1,12 +1,13 @@
 // End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
-//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] --out <dir>
+//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--size 1920x1080] --out <dir>
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
 //   --host <name>: the name browsers reach the relay by (certificate and URL; default localhost); the relay then listens
 //   on every address and a remote browser needs UDP <port> open. The page itself is always opened as http://localhost:...
 //   (WebTransport needs a secure context, which plain http is only on localhost): from another machine, forward its
 //   port first (ssh -L 5190:localhost:5190 <this machine>).
-// Writes <out>/stats.csv (once a second: Gaussians, objects, bytes, failed SUBSCRIBEs), <out>/last.png, <out>/run.webm,
-// relay.log, publisher.log, console.log. The relay gets a fresh self-signed ECDSA certificate (valid 10 days: WebTransport's
+// Writes <out>/stats.csv (once a second: Gaussians, objects, bytes, failed SUBSCRIBEs), <out>/last.png, <out>/run.mp4
+// (every frame the page drew, as JPEG 95 from Chromium's screencast, then H.264 CRF 18: Playwright's own recorder caps
+// the bitrate at 1.44 Mbit/s for 960x540 and smears moving foliage), relay.log, publisher.log, console.log. The relay gets a fresh self-signed ECDSA certificate (valid 10 days: WebTransport's
 // serverCertificateHashes accepts at most 14), so no CA is involved.
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
@@ -20,7 +21,7 @@ const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
     seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' },
-    serve: { type: 'boolean', default: false }, host: { type: 'string', default: 'localhost' },
+    serve: { type: 'boolean', default: false }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
   },
 })
 const here = resolve(import.meta.dirname), repo = resolve(here, '../..'), out = resolve(a.out)
@@ -63,8 +64,18 @@ if (a.serve) {
 }
 // WebGL on the machine's GPU (ANGLE over EGL); headless Chromium's default is the CPU renderer, 30 s and more per frame at 6 M Gaussians
 const browser = await chromium.launch({ args: ['--use-angle=gl-egl', '--ignore-gpu-blocklist'] })
-const ctx = await browser.newContext({ viewport: { width: 960, height: 540 }, recordVideo: { dir: out, size: { width: 960, height: 540 } } })
+const [width, height] = a.size.split('x').map(Number)
+const ctx = await browser.newContext({ viewport: { width, height } })
 const page = await ctx.newPage()
+const framesDir = join(out, 'frames'), frameTimes = []
+mkdirSync(framesDir, { recursive: true })
+const cdp = await ctx.newCDPSession(page)
+cdp.on('Page.screencastFrame', (f) => {
+  writeFileSync(join(framesDir, `${String(frameTimes.length).padStart(6, '0')}.jpg`), Buffer.from(f.data, 'base64'))
+  frameTimes.push(f.metadata.timestamp)
+  cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {})
+})
+await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 95, maxWidth: width, maxHeight: height })
 const consoleLog = []
 page.on('console', (m) => consoleLog.push(`${m.type()} ${m.text()}`))
 page.on('pageerror', (e) => consoleLog.push(`pageerror ${e.message}`))
@@ -80,9 +91,13 @@ for (let s = 1; s <= Number(a.seconds); s++) {
   appendFileSync(join(out, 'stats.csv'), rows.at(-1) + '\n')
 }
 await page.screenshot({ path: join(out, 'last.png') })
-const video = page.video()
+await cdp.send('Page.stopScreencast')
 await ctx.close()
-if (video) execFileSync('mv', [await video.path(), join(out, 'run.webm')])
+// each frame shown until the next one arrived: the video runs at the page's own pace, resampled to 30 fps
+const list = frameTimes.map((t, i) => `file '${String(i).padStart(6, '0')}.jpg'\nduration ${((frameTimes[i + 1] ?? t + 1 / 30) - t).toFixed(4)}`)
+writeFileSync(join(framesDir, 'list.txt'), list.join('\n') + '\n')
+execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', join(framesDir, 'list.txt'), '-vf', 'fps=30',
+  '-c:v', 'libx264', '-crf', '18', '-preset', 'slow', '-pix_fmt', 'yuv420p', join(out, 'run.mp4')])
 await browser.close()
 await vite.close()
 writeFileSync(join(out, 'console.log'), consoleLog.join('\n') + '\n')
