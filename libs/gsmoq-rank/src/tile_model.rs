@@ -226,21 +226,26 @@ impl Cam {
 /// right, top, bottom); no far plane.
 fn boxes_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], cam: &Cam) -> Vec<bool> {
   let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
-  (0..mn.len())
-    .map(|k| {
-      let (a, b) = (mn[k], mx[k]);
-      let mut all = [true; 5];
-      for i in 0..8 {
-        let c = [if i & 4 != 0 { b[0] } else { a[0] }, if i & 2 != 0 { b[1] } else { a[1] }, if i & 1 != 0 { b[2] } else { a[2] }];
-        let [x, y, z] = cam.view(c);
-        let side = [z < 0.01, x > z * tx, -x > z * tx, y > z * ty, -y > z * ty];
-        for s in 0..5 {
-          all[s] &= side[s];
-        }
-      }
-      !all.iter().any(|&o| o)
-    })
-    .collect()
+  (0..mn.len()).map(|k| box_in_view(&box_corners(mn[k], mx[k]).map(|c| cam.view(c)), tx, ty)).collect()
+}
+
+/// The 8 corners of the box `a`..`b`.
+pub fn box_corners(a: [f32; 3], b: [f32; 3]) -> [[f32; 3]; 8] {
+  std::array::from_fn(|i| [if i & 4 != 0 { b[0] } else { a[0] }, if i & 2 != 0 { b[1] } else { a[1] }, if i & 1 != 0 { b[2] } else { a[2] }])
+}
+
+/// Separating-plane test of a box given by its 8 corners in camera space (z > 0 in front, half-FOV tangents `tx`,
+/// `ty`): out of view only if all corners lie outside one side (near 0.01, left, right, top, bottom); no far plane.
+/// Never misses a box in view; a box just outside a corner of the view can count as visible.
+pub fn box_in_view(corners: &[[f32; 3]; 8], tx: f32, ty: f32) -> bool {
+  let mut all = [true; 5];
+  for &[x, y, z] in corners {
+    let side = [z < 0.01, x > z * tx, -x > z * tx, y > z * ty, -y > z * ty];
+    for s in 0..5 {
+      all[s] &= side[s];
+    }
+  }
+  !all.iter().any(|&o| o)
 }
 
 /// The tiles' centres, from their boxes.

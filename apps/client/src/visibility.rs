@@ -1,10 +1,10 @@
-//! Visibility test of an AABB against the camera frustum (port of the Python batched_check_tiles_visible):
-//! visible if any of the 8 corners is in front of the camera and inside the FOV, or the camera is inside the AABB.
-//!
-//! The check is done in camera space by comparing against tan_fovx/tan_fovy, equivalent to the NDC test for a
-//! symmetric frustum but without building the 4x4 projection matrix.
+//! Visibility test of an AABB against the camera frustum: the separating-plane test of gsmoq-rank
+//! (`tile_model::box_in_view`, the test of the client-ranked ranking and the buffer), in camera space with
+//! tan_fovx/tan_fovy. A test on the corners alone (visible if one corner is in view) misses a box that crosses
+//! the view with all its corners outside.
 
 use crate::camera_math::quat_to_rot_matrix;
+use gsmoq_rank::tile_model::{box_corners, box_in_view};
 use crate::viewport_predictor::ViewportSample;
 
 /// World point to camera coordinates: p_cam = R_w2c * (p_world - cam_pos).
@@ -30,39 +30,9 @@ pub fn aabb_visible(
     tan_fovx: f32,
     tan_fovy: f32,
 ) -> bool {
-    // Camera inside the AABB (checked first: cheaper, skips the trigonometry)
-    let cam_inside = viewport.position[0] >= min_corner[0]
-        && viewport.position[0] <= max_corner[0]
-        && viewport.position[1] >= min_corner[1]
-        && viewport.position[1] <= max_corner[1]
-        && viewport.position[2] >= min_corner[2]
-        && viewport.position[2] <= max_corner[2];
-    if cam_inside {
-        return true;
-    }
-
     let r = quat_to_rot_matrix(viewport.rotation);
-
-    let corners = [
-        [min_corner[0], min_corner[1], min_corner[2]],
-        [min_corner[0], min_corner[1], max_corner[2]],
-        [min_corner[0], max_corner[1], min_corner[2]],
-        [min_corner[0], max_corner[1], max_corner[2]],
-        [max_corner[0], min_corner[1], min_corner[2]],
-        [max_corner[0], min_corner[1], max_corner[2]],
-        [max_corner[0], max_corner[1], min_corner[2]],
-        [max_corner[0], max_corner[1], max_corner[2]],
-    ];
-
-    // Any corner in front of the camera and inside the FOV
-    corners.iter().any(|&c| {
-        let p_cam = world_to_camera(c, &r, viewport.position);
-        let z = p_cam[2];
-        if z <= 0.0 {
-            return false; // behind the camera
-        }
-        p_cam[0].abs() <= z * tan_fovx && p_cam[1].abs() <= z * tan_fovy
-    })
+    let corners = box_corners(min_corner, max_corner).map(|c| world_to_camera(c, &r, viewport.position));
+    box_in_view(&corners, tan_fovx, tan_fovy)
 }
 
 /// aabb_visible over a whole predicted trajectory: visible from any point means visible in this decision window,
@@ -111,6 +81,13 @@ mod tests {
     fn camera_inside_aabb_is_visible() {
         let vp = identity_viewport([0.0, 0.0, 0.0]);
         assert!(aabb_visible([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0], &vp, 0.1, 0.1));
+    }
+
+    #[test]
+    fn long_tile_across_the_view_with_all_corners_outside_is_visible() {
+        // spans x = -50..50 at z = 5..6: every corner is outside the 45 degree half angle, the middle is in view
+        let vp = identity_viewport([0.0, 0.0, 0.0]);
+        assert!(aabb_visible([-50.0, -0.5, 5.0], [50.0, 0.5, 6.0], &vp, 1.0, 1.0));
     }
 
     #[test]
