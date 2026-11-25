@@ -5,7 +5,7 @@
 
 use crate::delivery::{Catalog, Delivery, delivery_priorities};
 use crate::requests::{Action, Ranking, Requests};
-use crate::tile_model::{TileModel, Trace};
+use crate::tile_model::{TileModel, Trace, VisBox};
 use anyhow::{Result, bail};
 
 pub struct Ranker {
@@ -17,10 +17,13 @@ pub struct Ranker {
 }
 
 impl Ranker {
-  /// `catalog_json`: the dataset's catalog.json; `spec_json`, `model_txt`: its `tile_model_online.json` and the LightGBM text file that
+  /// `catalog_json`: the dataset's catalog.json; `spec_json`, `model_txt`: its `tile_model_online.json` (or `_extent.json`) and the LightGBM text file that
   /// names; `width`, `height`, `fov_x`: the viewer's image and horizontal field of view (they replace the spec's image size and the
-  /// trace). `delivery`: `Rank` or `Share`.
-  pub fn new(catalog_json: &str, spec_json: &str, model_txt: &str, width: u32, height: u32, fov_x: f64, delivery: Delivery) -> Result<Self> {
+  /// trace). `delivery`: `Rank` or `Share`. `vb`: the boxes of the in-view test, those the model was trained on (`Extent` with
+  /// `tile_model_online_extent.json`; a spec that names other boxes is refused).
+  pub fn new(
+    catalog_json: &str, spec_json: &str, model_txt: &str, width: u32, height: u32, fov_x: f64, delivery: Delivery, vb: VisBox,
+  ) -> Result<Self> {
     if !matches!(delivery, Delivery::Rank | Delivery::Share) {
       bail!("{delivery:?}: only rank and share");
     }
@@ -28,7 +31,7 @@ impl Ranker {
     let mut spec: serde_json::Value = serde_json::from_str(spec_json)?;
     spec["width"] = width.into();
     spec["height"] = height.into();
-    let model = TileModel::new(spec, model_txt, &cat_json, Trace { camera_angle_x: fov_x, frames: vec![] }, crate::tile_model::VisBox::Cell)?;
+    let model = TileModel::new(spec, model_txt, &cat_json, Trace { camera_angle_x: fov_x, frames: vec![] }, vb)?;
     let cat: Catalog = serde_json::from_value(cat_json)?;
     let n = cat.track_names.len();
     let size = cat.sizes();

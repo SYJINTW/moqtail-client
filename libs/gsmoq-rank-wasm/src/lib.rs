@@ -3,6 +3,7 @@
 use gsmoq_rank::delivery::Delivery;
 use gsmoq_rank::browser::Ranker as Inner;
 use gsmoq_rank::requests::Action;
+use gsmoq_rank::tile_model::VisBox;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -10,17 +11,20 @@ pub struct Ranker(Inner);
 
 #[wasm_bindgen]
 impl Ranker {
-  /// `delivery`: "share" (default) or "rank".
+  /// `delivery`: "share" (default) or "rank". `vis_box`: "cell" (default) or "extent", the boxes the spec's model was
+  /// trained on (`tile_model_online_extent.json`).
   #[wasm_bindgen(constructor)]
   pub fn new(
     catalog_json: &str, spec_json: &str, model_txt: &str, width: u32, height: u32, fov_x: f64, delivery: Option<String>,
+    vis_box: Option<String>,
   ) -> Result<Ranker, JsError> {
     let delivery = match delivery.as_deref().unwrap_or("share") {
       "share" => Delivery::Share,
       "rank" => Delivery::Rank,
       d => return Err(JsError::new(&format!("delivery {d}: only share and rank"))),
     };
-    Ok(Ranker(Inner::new(catalog_json, spec_json, model_txt, width, height, fov_x, delivery).map_err(|e| JsError::new(&format!("{e:#}")))?))
+    let vb = VisBox::parse(vis_box.as_deref().unwrap_or("cell")).map_err(|e| JsError::new(&format!("{e:#}")))?;
+    Ok(Ranker(Inner::new(catalog_json, spec_json, model_txt, width, height, fov_x, delivery, vb).map_err(|e| JsError::new(&format!("{e:#}")))?))
   }
 
   /// Flat triples [kind, track, prio]: kind 0 = SUBSCRIBE, 1 = REQUEST_UPDATE. `c2w`: 16 values, row-major 4x4 NeRF camera-to-world;

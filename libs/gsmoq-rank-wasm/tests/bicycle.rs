@@ -31,7 +31,7 @@ fn got(t: usize, n: usize) -> Vec<f64> {
 
 /// Runs the ticks; a SUBSCRIBE answered at the next tick.
 fn run(poses: &[Vec<f64>], fov_x: f64) -> Vec<Vec<i32>> {
-  let mut r = Ranker::new(CATALOG, SPEC, MODEL, VIEW.0, VIEW.1, fov_x, None).unwrap_or_else(|_| panic!("ranker"));
+  let mut r = Ranker::new(CATALOG, SPEC, MODEL, VIEW.0, VIEW.1, fov_x, None, None).unwrap_or_else(|_| panic!("ranker"));
   let mut out: Vec<Vec<i32>> = vec![];
   for (t, pose) in poses.iter().enumerate() {
     if let Some(prev) = out.last() {

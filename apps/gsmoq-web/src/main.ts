@@ -3,7 +3,8 @@
 // URL parameters: relay (https://host:port/), hash (base64 SHA-256 of the relay's certificate, for a self-signed one),
 // data (URL of the dataset folder: catalog.json, tile_model_online.json, model.txt = the trees its model_txt names), trace (optional camera path
 // JSON, replayed at its fps; without it the mouse moves the camera), ns (namespace, default mymoqtail),
-// rank=all (no ranking: every track once at priority 128, as the Rust client's --guard).
+// rank=all (no ranking: every track once at priority 128, as the Rust client's --guard), box=extent (the tile quality model
+// trained on the tiles' extent boxes: tile_model_online_extent.json and model_extent.txt, and the in-view test on those boxes).
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
@@ -42,9 +43,10 @@ if (!trace) camera.position.set(0, 0, 5)
 async function makeRanker() {
   if (p.get('rank') === 'all') return null
   await initRanker()
-  const specText = await (await fetch(data + 'tile_model_online.json')).text()
-  const modelText = await (await fetch(data + 'model.txt')).text()
-  return new Ranker(catalogText, specText, modelText, width, height, fovX, 'share')
+  const ext = p.get('box') === 'extent' ? '_extent' : ''
+  const specText = await (await fetch(data + `tile_model_online${ext}.json`)).text()
+  const modelText = await (await fetch(data + `model${ext}.txt`)).text()
+  return new Ranker(catalogText, specText, modelText, width, height, fovX, 'share', ext ? 'extent' : 'cell')
 }
 stats.stage = 'ranker'
 const ranker = await makeRanker()

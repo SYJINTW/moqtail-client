@@ -16,6 +16,7 @@ npm install --ignore-scripts && (cd libs/moqtail-ts && npx tsdown)
 # a dataset: the client-ranked SPZ dataset of a scene, links followed, plus the tile model's trees as model.txt
 rsync -aL mario:/mnt/data1/samk/gs-quic/GS-MOQT/data/bicycle_client_tiles_energy_surface_spz8-8/ ~/gsmoq/bicycle/
 scp mario:/mnt/data1/samk/gs-quic/GS-MOQT/data/large_scene_prep/bicycle/tile_model_client_energy/surface_area_weight_per_tile.txt ~/gsmoq/bicycle/model.txt   # tile_model_online.json's model_txt
+scp mario:/mnt/data1/samk/gs-quic/GS-MOQT/data/large_scene_prep/bicycle/tile_model_client_energy_extent/surface_area_weight_per_tile.txt ~/gsmoq/bicycle/model_extent.txt   # the model on the tiles' extent boxes (e2e.mjs --box extent)
 cd apps/gsmoq-web && node e2e.mjs --serve --data ~/gsmoq/bicycle --out /tmp/gsmoq
 ```
 

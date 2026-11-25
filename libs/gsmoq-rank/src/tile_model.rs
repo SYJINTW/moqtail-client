@@ -127,6 +127,10 @@ struct Spec {
   tile_n: Vec<f64>,
   width: u32,
   height: u32,
+  /// the boxes the model was trained on, "cell" or "extent"; absent: not checked (the spec's file name, tile_model_online.json
+  /// or tile_model_online_extent.json, then says it)
+  #[serde(default)]
+  visibility_box: Option<String>,
 }
 
 /// The trace as the Python side reads it (float64). The browser has no trace: `camera_angle_x` only, no frames (`plan_at`).
@@ -332,6 +336,11 @@ impl TileModel {
     if spec.kind != "client" {
       bail!("tile model kind {} (only the scale-free client model)", spec.kind);
     }
+    if let Some(b) = spec.visibility_box.as_deref() {
+      if VisBox::parse(b)? != vb {
+        bail!("tile model trained on {b} boxes, the in-view test uses {} boxes", vb.name());
+      }
+    }
     let gbdt = Gbdt::parse(model_txt)?;
     if gbdt.n_features != spec.cols.len() {
       bail!("{}: {} model inputs, spec lists {}", spec.model_txt, gbdt.n_features, spec.cols.len());
@@ -517,6 +526,24 @@ pub enum VisBox {
   /// GS-MOQT data/tile_extent_boxes.py): a tile whose primitives reach the view counts as in view
   #[cfg_attr(feature = "clap", value(name = "extent"))]
   Extent,
+}
+
+impl VisBox {
+  /// From its name, as config `visibility.box`, a tile model spec's `visibility_box` and the web page's `box` say it.
+  pub fn parse(name: &str) -> Result<Self> {
+    match name {
+      "cell" => Ok(VisBox::Cell),
+      "extent" => Ok(VisBox::Extent),
+      x => bail!("visibility box {x}: only cell and extent"),
+    }
+  }
+
+  pub fn name(self) -> &'static str {
+    match self {
+      VisBox::Cell => "cell",
+      VisBox::Extent => "extent",
+    }
+  }
 }
 
 /// The tiles' boxes (`tile_min_corners`, `tile_max_corners`) of a dataset catalog.
@@ -748,5 +775,25 @@ mod tests {
     assert!(!seen(super::VisBox::Cell));
     assert!(seen(super::VisBox::Extent));
     assert!(super::view_boxes(&serde_json::json!({"tile_min_corners": [[0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0]]}), super::VisBox::Extent).is_err());
+  }
+
+  #[test]
+  fn spec_trained_on_one_box_is_refused_under_the_other() {
+    // a model trained on extent boxes, run with the cell in-view test, would rank on v_k it never saw
+    let raw = serde_json::json!({"kind": "client", "cols": [], "model_txt": "m.txt", "weight_key": "track_weight", "tile_min": [],
+                                 "tile_max": [], "tile_n": [], "width": 16, "height": 16, "static": {}, "visibility_box": "extent"});
+    let trace = || super::Trace { camera_angle_x: 1.0, frames: vec![] };
+    let cat = serde_json::json!({});
+    let e = super::TileModel::new(raw.clone(), "", &cat, trace(), super::VisBox::Cell).err().unwrap();
+    assert!(format!("{e}").contains("trained on extent boxes"), "{e}");
+    // past the box check (fails later on the empty model text)
+    let e = super::TileModel::new(raw.clone(), "", &cat, trace(), super::VisBox::Extent).err().unwrap();
+    assert!(!format!("{e}").contains("trained on"), "{e}");
+    // a spec without the field is not checked (the extent specs exported before the field existed)
+    let mut old = raw.clone();
+    old.as_object_mut().unwrap().remove("visibility_box");
+    let e = super::TileModel::new(old, "", &cat, trace(), super::VisBox::Cell).err().unwrap();
+    assert!(!format!("{e}").contains("trained on"), "{e}");
+    assert!(super::VisBox::parse("corner").is_err());
   }
 }
