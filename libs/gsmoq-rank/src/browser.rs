@@ -28,7 +28,7 @@ impl Ranker {
     let mut spec: serde_json::Value = serde_json::from_str(spec_json)?;
     spec["width"] = width.into();
     spec["height"] = height.into();
-    let model = TileModel::new(spec, model_txt, &cat_json, Trace { camera_angle_x: fov_x, frames: vec![] })?;
+    let model = TileModel::new(spec, model_txt, &cat_json, Trace { camera_angle_x: fov_x, frames: vec![] }, crate::tile_model::VisBox::Cell)?;
     let cat: Catalog = serde_json::from_value(cat_json)?;
     let n = cat.track_names.len();
     let size = cat.sizes();

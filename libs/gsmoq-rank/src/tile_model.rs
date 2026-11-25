@@ -315,19 +315,19 @@ impl TileModel {
   /// Reads the files and builds the model with `new`. spec: `<dataset>/tile_model_online.json`; cat: the dataset's catalog.json,
   /// parsed; trace: the camera path.
   #[cfg(not(target_arch = "wasm32"))]
-  pub fn load(spec_path: &str, cat: &serde_json::Value, trace_path: &str) -> Result<Self> {
+  pub fn load(spec_path: &str, cat: &serde_json::Value, trace_path: &str, vb: VisBox) -> Result<Self> {
     let raw: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
       std::fs::File::open(spec_path).with_context(|| format!("{spec_path} (GS-MOQT data/export_tile_model.py)"))?,
     ))?;
     let model_txt = raw["model_txt"].as_str().context("tile model spec model_txt")?;
     let model_txt = std::fs::read_to_string(model_txt).with_context(|| model_txt.to_string())?;
     let trace: Trace = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(trace_path)?))?;
-    Self::new(raw, &model_txt, cat, trace).with_context(|| spec_path.to_string())
+    Self::new(raw, &model_txt, cat, trace, vb).with_context(|| spec_path.to_string())
   }
 
   /// spec: `<dataset>/tile_model_online.json`, parsed; model_txt: the LightGBM text file its `model_txt` names; cat: the dataset's
   /// catalog.json, parsed.
-  pub fn new(raw: serde_json::Value, model_txt: &str, cat: &serde_json::Value, trace: Trace) -> Result<Self> {
+  pub fn new(raw: serde_json::Value, model_txt: &str, cat: &serde_json::Value, trace: Trace, vb: VisBox) -> Result<Self> {
     let stat: HashMap<String, Vec<f64>> = serde_json::from_value(raw["static"].clone())?;
     let spec: Spec = serde_json::from_value(raw)?;
     if spec.kind != "client" {
@@ -356,6 +356,7 @@ impl TileModel {
     let mn: Vec<[f32; 3]> = spec.tile_min.iter().map(f32x3).collect();
     let mx: Vec<[f32; 3]> = spec.tile_max.iter().map(f32x3).collect();
     let centre = tile_centres(&mn, &mx);
+    let (mn, mx) = if vb == VisBox::Cell { (mn, mx) } else { view_boxes(cat, vb)? };  // the in-view test's boxes
     if centroid.len() != mn.len() || track_weight.len() != mn.len() * n_layers {
       bail!("catalog has {} tiles / {} track weights, tile model {} tiles", centroid.len(), track_weight.len(), mn.len());
     }
@@ -506,13 +507,40 @@ pub struct VisibilityDistance {
   height: u32,
 }
 
+/// Which box the tile-in-view test uses (`--visibility-box`, config `visibility.box`). The tile centres (distances) are the
+/// cell's either way.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum VisBox {
+  /// the tiling cell (`tile_min_corners`, `tile_max_corners`)
+  #[default]
+  #[cfg_attr(feature = "clap", value(name = "cell"))]
+  Cell,
+  /// the union of the tile's primitives' own boxes, centre +- the renderer's cutoff (`tile_min_extent`, `tile_max_extent`,
+  /// GS-MOQT data/tile_extent_boxes.py): a tile whose primitives reach the view counts as in view
+  #[cfg_attr(feature = "clap", value(name = "extent"))]
+  Extent,
+}
+
 /// The tiles' boxes (`tile_min_corners`, `tile_max_corners`) of a dataset catalog.
 pub fn tile_boxes(cat: &serde_json::Value) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+  boxes_of(cat, "tile_min_corners", "tile_max_corners")
+}
+
+/// The boxes of the tile-in-view test: the cells, or the extent boxes.
+pub fn view_boxes(cat: &serde_json::Value, vb: VisBox) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+  match vb {
+    VisBox::Cell => tile_boxes(cat),
+    VisBox::Extent => boxes_of(cat, "tile_min_extent", "tile_max_extent"),
+  }
+}
+
+fn boxes_of(cat: &serde_json::Value, lo: &str, hi: &str) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
   let boxes = |k: &str| -> Result<Vec<[f32; 3]>> {
     let v: Vec<[f64; 3]> = serde_json::from_value(cat[k].clone()).with_context(|| format!("catalog {k}"))?;
     Ok(v.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect())
   };
-  let (mn, mx) = (boxes("tile_min_corners")?, boxes("tile_max_corners")?);
+  let (mn, mx) = (boxes(lo)?, boxes(hi)?);
   if mx.len() != mn.len() {
     bail!("catalog: tile boxes differ in length");
   }
@@ -520,9 +548,10 @@ pub fn tile_boxes(cat: &serde_json::Value) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3
 }
 
 impl VisibilityDistance {
-  pub fn from_catalog(cat: &serde_json::Value, width: u32, height: u32) -> Result<Self> {
-    let (mn, mx) = tile_boxes(cat)?;
-    let centre = tile_centres(&mn, &mx);
+  pub fn from_catalog(cat: &serde_json::Value, width: u32, height: u32, vb: VisBox) -> Result<Self> {
+    let (cmn, cmx) = tile_boxes(cat)?;
+    let centre = tile_centres(&cmn, &cmx);
+    let (mn, mx) = view_boxes(cat, vb)?;
     Ok(Self { mn, mx, centre, width, height })
   }
 
@@ -585,7 +614,7 @@ mod tests {
   fn dump_plans() {
     let a: Vec<String> = std::env::var("TILE_MODEL_DUMP").unwrap().split(',').map(String::from).collect();
     let cat: serde_json::Value = serde_json::from_reader(std::fs::File::open(&a[1]).unwrap()).unwrap();
-    let m = TileModel::load(&a[0], &cat, &a[2]).unwrap();
+    let m = TileModel::load(&a[0], &cat, &a[2], super::VisBox::Cell).unwrap();
     let mut w = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
     writeln!(w, "t_s,frame,tile,q_hat,prio,dir").unwrap();
     for f in 0..m.trace.frames.len() {
@@ -600,7 +629,7 @@ mod tests {
   #[test]
   fn visibility_distance_order_equals_the_selectors() {
     let fx: serde_json::Value = serde_json::from_str(include_str!("../testdata/vd_ranking_small_city.json")).unwrap();
-    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600).unwrap();
+    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600, super::VisBox::Cell).unwrap();
     let fov = fx["fov_x"].as_f64().unwrap();
     for (pose, want) in fx["poses"].as_array().unwrap().iter().zip(fx["orders"].as_array().unwrap()) {
       let pose: [[f64; 4]; 4] = serde_json::from_value(pose.clone()).unwrap();
@@ -613,7 +642,7 @@ mod tests {
   #[test]
   fn visibility_distance_score_is_one_over_distance_squared_in_view_only() {
     let fx: serde_json::Value = serde_json::from_str(include_str!("../testdata/vd_ranking_small_city.json")).unwrap();
-    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600).unwrap();
+    let vd = VisibilityDistance::from_catalog(&fx["catalog"], 1600, 1600, super::VisBox::Cell).unwrap();
     let fov = fx["fov_x"].as_f64().unwrap();
     let mut mixed = false;
     for pose in fx["poses"].as_array().unwrap() {
@@ -700,5 +729,21 @@ mod tests {
     let mut z = two_tile_model();
     z.track_weight = vec![1.0, 0.0];
     assert_eq!(z.quality(&[pose], score, false)[1], 0.0); // weight 0 stays out without the view test
+  }
+
+  #[test]
+  fn extent_box_makes_a_tile_whose_cell_is_off_screen_visible() {
+    // camera at the origin looking along -z (NeRF identity pose), 90 degree FOV; the cell lies far right of the view,
+    // its primitives reach into it (a large splat centred off screen, flame_steak 2026-11-25)
+    let cat = serde_json::json!({"tile_min_corners": [[50.0, -1.0, -6.0]], "tile_max_corners": [[52.0, 1.0, -5.0]],
+                                 "tile_min_extent": [[-1.0, -1.0, -6.0]], "tile_max_extent": [[52.0, 1.0, -5.0]]});
+    let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let seen = |vb| {
+      let (mn, mx) = super::view_boxes(&cat, vb).unwrap();
+      super::tiles_in_view(&mn, &mx, &id, std::f64::consts::FRAC_PI_2, 16, 16)[0]
+    };
+    assert!(!seen(super::VisBox::Cell));
+    assert!(seen(super::VisBox::Extent));
+    assert!(super::view_boxes(&serde_json::json!({"tile_min_corners": [[0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0]]}), super::VisBox::Extent).is_err());
   }
 }

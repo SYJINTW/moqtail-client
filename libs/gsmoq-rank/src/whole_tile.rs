@@ -15,7 +15,7 @@
 //! estimate toward this client (`client_core::LinkRateCell`), the same rate the server's sender gets; QUIC's initial
 //! rate until it arrives.
 
-use crate::tile_model::{tile_boxes, tiles_in_view};
+use crate::tile_model::{VisBox, tiles_in_view, view_boxes};
 use anyhow::Result;
 
 pub const WINDOW_MS: u64 = 500;
@@ -30,11 +30,11 @@ pub struct WholeTile {
 }
 
 impl WholeTile {
-  pub fn new(catalog: &serde_json::Value, size: (u32, u32)) -> Result<Self> {
+  pub fn new(catalog: &serde_json::Value, size: (u32, u32), vb: VisBox) -> Result<Self> {
     if catalog["n_layers"].as_u64() != Some(1) {
       anyhow::bail!("--delivery whole: one order per tile only (tile-based dataset)");
     }
-    let (mn, mx) = tile_boxes(catalog)?;
+    let (mn, mx) = view_boxes(catalog, vb)?;
     let n = mn.len();
     Ok(WholeTile { mn, mx, size, prio: vec![None; n] })
   }
@@ -82,7 +82,7 @@ mod tests {
       "tile_min_corners": [[-1.0, -1.0, -6.0], [-1.0, -1.0, -12.0], [-1.0, -1.0, 4.0]],
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, -10.0], [1.0, 1.0, 6.0]],
     });
-    WholeTile::new(&cat, (1600, 1600)).unwrap()
+    WholeTile::new(&cat, (1600, 1600), VisBox::Cell).unwrap()
   }
   const EYE: [[f32; 4]; 4] = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
 

@@ -47,7 +47,7 @@
 
 use crate::nerf_trace::NeRfDatasetJson;
 use predictors::viewport::C2w;
-use crate::tile_model::{tile_boxes, tiles_in_view};
+use crate::tile_model::{VisBox, tile_boxes, tiles_in_view, view_boxes};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
@@ -142,7 +142,7 @@ pub struct ClientBuffer {
 impl ClientBuffer {
   /// `limit` in Gaussians; tile boxes (`tile_min_corners`, `tile_max_corners`) from the dataset catalog; `size` = render
   /// width x height.
-  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, score: QualityScore, horizon_s: f64, size: (u32, u32), out_dir: Option<&str>) -> Result<Self> {
+  pub fn new(catalog: &serde_json::Value, limit: u64, policy: Policy, score: QualityScore, horizon_s: f64, size: (u32, u32), out_dir: Option<&str>, vb: VisBox) -> Result<Self> {
     let (mn, mx) = tile_boxes(catalog).context("--buffer-mb needs tile boxes")?;
     let n_layers = catalog["n_layers"].as_u64().context("catalog n_layers")? as usize;
     let n = catalog["track_names"].as_array().context("catalog track_names")?.len();
@@ -150,6 +150,7 @@ impl ClientBuffer {
       anyhow::bail!("catalog: {} tile boxes x {} layers != {} tracks", mn.len(), n_layers, n);
     }
     let centre = mn.iter().zip(&mx).map(|(a, b)| [0.5 * (a[0] + b[0]) as f64, 0.5 * (a[1] + b[1]) as f64, 0.5 * (a[2] + b[2]) as f64]).collect();
+    let (mn, mx) = view_boxes(catalog, vb)?;  // the in-view test's boxes; the centres stay the cells'
     let log = match out_dir {
       Some(d) => {
         let mut b = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/buffer.csv"))?);
@@ -486,7 +487,7 @@ mod tests {
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, 6.0], [22.0, 1.0, -4.0]],
       "index_offsets": [0, 100, 200, 300],
     });
-    ClientBuffer::new(&cat, limit, policy, score, 1.0, (1600, 1600), None).unwrap()
+    ClientBuffer::new(&cat, limit, policy, score, 1.0, (1600, 1600), None, VisBox::Cell).unwrap()
   }
 
   fn pose(x: f32, z: f32) -> [[f32; 4]; 4] {
@@ -747,7 +748,7 @@ mod tests {
       "tile_min_corners": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
       "object_weight": ow, "track_weight": [1.0, 1.0],
     });
-    let new = |c| ClientBuffer::new(&c, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None);
+    let new = |c| ClientBuffer::new(&c, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None, VisBox::Cell);
     assert!(new(cat(serde_json::json!([[1.0, 1.0, 1.0], [1.0]]))).is_ok()); // 25 -> 3 objects, 5 -> 1
     assert!(new(cat(serde_json::json!([[1.0, 1.0], [1.0]]))).is_err()); // track 0: 2 entries for 3 objects
     assert!(new(cat(serde_json::json!([[1.0, 1.0, 1.0]]))).is_err()); // one track missing
@@ -758,8 +759,8 @@ mod tests {
     let cat = serde_json::json!({
       "track_names": ["a"], "n_layers": 1, "row_bytes": 236, "tile_min_corners": [[0.0, 0.0, 0.0]], "tile_max_corners": [[1.0, 1.0, 1.0]], "index_offsets": [0, 10],
     });
-    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None).is_err());
-    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::Mean, 1.0, (16, 16), None).is_ok());
+    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::MaxHeld, 1.0, (16, 16), None, VisBox::Cell).is_err());
+    assert!(ClientBuffer::new(&cat, 10, Policy::Quality, QualityScore::Mean, 1.0, (16, 16), None, VisBox::Cell).is_ok());
   }
 
   #[test]

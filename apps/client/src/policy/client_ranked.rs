@@ -16,7 +16,7 @@ use crate::arrivals::Units;
 use crate::cli::TileModelSource;
 use crate::client_core::{Ctx, Decoder, DeliveryPolicy, Flow};
 use crate::buffer::QualityScore;
-use crate::tile_model::{Plan, TileModel, VisibilityDistance, tile_boxes, tiles_in_view};
+use crate::tile_model::{Plan, TileModel, VisBox, VisibilityDistance, tiles_in_view, view_boxes};
 use gsmoq_rank::delivery::{Catalog, Delivery, delivery_priorities, priority};
 use gsmoq_rank::requests::{Action, Ranking, Requests};
 use crate::whole_tile::WholeTile;
@@ -60,6 +60,7 @@ pub struct ClientRankedConfig {
   pub height: u32,
   pub trace: Option<String>,
   pub guard: bool,
+  pub visibility_box: VisBox,
 }
 
 /// Per-frame tile priorities and the layer (one order of the tile) to take (`data/make_tile_orders.py`).
@@ -175,11 +176,11 @@ impl ClientRanked {
     let cat: Catalog = serde_json::from_value(cat_json.clone())?;
     let n = cat.track_names.len();
     let size = cat.sizes();
-    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height))?) } else { None };
+    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height), cfg.visibility_box)?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
     let (spec, _) = tile_quality_files(None, &cfg.catalog);
     let online = match cfg.tile_model {
-      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?)?)),
+      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?, cfg.visibility_box)?)),
       _ => None,
     };
     let quality = match (cfg.buffer_policy, cfg.guard) {
@@ -187,25 +188,25 @@ impl ClientRanked {
         Some(d) => {
           let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog);
           let catalog = crate::client_core::read_json(&catalog)?;
-          let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?)?;
+          let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?, cfg.visibility_box)?;
           anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
           ensure_same_tile_boxes(cat_json, &catalog)?;
           Some(Arc::new(model))
         }
         None => match &online {
           Some(m) => Some(m.clone()),
-          None => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--buffer-policy quality")?)?)),
+          None => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--buffer-policy quality")?, cfg.visibility_box)?)),
         },
       },
       _ => None,
     };
     let visibility_distance = match cfg.tile_model {
-      TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height)?),
+      TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height, cfg.visibility_box)?),
       _ => None,
     };
     let view_boxes = if cfg.delivery == Delivery::Weight && !cfg.guard {
       anyhow::ensure!(cfg.trace.is_some(), "--delivery weight needs MOQ_TRACE_PATH (out-of-view tiles go last)");
-      Some(tile_boxes(cat_json)?)
+      Some(view_boxes(cat_json, cfg.visibility_box)?)
     } else {
       None
     };

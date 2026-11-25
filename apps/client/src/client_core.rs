@@ -12,6 +12,7 @@
 
 use crate::arrivals::{ArrivalLog, Kept, Units};
 use crate::buffer::{ClientBuffer, Policy, QualityScore};
+use crate::tile_model::VisBox;
 use crate::cli::{BwEstimator, Cli};
 use crate::connection::MoqConnection;
 use crate::estimates::PoseSource;
@@ -51,6 +52,7 @@ pub struct CoreConfig {
   pub buffer_policy: Policy,
   pub buffer_quality_score: QualityScore,
   pub buffer_quality_view_test: bool,
+  pub visibility_box: VisBox,
   pub buffer_true_future_poses: bool,
   pub buffer_horizon_s: f64,
   /// render size (config render width x height): the buffer's in-view test
@@ -73,6 +75,7 @@ impl CoreConfig {
       buffer_policy: cli.buffer_policy,
       buffer_quality_score: cli.buffer_quality_score,
       buffer_quality_view_test: cli.buffer_quality_view_test,
+      visibility_box: cli.visibility_box,
       buffer_true_future_poses: cli.buffer_true_future_poses,
       buffer_horizon_s: cli.buffer_horizon_s,
       width: cli.width,
@@ -366,7 +369,7 @@ fn build_buffer(cfg: &CoreConfig, cat: Option<&serde_json::Value>, has_trace: bo
   let row_bytes = cat["row_bytes"].as_u64().ok_or_else(|| anyhow::anyhow!("catalog row_bytes"))?;
   let limit = (cfg.buffer_mb * 1e6 / row_bytes as f64) as u64;
   let offsets: Vec<u64> = serde_json::from_value(cat["index_offsets"].clone())?;
-  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_quality_score, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir))?;
+  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_quality_score, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir), cfg.visibility_box)?;
   Ok(Some((Arc::new(Mutex::new(buffer)), offsets)))
 }
 
@@ -428,6 +431,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
     j["buffer_true_future_poses"] = cfg.buffer_true_future_poses.into();
     j["buffer_quality_score"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_score.to_possible_value().unwrap().get_name().into() } else { serde_json::Value::Null };
+    j["visibility_box"] = cfg.visibility_box.to_possible_value().unwrap().get_name().into();
     j["buffer_quality_view_test"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_view_test.into() } else { serde_json::Value::Null };
     j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
     j["guard"] = cfg.guard.into();
@@ -530,7 +534,7 @@ mod tests {
     let cat = serde_json::json!({"row_bytes": 236, "index_offsets": [0, 10, 20], "n_layers": 1,
       "tile_min_corners": [[0.0,0.0,0.0],[0.0,0.0,0.0]], "tile_max_corners": [[1.0,1.0,1.0],[1.0,1.0,1.0]],
       "track_names": ["a", "b"], "groups": [{"centroid": [0.0,0.0,0.0]}, {"centroid": [0.0,0.0,0.0]}]});
-    ClientBuffer::new(&cat, limit, Policy::Lru, QualityScore::Max, 1.0, (1600, 1600), None).unwrap()
+    ClientBuffer::new(&cat, limit, Policy::Lru, QualityScore::Max, 1.0, (1600, 1600), None, VisBox::Cell).unwrap()
   }
 
   fn trace() -> NeRfDatasetJson {

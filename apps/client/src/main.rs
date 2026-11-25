@@ -139,7 +139,7 @@ async fn main() -> Result<(), anyhow::Error> {
           let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog);
           let catalog = client_core::read_json(&catalog)?;
           let trace = prepared.cfg().trace.as_deref().expect("checked above");
-          let model = tile_model::TileModel::load(&spec, &catalog, trace)?;
+          let model = tile_model::TileModel::load(&spec, &catalog, trace, prepared.cfg().visibility_box)?;
           let tiles = prepared.tile_offsets().len() - 1;
           anyhow::ensure!(model.n_tiles() == tiles, "--tile-quality-dir has {} tiles, --catalog {tiles}", model.n_tiles());
           policy::client_ranked::ensure_same_tile_boxes(prepared.catalog()?, &catalog)?;
@@ -172,6 +172,7 @@ async fn main() -> Result<(), anyhow::Error> {
         height: cli.height,
         trace: core.trace.clone(),
         guard: cli.guard,
+        visibility_box: cli.visibility_box,
       };
       let prepared = client_core::prepare(core)?;
       let policy = policy::client_ranked::ClientRanked::new(config, prepared.catalog()?, &prepared.cfg().out_dir)?;

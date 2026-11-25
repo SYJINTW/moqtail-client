@@ -373,6 +373,11 @@ pub struct Cli {
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub buffer_quality_view_test: bool,
 
+    /// client-ranked, server-ranked: the box of every tile-in-view test (ranking, tile quality model, buffer, whole-tile
+    /// requests): the tiling cell, or the union of the tile's primitives' extents (config visibility.box)
+    #[arg(long, value_enum, default_value = "cell")]
+    pub visibility_box: gsmoq_rank::tile_model::VisBox,
+
     /// client-ranked, server-ranked with --buffer-mb: the buffer's four future poses are the camera path's own frames (perfect
     /// prediction); the request loop's ranking keeps its pose source (--predict-base-s)
     #[arg(long)]
