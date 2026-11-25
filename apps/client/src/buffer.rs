@@ -3,7 +3,7 @@
 //! (236 B). An evicted Gaussian is gone; the client can only request it again.
 //!
 //! - Unit of eviction: one track (one tile in one order). All its Gaussians go at once; the track is unsubscribed and
-//!   counts as never requested, so the request loop may SUBSCRIBE it again from object 0 and, for canonical-D, pick
+//!   counts as never requested, so the request loop may SUBSCRIBE it again from object 0 and, for VCUTS (Client), pick
 //!   the direction nearest to the pose of that moment.
 //! - Score per track, the lowest is evicted first (`--buffer-policy`):
 //!   `lru`: last tick its tile was in view (ties: oldest last arrival);
