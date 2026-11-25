@@ -222,8 +222,7 @@ impl Cam {
   }
 }
 
-/// edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
-/// right, top, bottom); no far plane.
+/// `box_in_view` of each box (edge/visibility.py tiles_in_view).
 fn boxes_in_view(mn: &[[f32; 3]], mx: &[[f32; 3]], cam: &Cam) -> Vec<bool> {
   let (tx, ty) = ((0.5 * cam.fov_x).tan() as f32, (0.5 * cam.fov_y).tan() as f32);
   (0..mn.len()).map(|k| box_in_view(&box_corners(mn[k], mx[k]).map(|c| cam.view(c)), tx, ty)).collect()
@@ -375,8 +374,7 @@ impl TileModel {
     Ok(TileModel { spec, stat, gbdt, mn, mx, centre, trace, centroid, track_weight, n_layers, axes })
   }
 
-  /// As edge/visibility.py tiles_in_view: out of view only if all 8 corners lie outside one side (near 0.01, left,
-  /// right, top, bottom); no far plane.
+  /// `box_in_view` of each tile's in-view box.
   fn in_view(&self, cam: &Cam) -> Vec<bool> {
     boxes_in_view(&self.mn, &self.mx, cam)
   }
@@ -509,11 +507,10 @@ pub struct VisibilityDistance {
 
 /// Which box the tile-in-view test uses (`--visibility-box`, config `visibility.box`). The tile centres (distances) are the
 /// cell's either way.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum VisBox {
   /// the tiling cell (`tile_min_corners`, `tile_max_corners`)
-  #[default]
   #[cfg_attr(feature = "clap", value(name = "cell"))]
   Cell,
   /// the union of the tile's primitives' own boxes, centre +- the renderer's cutoff (`tile_min_extent`, `tile_max_extent`,
@@ -531,7 +528,13 @@ pub fn tile_boxes(cat: &serde_json::Value) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3
 pub fn view_boxes(cat: &serde_json::Value, vb: VisBox) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
   match vb {
     VisBox::Cell => tile_boxes(cat),
-    VisBox::Extent => boxes_of(cat, "tile_min_extent", "tile_max_extent"),
+    VisBox::Extent => {
+      let (n, b) = (tile_boxes(cat)?.0.len(), boxes_of(cat, "tile_min_extent", "tile_max_extent")?);
+      if b.0.len() != n {
+        bail!("catalog: {} extent boxes for {n} tiles", b.0.len());
+      }
+      Ok(b)
+    }
   }
 }
 

@@ -115,8 +115,9 @@ fn same_folder(dir: &str, catalog: &str) -> bool {
   }
 }
 
-/// The tile quality model scores the same tiles the delivery catalog names: min and max corners equal, tile for tile.
-pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json::Value) -> Result<()> {
+/// The tile quality model scores the same tiles the delivery catalog names: min and max corners equal, tile for tile,
+/// and so are the in-view boxes of `vb` (the model's in-view test and the buffer's must agree).
+pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json::Value, vb: VisBox) -> Result<()> {
   let corners = |cat: &serde_json::Value, which: &str| -> Result<(serde_json::Value, serde_json::Value)> {
     match (cat.get("tile_min_corners"), cat.get("tile_max_corners")) {
       (Some(a), Some(b)) => Ok((a.clone(), b.clone())),
@@ -126,6 +127,10 @@ pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json
   anyhow::ensure!(
     corners(delivery, "--catalog")? == corners(quality, "--tile-quality-dir")?,
     "--tile-quality-dir catalog has different tile boxes than --catalog"
+  );
+  anyhow::ensure!(
+    view_boxes(delivery, vb)? == view_boxes(quality, vb)?,
+    "--tile-quality-dir catalog has different in-view boxes ({vb:?}) than --catalog"
   );
   Ok(())
 }
@@ -162,7 +167,7 @@ pub struct ClientRanked {
   /// ranks with `--tile-model visibility-distance`
   visibility_distance: Option<VisibilityDistance>,
   /// `--delivery weight`: the tile boxes of its in-view test
-  view_boxes: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)>,
+  weight_gate_boxes: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)>,
   pri: Option<Priorities>,
   subs: Vec<Option<Sub>>,
   /// which tracks to SUBSCRIBE and REQUEST_UPDATE each tick (`libs/gsmoq-rank`)
@@ -193,7 +198,7 @@ impl ClientRanked {
           let catalog = crate::client_core::read_json(&catalog)?;
           let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?, cfg.visibility_box)?;
           anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
-          ensure_same_tile_boxes(cat_json, &catalog)?;
+          ensure_same_tile_boxes(cat_json, &catalog, cfg.visibility_box)?;
           Some(Arc::new(model))
         }
         None => match &online {
@@ -207,7 +212,7 @@ impl ClientRanked {
       TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height, cfg.visibility_box)?),
       _ => None,
     };
-    let view_boxes = if cfg.delivery == Delivery::Weight && !cfg.guard {
+    let weight_gate_boxes = if cfg.delivery == Delivery::Weight && !cfg.guard {
       anyhow::ensure!(cfg.trace.is_some(), "--delivery weight needs MOQ_TRACE_PATH (out-of-view tiles go last)");
       Some(view_boxes(cat_json, cfg.visibility_box)?)
     } else {
@@ -260,7 +265,7 @@ impl ClientRanked {
       online,
       quality,
       visibility_distance,
-      view_boxes,
+      weight_gate_boxes,
       pri,
       subs: (0..n).map(|_| None).collect(),
       requests,
@@ -382,7 +387,7 @@ impl DeliveryPolicy for ClientRanked {
             w.plan(&t.frames[frame].transform_matrix, t.camera_angle_x as f64, &p.prio, &self.size, &got_before_ok, ctx.loop_ms as f64 / 1e3, ctx.conn.rtt().as_secs_f64(), rate)
           }
           _ => {
-            let in_view = match (&self.view_boxes, pose_now) {
+            let in_view = match (&self.weight_gate_boxes, pose_now) {
               (Some((mn, mx)), Some(pose)) => {
                 let fov = ctx.trace.as_ref().map_or(0.0, |t| t.camera_angle_x as f64);
                 tiles_in_view(mn, mx, &pose.map(|r| r.map(|v| v as f64)), fov, cfg.width, cfg.height)
@@ -536,15 +541,15 @@ impl DeliveryPolicy for ClientRanked {
 
 #[cfg(test)]
 mod tests {
-  use super::{ensure_same_tile_boxes, same_folder};
+  use super::{VisBox, ensure_same_tile_boxes, same_folder};
 
   #[test]
   fn tile_boxes_compared_exactly() {
     let cat = |max: f64| -> serde_json::Value {
       serde_json::from_str(&format!(r#"{{"tile_min_corners":[[0,0,0]],"tile_max_corners":[[1,1,{max}]]}}"#)).unwrap()
     };
-    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0)).is_ok());
-    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001)).is_err());
+    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0), VisBox::Cell).is_ok());
+    assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001), VisBox::Cell).is_err());
     let d = std::env::temp_dir();
     assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
   }

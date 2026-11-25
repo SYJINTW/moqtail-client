@@ -142,7 +142,7 @@ async fn main() -> Result<(), anyhow::Error> {
           let model = tile_model::TileModel::load(&spec, &catalog, trace, prepared.cfg().visibility_box)?;
           let tiles = prepared.tile_offsets().len() - 1;
           anyhow::ensure!(model.n_tiles() == tiles, "--tile-quality-dir has {} tiles, --catalog {tiles}", model.n_tiles());
-          policy::client_ranked::ensure_same_tile_boxes(prepared.catalog()?, &catalog)?;
+          policy::client_ranked::ensure_same_tile_boxes(prepared.catalog()?, &catalog, cli.visibility_box)?;
           quality = Some(model);
         }
       }
