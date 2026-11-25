@@ -136,7 +136,7 @@ async fn main() -> Result<(), anyhow::Error> {
         anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "server-ranked buffer: one layer per tile");
         if prepared.cfg().buffer_policy.uses_quality() {
           let dir = cli.tile_quality_dir.as_deref().ok_or_else(|| anyhow::anyhow!("server-ranked --buffer-policy {:?} needs --tile-quality-dir", prepared.cfg().buffer_policy))?;
-          let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog);
+          let (spec, catalog) = policy::client_ranked::tile_quality_files(Some(dir), &cli.catalog, cli.visibility_box);
           let catalog = client_core::read_json(&catalog)?;
           let trace = prepared.cfg().trace.as_deref().expect("checked above");
           let model = tile_model::TileModel::load(&spec, &catalog, trace, prepared.cfg().visibility_box)?;

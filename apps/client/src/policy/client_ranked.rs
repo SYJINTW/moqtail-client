@@ -131,13 +131,16 @@ pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json
 }
 
 /// The tile quality model's spec and catalog files: in `dir`, else the delivery catalog and the spec beside it.
-pub fn tile_quality_files(dir: Option<&str>, catalog: &str) -> (String, String) {
+/// With `--visibility-box extent` the spec of the model trained on the extent boxes (`tile_model_online_extent.json`, GS-MOQT
+/// data/export_tile_model.py --visibility-box extent): its v_k input was computed on those boxes.
+pub fn tile_quality_files(dir: Option<&str>, catalog: &str, vb: VisBox) -> (String, String) {
+  let spec = if vb == VisBox::Extent { "tile_model_online_extent.json" } else { "tile_model_online.json" };
   match dir {
     Some(d) => {
       let d = std::path::Path::new(d);
-      (d.join("tile_model_online.json").to_string_lossy().into(), d.join("catalog.json").to_string_lossy().into())
+      (d.join(spec).to_string_lossy().into(), d.join("catalog.json").to_string_lossy().into())
     }
-    None => (std::path::Path::new(catalog).with_file_name("tile_model_online.json").to_string_lossy().into(), catalog.into()),
+    None => (std::path::Path::new(catalog).with_file_name(spec).to_string_lossy().into(), catalog.into()),
   }
 }
 
@@ -178,7 +181,7 @@ impl ClientRanked {
     let size = cat.sizes();
     let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height), cfg.visibility_box)?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
-    let (spec, _) = tile_quality_files(None, &cfg.catalog);
+    let (spec, _) = tile_quality_files(None, &cfg.catalog, cfg.visibility_box);
     let online = match cfg.tile_model {
       TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?, cfg.visibility_box)?)),
       _ => None,
@@ -186,7 +189,7 @@ impl ClientRanked {
     let quality = match (cfg.buffer_policy, cfg.guard) {
       (p, false) if p.uses_quality() => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
         Some(d) => {
-          let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog);
+          let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog, cfg.visibility_box);
           let catalog = crate::client_core::read_json(&catalog)?;
           let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?, cfg.visibility_box)?;
           anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
