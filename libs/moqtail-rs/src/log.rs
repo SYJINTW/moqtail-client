@@ -136,7 +136,7 @@ pub fn epoch_ms() -> u64 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Runtime freezes in every run's own log (the freezes that spoiled runs, `.claude/fixed_bugs.md`): a thread of its
+/// Runtime freezes in every run's own log (the freezes that spoiled runs, `.claude/docs/fixed_bugs.md`): a thread of its
 /// own samples tokio's worker metrics every 10 ms and hands `report` a `Freezes` every `every`. Per worker, because on
 /// a multi-threaded runtime a timer checking for lag runs on an idle worker and fires on time, so one blocked worker
 /// never shows in a timer.
