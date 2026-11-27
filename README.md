@@ -20,7 +20,7 @@ MoQ terms used below: a **track** is one named stream of data (here: one layer o
 
 ## What lives outside this repository
 
-The relay, the server's `-c publish-namespace` and the client's `-c subscribe` run from this repository alone (build below, a scene directory, a camera path). Everything our experiments add on top lives in the GS-MOQT harness, a private repository with this one as its `moqtail-client/` folder. On mario it is `/mnt/data1/samk/gs-quic/GS-MOQT` (setup: its `.claude/SETUP.md`); ask samk for access:
+The relay, the server's `-c publish-namespace` and the client's `-c subscribe` run from this repository alone (build below, a scene directory, a camera path). Everything our experiments add on top lives in the GS-MOQT harness, a private repository with this one as its `moqtail-client/` folder. On mario it is `/mnt/data1/samk/gs-quic/GS-MOQT` (setup: its `.claude/docs/SETUP.md`); ask samk for access:
 
 - `origin-edge -c edge` (server-ranked sender) asks a Gaussian selector over a Unix socket: `edge/scheduler.py`.
 - `client -c client-ranked` and `-c server-ranked` stream the harness's datasets: SPZ-coded tiles with a `catalog.json` (`--catalog`) and, for the quality buffer, `tile_model_online.json` (`--tile-model`), made by the scripts in `data/` (`data/export_tile_model.py`). The datasets themselves are not in either repository (they are on mario under the harness's `data/`).
@@ -316,7 +316,7 @@ sudo tc qdisc show dev veth-host
 
 ## Run our experiments without building
 
-On the machine where our pinned binaries and datasets live (mario), see section A of `/mnt/data1/samk/gs-quic/GS-MOQT/.claude/SETUP.md` (the GS-MOQT harness, above); section B sets up a new machine.
+On the machine where our pinned binaries and datasets live (mario), see section A of `/mnt/data1/samk/gs-quic/GS-MOQT/.claude/docs/SETUP.md` (the GS-MOQT harness, above); section B sets up a new machine.
 
 ## Further reading
 
