@@ -200,7 +200,7 @@ impl DeliveryPolicy for ServerRanked {
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
     // SUBSCRIBE send time on the arrivals.csv clock (negative: before t0)
-    ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("{}/{}", predictors::names::EDGE_NAMESPACE, self.sid));
+    ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("{}/{}", predictors::names::EDGE_NAMESPACE, self.sid), (0, 0));
     let alias = tokio::time::timeout(Duration::from_secs(10), self.pose_alias.take().unwrap()).await??;
     let trace = ctx.trace.clone().ok_or_else(|| anyhow::anyhow!("server-ranked needs MOQ_TRACE_PATH"))?;
     self.pose_task = Some(tokio::spawn(send_poses(ctx.conn.clone(), alias, trace, ctx.fps, ctx.received.clone(), ctx.bw_estimate.clone(), ctx.report.clone())));

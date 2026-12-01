@@ -70,9 +70,17 @@ struct Priorities {
   q: Vec<Vec<f64>>,
 }
 
-/// Bytes received per track (0 for one not subscribed).
-fn received(subs: &[Option<Sub>], got_now: &HashMap<u64, u64>) -> Vec<u64> {
-  subs.iter().map(|s| s.as_ref().and_then(|s| got_now.get(&s.1).copied()).unwrap_or(0)).collect()
+/// Bytes received per track. Without a buffer: what its alias got, 0 for a track not subscribed. With one (`buffer`: per
+/// track the bytes held, and the bytes a SUBSCRIBE of it skips): a subscribed track's bytes held (the alias's count would
+/// include what was evicted or dropped, and an earlier SUBSCRIBE of the track); of a track not subscribed the bytes skipped.
+fn received(subs: &[Option<Sub>], got_now: &HashMap<u64, u64>, buffer: Option<&(Vec<u64>, Vec<u64>)>) -> Vec<u64> {
+  let got = |(i, s): (usize, &Option<Sub>)| match (s, buffer) {
+    (Some(_), Some((held, _))) => held[i],
+    (None, Some((_, skipped))) => skipped[i],
+    (Some(s), None) => got_now.get(&s.1).copied().unwrap_or(0),
+    (None, None) => 0,
+  };
+  subs.iter().enumerate().map(got).collect()
 }
 
 struct TrackDecoder {
@@ -169,6 +177,8 @@ pub struct ClientRanked {
   subs: Vec<Option<Sub>>,
   /// which tracks to SUBSCRIBE and REQUEST_UPDATE each tick (`libs/gsmoq-rank`)
   requests: Requests,
+  /// per track: bytes of its first objects that its latest SUBSCRIBE skipped (the buffer held them)
+  skipped: Vec<u64>,
   reply_tx: mpsc::UnboundedSender<SubReply>,
   reply_rx: mpsc::UnboundedReceiver<SubReply>,
   next_req: Arc<AtomicU64>,
@@ -249,6 +259,7 @@ impl ClientRanked {
       prio_csv,
       loop_csv,
       whole,
+      skipped: vec![0; n],
       online,
       quality,
       visibility_distance,
@@ -294,8 +305,10 @@ impl DeliveryPolicy for ClientRanked {
     Ok(())
   }
 
+  /// Not while its SUBSCRIBE waits for the answer: there is nothing to unsubscribe yet. A track not requested now can still
+  /// hold its first objects (`--buffer-unit object`), and those can go.
   fn evictable(&self) -> Vec<bool> {
-    self.subs.iter().map(Option::is_some).collect()
+    self.subs.iter().zip(self.requests.asked()).map(|(s, &asked)| s.is_some() || !asked).collect()
   }
 
   fn tile_quality(&self, poses: &[C2w], score: QualityScore, view_test: bool) -> Option<Vec<f64>> {
@@ -321,16 +334,13 @@ impl DeliveryPolicy for ClientRanked {
     let n = cat.track_names.len();
     let (t_tick, frame, ticks) = (ctx.t_tick, ctx.frame, ctx.ticks);
     let t0 = ctx.t0;
-    let mut got_now = self.got.lock().unwrap().clone();
-    if let Some(b) = &ctx.buffer {
-      // a track's received count = bytes held now
-      let b = b.lock().unwrap();
-      for (i, s) in self.subs.iter().enumerate() {
-        if let Some(s) = s {
-          got_now.insert(s.1, b.bytes_held(i));
-        }
-      }
-    }
+    let got_now = self.got.lock().unwrap().clone();
+    // per track the bytes held now, and the bytes of its first objects that its SUBSCRIBE skips: the one waiting for its
+    // answer (`skipped`), else the next one (not 0 only when the buffer kept the track's first objects, `--buffer-unit object`)
+    let held = ctx.buffer.as_ref().map(|b| {
+      let (b, asked) = (b.lock().unwrap(), self.requests.asked());
+      ((0..n).map(|i| b.bytes_held(i)).collect::<Vec<_>>(), (0..n).map(|i| if asked[i] { self.skipped[i] } else { b.prefix_bytes(i) }).collect::<Vec<_>>())
+    });
     let pose_now = match &ctx.trace {
       Some(t) => Some(ctx.pose_src.at(&t.frames, ctx.fps, frame, ctx.conn.rtt().as_secs_f64())?),
       None => None,
@@ -367,7 +377,7 @@ impl DeliveryPolicy for ClientRanked {
       Some(p) if cfg.delivery != Delivery::Rank => {
         let track = self.requests.tracks(&p.dir);
         // priorities rank with what was known before this tick's SUBSCRIBE_OKs
-        let got_before_ok = received(&self.subs, &got_now);
+        let got_before_ok = received(&self.subs, &got_now, held.as_ref());
         Some(match (&mut self.whole, &ctx.trace) {
           (Some(w), Some(t)) => {
             let rate = Some(ctx.link_rate.bytes_per_s()).filter(|&r| r > 0.0).unwrap_or_else(initial_rate);
@@ -422,7 +432,7 @@ impl DeliveryPolicy for ClientRanked {
     };
     let buffer = ctx.buffer.as_ref();
     // the request decisions see the tracks this tick's SUBSCRIBE_OKs subscribed
-    let got = received(&self.subs, &got_now);
+    let got = received(&self.subs, &got_now, held.as_ref());
     // the buffer books a track it admits before the next one is looked at
     let admit = |i: usize| match buffer {
       Some(b) => {
@@ -438,12 +448,18 @@ impl DeliveryPolicy for ClientRanked {
       match action {
         Action::Subscribe { track: i, prio } => {
           writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
-          // from the first object: the relay serves a late joiner the cached track
+          // from the first object the client does not hold (object 0, unless the buffer kept the track's first objects): the
+          // relay serves the cached track from there
+          let skip = buffer.map_or((0, 0), |b| {
+            let b = b.lock().unwrap();
+            (b.next_object(i), b.prefix_bytes(i))
+          });
+          self.skipped[i] = skip.1;
           let mut sub = Subscribe::new_absolute_start(
             0, // set when it is sent, below
             Tuple::from_utf8_path(&cfg.namespace),
             TupleField::from_utf8(&cat.track_names[i]),
-            Location::new(0, 0),
+            Location::new(0, skip.0),
             vec![
               MessageParameter::new_subscriber_priority(prio),
               MessageParameter::new_group_order(GroupOrder::Ascending),
@@ -465,7 +481,7 @@ impl DeliveryPolicy for ClientRanked {
             };
             if let Ok((alias, _)) = &reply {
               track_of.write().unwrap().insert(*alias, i); // before any data of this track is logged
-              subs_csv.record(t_sub, req, *alias, &name_log);
+              subs_csv.record(t_sub, req, *alias, &name_log, skip);
             }
             let _ = stx.send((i, req, prio, reply));
           });
@@ -515,6 +531,17 @@ mod tests {
     assert!(ensure_same_tile_boxes(&cat(1.0), &cat(1.0000001), VisBox::Cell).is_err());
     let d = std::env::temp_dir();
     assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
+  }
+
+  /// Track 0 is subscribed a second time, on the alias its first SUBSCRIBE had: the alias has counted 900 bytes, the buffer
+  /// holds 100 of the track. Counted by the alias the track looked complete in the tick of its SUBSCRIBE_OK. Track 1 is not
+  /// subscribed and the buffer kept its first objects (40 bytes), which its next SUBSCRIBE skips.
+  #[test]
+  fn with_a_buffer_a_track_has_received_what_the_buffer_holds() {
+    let subs = vec![Some((7, 5, tokio::sync::mpsc::unbounded_channel().0)), None];
+    let by_alias = std::collections::HashMap::from([(5, 900)]);
+    assert_eq!(super::received(&subs, &by_alias, None), vec![900, 0]);
+    assert_eq!(super::received(&subs, &by_alias, Some(&(vec![100, 40], vec![0, 40]))), vec![100, 40]);
   }
 }
 

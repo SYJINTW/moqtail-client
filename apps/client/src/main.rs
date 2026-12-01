@@ -130,6 +130,7 @@ async fn main() -> Result<(), anyhow::Error> {
       );
       let prepared = client_core::prepare(client_core::CoreConfig::from_cli(&cli))?;
       anyhow::ensure!(prepared.cfg().trace.is_some(), "server-ranked needs MOQ_TRACE_PATH");
+      anyhow::ensure!(cli.buffer_unit == buffer::Unit::Track, "--buffer-unit object is client-ranked only: a server-ranked viewer holds batches, not a track's objects");
       let mut quality = None;
       if let Some(b) = prepared.buffer() {
         anyhow::ensure!(b.lock().unwrap().n_layers() == 1, "server-ranked buffer: one layer per tile");
@@ -151,6 +152,7 @@ async fn main() -> Result<(), anyhow::Error> {
       client_core::run(moq_conn, prepared, policy).await
     }
     Command::ClientRanked => {
+      anyhow::ensure!(cli.buffer_unit == buffer::Unit::Track || cli.delivery != gsmoq_rank::delivery::Delivery::Whole, "--buffer-unit object: not with --delivery whole (whole tiles)");
       let core = client_core::CoreConfig::from_cli(&cli);
       let config = policy::client_ranked::ClientRankedConfig {
         catalog: cli.catalog,

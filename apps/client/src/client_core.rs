@@ -11,7 +11,7 @@
 //! `buffer.csv`, `evictions.csv`, and with `link_rate` `link_rate.csv` (the relay's QUIC rate toward this client).
 
 use crate::arrivals::{ArrivalLog, Kept, Units};
-use crate::buffer::{ClientBuffer, Policy, QualityScore};
+use crate::buffer::{ClientBuffer, Policy, QualityScore, Unit};
 use crate::tile_model::VisBox;
 use crate::cli::{BwEstimator, Cli};
 use crate::connection::MoqConnection;
@@ -48,6 +48,7 @@ pub struct CoreConfig {
   pub predict_base_s: f64,
   pub buffer_mb: f64,
   pub buffer_policy: Policy,
+  pub buffer_unit: Unit,
   pub buffer_quality_score: QualityScore,
   pub buffer_quality_view_test: bool,
   pub visibility_box: VisBox,
@@ -70,6 +71,7 @@ impl CoreConfig {
       predict_base_s: cli.predict_base_s,
       buffer_mb: cli.buffer_mb,
       buffer_policy: cli.buffer_policy,
+      buffer_unit: cli.buffer_unit,
       buffer_quality_score: cli.buffer_quality_score,
       buffer_quality_view_test: cli.buffer_quality_view_test,
       visibility_box: cli.visibility_box,
@@ -129,19 +131,20 @@ impl BufferReport {
   }
 }
 
-/// `subscribes.csv`: the send time of each answered SUBSCRIBE on the arrivals clock (seconds since `t0`; negative: before it).
+/// `subscribes.csv`: the send time of each answered SUBSCRIBE on the arrivals clock (seconds since `t0`; negative: before it),
+/// the object it starts at and the bytes of the objects before it, which the client holds (both 0 unless the buffer kept the track's first objects).
 #[derive(Clone)]
 pub struct SubscribeLog(Arc<Mutex<moqtail::log::LogFile>>);
 
 impl SubscribeLog {
   fn create(out_dir: &str) -> Result<Self> {
     let mut f = moqtail::log::LogFile::create(format!("{out_dir}/subscribes.csv"))?;
-    writeln!(f, "t_s,request_id,track_alias,track")?;
+    writeln!(f, "t_s,request_id,track_alias,track,from_object,held_bytes")?;
     Ok(Self(Arc::new(Mutex::new(f))))
   }
 
-  pub fn record(&self, t_s: f64, request_id: u64, track_alias: u64, track: &str) {
-    let _ = writeln!(self.0.lock().unwrap(), "{t_s:.6},{request_id},{track_alias},{track}");
+  pub fn record(&self, t_s: f64, request_id: u64, track_alias: u64, track: &str, (from_object, held_bytes): (u64, u64)) {
+    let _ = writeln!(self.0.lock().unwrap(), "{t_s:.6},{request_id},{track_alias},{track},{from_object},{held_bytes}");
   }
 }
 
@@ -366,7 +369,8 @@ fn build_buffer(cfg: &CoreConfig, cat: Option<&serde_json::Value>, has_trace: bo
   let row_bytes = cat["row_bytes"].as_u64().ok_or_else(|| anyhow::anyhow!("catalog row_bytes"))?;
   let limit = (cfg.buffer_mb * 1e6 / row_bytes as f64) as u64;
   let offsets: Vec<u64> = serde_json::from_value(cat["index_offsets"].clone())?;
-  let buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_quality_score, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir), cfg.visibility_box)?;
+  let mut buffer = ClientBuffer::new(cat, limit, cfg.buffer_policy, cfg.buffer_quality_score, cfg.buffer_horizon_s, (cfg.width, cfg.height), Some(&cfg.out_dir), cfg.visibility_box)?;
+  buffer.set_unit(cfg.buffer_unit)?;
   Ok(Some((Arc::new(Mutex::new(buffer)), offsets)))
 }
 
@@ -426,6 +430,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     let mut j = policy.client_json().unwrap_or_else(|| serde_json::json!({}));
     j["buffer_mb"] = cfg.buffer_mb.into();
     j["buffer_policy"] = cfg.buffer_policy.to_possible_value().unwrap().get_name().into();
+    j["buffer_unit"] = cfg.buffer_unit.to_possible_value().unwrap().get_name().into();
     j["buffer_true_future_poses"] = cfg.buffer_true_future_poses.into();
     j["buffer_quality_score"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_score.to_possible_value().unwrap().get_name().into() } else { serde_json::Value::Null };
     j["visibility_box"] = cfg.visibility_box.to_possible_value().unwrap().get_name().into();

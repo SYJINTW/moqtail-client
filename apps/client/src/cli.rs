@@ -383,6 +383,11 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "lru")]
     pub buffer_policy: crate::buffer::Policy,
 
+    /// client-ranked with --buffer-mb: what one eviction removes: a whole track, or one MoQ object, the last one a track holds
+    /// (--buffer-policy quality or visibility-quality with a held --buffer-quality-score; not with --delivery whole)
+    #[arg(long, value_enum, default_value = "track")]
+    pub buffer_unit: crate::buffer::Unit,
+
     /// client-ranked, server-ranked with --buffer-policy quality: folder with catalog.json and tile_model_online.json of the tile quality model
     /// (data/export_tile_model.py); default the --catalog's folder (client-ranked). server-ranked: required, with the same tiles as --catalog
     #[arg(long)]

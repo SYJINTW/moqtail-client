@@ -1,10 +1,17 @@
 //! Client buffer limit and replacement: what is held, each track's score, the victim, admission. Decisions only, no disk and
-//! no runtime (the Rust client's `apps/client/src/buffer.rs` wraps it and writes the logs). The buffer holds decoded Gaussians: occupancy = Gaussians held x the catalog's `row_bytes`
-//! (236 B). An evicted Gaussian is gone; the client can only request it again.
+//! no runtime (the Rust client's `apps/client/src/buffer.rs` wraps it and writes the logs). The buffer holds decoded
+//! Gaussians: occupancy = Gaussians held x the catalog's `row_bytes` (236 B). An evicted Gaussian is gone; the client can
+//! only request it again.
 //!
-//! - Unit of eviction: one track (one tile in one order). All its Gaussians go at once; the track is unsubscribed and
-//!   counts as never requested, so the request loop may SUBSCRIBE it again from object 0 and, for VCUTS (Client), pick
-//!   the direction nearest to the pose of that moment.
+//! - Unit of eviction (`Unit`, `--buffer-unit`). `track` (the submitted paper's method): one track (one tile in one order).
+//!   All its Gaussians go at once; the track is unsubscribed and counts as never requested, so the request loop may
+//!   SUBSCRIBE it again from object 0 and, for VCUTS (Client), pick the direction nearest to the pose of that moment.
+//!   `object` (policies `quality` and `visibility-quality` with a `_held` score, one track per tile): one MoQ object, the
+//!   last one the victim track holds. A track's objects are in falling energy order, so its last object is the one it
+//!   loses least with; the track is scored by that object, q̂ x e_object / E_track, and keeps its first objects. It is
+//!   unsubscribed, and the request loop may SUBSCRIBE it again from its first object not held (`next_object`), when that
+//!   object scores 25 % above the lowest object held. Under `visibility-quality` a tile out of view now and soon still goes
+//!   whole (visibility first); under `quality` it loses its objects one by one like any other.
 //! - Score per track, the lowest is evicted first (`--buffer-policy`):
 //!   `lru`: last tick its tile was in view (ties: oldest last arrival);
 //!   `lfu`: number of ticks its tile was in view (ties: lru);
@@ -44,7 +51,7 @@
 use crate::tile_model::{QualityScore, VisBox, tile_boxes, tiles_in_view, view_boxes};
 use anyhow::{Context, Result};
 use predictors::viewport::C2w;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -64,6 +71,16 @@ pub enum Policy {
   /// who don't do eviction"): once full, what is held stays and arrivals that no longer fit are dropped
   #[cfg_attr(feature = "clap", value(name = "none"))]
   NoEviction,
+}
+
+/// What one eviction step removes (`--buffer-unit`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum Unit {
+  /// A whole track (the submitted paper's method)
+  Track,
+  /// One MoQ object, the last one a track holds; with policy visibility-quality a track whose tile is not in view now nor soon still goes whole
+  Object,
 }
 
 impl Policy {
@@ -87,6 +104,7 @@ type Mat = [[f64; 4]; 4];
 pub struct Buffer {
   pub limit: u64,
   policy: Policy,
+  unit: Unit,
   score: QualityScore,
   horizon_s: f64,
   row_bytes: u64,
@@ -98,7 +116,7 @@ pub struct Buffer {
   centre: Vec<[f64; 3]>,
   /// per track: subscribed now (objects kept), object id -> (Gaussians, bytes), Gaussians and bytes held, last arrival
   active: Vec<bool>,
-  held: Vec<HashMap<u64, (u64, u64)>>,
+  held: Vec<BTreeMap<u64, (u64, u64)>>,
   rows: Vec<u64>,
   /// per track, `QualityScore::MaxHeld` / `MeanHeld`: energy of each object (catalog `object_weight`), of the track, held now
   object_energy: Vec<Vec<f64>>,
@@ -127,12 +145,14 @@ pub struct Buffer {
   rerequests: u64,
 }
 
-/// One track evicted by a tick: its Gaussians and objects held until then.
+/// What a tick evicted of one track: Gaussians, objects, and the first object that went (0 = the whole track; the objects
+/// before it stay held).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Eviction {
   pub track: usize,
   pub gaussians: u64,
   pub objects: usize,
+  pub from_object: u64,
 }
 
 /// What one tick did, for the caller's logs: the evictions in order, Gaussians held after them, Gaussians over the limit
@@ -182,6 +202,7 @@ impl Buffer {
     Ok(Buffer {
       limit,
       policy,
+      unit: Unit::Track,
       score,
       horizon_s,
       row_bytes: catalog["row_bytes"].as_u64().context("catalog row_bytes")?,
@@ -191,7 +212,7 @@ impl Buffer {
       mx,
       centre,
       active: vec![false; n],
-      held: vec![HashMap::new(); n],
+      held: vec![BTreeMap::new(); n],
       rows: vec![0; n],
       object_energy,
       track_energy,
@@ -213,6 +234,31 @@ impl Buffer {
       dropped: 0,
       rerequests: 0,
     })
+  }
+
+  /// `--buffer-unit`. `object` scores a track by one object's energy share, so it needs a quality policy with a `_held` score
+  /// (the catalog's `object_weight`), one track per tile (a tile keeps its first objects in the order it took), and every
+  /// track's objects in falling energy order (the last object held is then the least).
+  pub fn set_unit(&mut self, unit: Unit) -> Result<()> {
+    if unit == Unit::Object {
+      anyhow::ensure!(self.policy.uses_quality() && self.score.held(), "--buffer-unit object needs --buffer-policy quality or visibility-quality with --buffer-quality-score max-held or mean-held");
+      anyhow::ensure!(self.n_layers == 1, "--buffer-unit object needs one track per tile; the catalog has {}", self.n_layers);
+      if let Some(i) = self.object_energy.iter().position(|e| e.windows(2).any(|w| w[1] > w[0])) {
+        anyhow::bail!("--buffer-unit object: the object energies of track {i} rise (catalog object_weight)");
+      }
+    }
+    self.unit = unit;
+    Ok(())
+  }
+
+  /// The first object of track i that is not held: where a SUBSCRIBE of it starts.
+  pub fn next_object(&self, i: usize) -> u64 {
+    (0..).find(|o| !self.held[i].contains_key(o)).unwrap()
+  }
+
+  /// Bytes of track i's objects before `next_object`: what a SUBSCRIBE from there skips.
+  pub fn prefix_bytes(&self, i: usize) -> u64 {
+    self.held[i].range(..self.next_object(i)).map(|(_, &(_, bytes))| bytes).sum()
   }
 
   /// An object of track i arrived at t: kept (true) unless the track is not subscribed now, the object is held, or (policy
@@ -298,28 +344,36 @@ impl Buffer {
     self.total
   }
 
-  fn score(&self, i: usize) -> (f64, f64) {
+  /// The score of track i as a victim, or (`candidate`) as a track about to be subscribed.
+  fn score(&self, i: usize, candidate: bool) -> (f64, f64) {
     let g = i / self.n_layers;
     match self.policy {
       Policy::Lru => (self.last_used[g], self.last_arrival[i]),
       Policy::Lfu => (self.uses[g] as f64, self.last_used[g]),
       Policy::Visibility => (if self.soon[g] { 1.0 } else { 0.0 }, -self.dist[g]),
-      Policy::Quality => (self.quality(i), -(self.rows[i] as f64)),
-      Policy::VisibilityQuality if self.soon[g] => (1.0, self.quality(i)),
+      Policy::Quality => (self.quality(i, candidate), -(self.rows[i] as f64)),
+      Policy::VisibilityQuality if self.soon[g] => (1.0, self.quality(i, candidate)),
       Policy::VisibilityQuality => (0.0, -self.dist[g]),
       Policy::NoEviction => unreachable!("victim() picks none under no eviction"),
     }
   }
 
-  /// q̂ of the track's tile (`QualityScore`), times the share of the track's energy held for the `_held` variants. A track not
-  /// held (a candidate) is scored with the share it holds after its first object, the value it has when it first competes as a victim.
-  fn quality(&self, i: usize) -> f64 {
+  /// q̂ of the track's tile (`QualityScore`), for the `_held` variants times a share of the track's energy. A victim: the share
+  /// it holds (`Unit::Track`), or that of the last object it holds, the one it would lose (`Unit::Object`). A candidate: the
+  /// share of the object its SUBSCRIBE starts at, which under `Unit::Track` is what it holds after its first object, the value
+  /// it has when it first competes as a victim.
+  fn quality(&self, i: usize, candidate: bool) -> f64 {
     let q = self.q_future[i / self.n_layers];
     if !self.score.held() {
       return q;
     }
-    let held = if self.rows[i] == 0 { self.object_energy[i].first().copied().unwrap_or(0.0) } else { self.held_energy[i] };
-    q * held / self.track_energy[i].max(1e-30)
+    let object = |o: u64| self.object_energy[i].get(o as usize).copied().unwrap_or(0.0);
+    let energy = match self.unit {
+      _ if candidate => object(self.next_object(i)),
+      Unit::Track => self.held_energy[i],
+      Unit::Object => self.held[i].keys().next_back().map_or(0.0, |&o| object(o)),
+    };
+    q * energy / self.track_energy[i].max(1e-30)
   }
 
   fn victim(&self, evictable: &[bool]) -> Option<usize> {
@@ -328,10 +382,10 @@ impl Buffer {
     }
     (0..self.rows.len())
       .filter(|&i| self.rows[i] > 0 && evictable[i])
-      .min_by(|&a, &b| self.score(a).partial_cmp(&self.score(b)).unwrap_or(std::cmp::Ordering::Equal))
+      .min_by(|&a, &b| self.score(a, false).partial_cmp(&self.score(b, false)).unwrap_or(std::cmp::Ordering::Equal))
   }
 
-  /// May track i (not held) be subscribed now? Always while the buffer has room; when full only if it scores above
+  /// May track i (not subscribed) be subscribed now? Always while the buffer has room; when full only if it scores above
   /// the lowest track held (policy none: never).
   pub fn admit(&self, i: usize, evictable: &[bool]) -> bool {
     if self.now - self.evicted_at[i] < self.horizon_s {
@@ -344,7 +398,7 @@ impl Buffer {
       return false;
     }
     let (a, b) = match self.victim(evictable) {
-      Some(v) => (self.score(i), self.score(v)),
+      Some(v) => (self.score(i, true), self.score(v, false)),
       None => return true,
     };
     match self.policy {
@@ -389,15 +443,36 @@ impl Buffer {
     let mut evicted = vec![];
     while self.total > target {
       let Some(i) = self.victim(evictable) else { break };
-      evicted.push(Eviction { track: i, gaussians: self.rows[i], objects: self.held[i].len() });
-      self.total -= self.rows[i];
-      self.rows[i] = 0;
-      self.bytes[i] = 0;
-      self.held[i].clear();
-      self.held_energy[i] = 0.0;
+      // the last object held, when objects are the unit and the tile is in view now or soon; else the whole track
+      let per_object = self.unit == Unit::Object && (self.policy == Policy::Quality || self.soon[i / self.n_layers]);
+      let (from_object, gaussians, objects) = match self.held[i].keys().next_back().copied().filter(|&o| per_object && o > 0) {
+        Some(o) => {
+          let (rows, bytes) = self.held[i].remove(&o).unwrap();
+          self.rows[i] -= rows;
+          self.bytes[i] -= bytes;
+          self.held_energy[i] -= self.object_energy[i].get(o as usize).copied().unwrap_or(0.0);
+          (o, rows, 1)
+        }
+        None => {
+          let all = (0, self.rows[i], self.held[i].len());
+          self.rows[i] = 0;
+          self.bytes[i] = 0;
+          self.held[i].clear();
+          self.held_energy[i] = 0.0;
+          all
+        }
+      };
+      self.total -= gaussians;
       self.active[i] = false;
-      self.evictions[i] += 1;
       self.evicted_at[i] = t;
+      // one entry per track: a further object of a track joins the track's entry
+      match evicted.iter_mut().find(|e: &&mut Eviction| e.track == i) {
+        Some(e) => (e.gaussians, e.objects, e.from_object) = (e.gaussians + gaussians, e.objects + objects, from_object),
+        None => {
+          self.evictions[i] += 1;
+          evicted.push(Eviction { track: i, gaussians, objects, from_object });
+        }
+      }
     }
     let done = Tick { evicted, held: self.total, over, rerequests: self.rerequests, dropped: self.dropped };
     self.tick_rows = 0;
@@ -433,14 +508,26 @@ mod tests {
 
   /// Every track: two objects of energy 3 and 1.
   fn buffer_scored(policy: Policy, score: QualityScore, limit: u64) -> Buffer {
-    let cat = serde_json::json!({
+    Buffer::new(&catalog(&[3.0, 1.0]), limit, policy, score, 1.0, (1600, 1600), VisBox::Cell).unwrap()
+  }
+
+  /// The three tiles' catalog, every track with objects of these energies.
+  fn catalog(energies: &[f64]) -> serde_json::Value {
+    let track = energies.iter().sum::<f64>();
+    serde_json::json!({
       "track_names": ["a", "b", "c"], "n_layers": 1, "row_bytes": 236,
-      "object_weight": [[3.0, 1.0], [3.0, 1.0], [3.0, 1.0]], "track_weight": [4.0, 4.0, 4.0], "gaussians_per_object": 50,
+      "object_weight": [energies, energies, energies], "track_weight": [track, track, track], "gaussians_per_object": 100 / energies.len(),
       "tile_min_corners": [[-1.0, -1.0, -6.0], [-1.0, -1.0, 4.0], [20.0, -1.0, -6.0]],
       "tile_max_corners": [[1.0, 1.0, -4.0], [1.0, 1.0, 6.0], [22.0, 1.0, -4.0]],
       "index_offsets": [0, 100, 200, 300],
-    });
-    Buffer::new(&cat, limit, policy, score, 1.0, (1600, 1600), VisBox::Cell).unwrap()
+    })
+  }
+
+  /// Objects as the unit of eviction; every track: four objects of energy 4, 3, 2, 1 (shares 0.4 to 0.1), q̂ times the held share as the score.
+  fn per_object(policy: Policy, limit: u64) -> Buffer {
+    let mut b = Buffer::new(&catalog(&[4.0, 3.0, 2.0, 1.0]), limit, policy, QualityScore::MeanHeld, 1.0, (1600, 1600), VisBox::Cell).unwrap();
+    b.set_unit(Unit::Object).unwrap();
+    b
   }
 
   fn pose(x: f32, z: f32) -> [[f32; 4]; 4] {
@@ -586,7 +673,7 @@ mod tests {
     b.tick_rows = 0;
     b.soon = vec![true; 3]; // every tile in view soon: the quality tier decides
     b.q_future = vec![1.0, 0.0, 0.0];
-    assert_eq!(b.score(0), (1.0, 1.0)); // not divided by the 20 Gaussians held
+    assert_eq!(b.score(0, false), (1.0, 1.0)); // not divided by the 20 Gaussians held
     fill(&mut b, 0.0, 1, 1); // tile 1: 10 held at q̂ 3.0 beats tile 0's 1.0
     b.q_future = vec![1.0, 3.0, 0.0];
     assert_eq!(b.victim(&ALL), Some(0));
@@ -661,12 +748,12 @@ mod tests {
       fill(&mut b, 0.0, 0, 1);
       fill(&mut b, 0.0, 1, 2);
       b.q_future = vec![2.0, 2.0, 5.0];
-      assert_eq!((b.victim(&ALL), b.quality(0), b.quality(2)), (Some(victim), q0, q2)); // track 2, not held: scored with its first object's share (3 / 4)
+      assert_eq!((b.victim(&ALL), b.quality(0, false), b.quality(2, true)), (Some(victim), q0, q2)); // track 2, not held: scored with its first object's share (3 / 4)
     }
     let mut b = buffer_scored(Policy::Quality, QualityScore::MeanHeld, 20);
     fill(&mut b, 0.0, 0, 1);
     b.q_future = vec![2.0, 0.0, 0.0];
-    assert_eq!(b.quality(0), 1.5);
+    assert_eq!(b.quality(0, false), 1.5);
     b.tick_rows = 0;
     tick(&mut b, 0.1, 0, &trace(vec![pose(0., 0.)]), &ALL, &[], Some(&[2.0, 0.0, 0.0]));
     fill(&mut b, 0.2, 1, 3); // 30 > 20: track 0 (1.5) is evicted, its held energy with it
@@ -758,6 +845,65 @@ mod tests {
     assert!(!b.take_report(0).0);
     b.on_rows(0.0, 0, 0, 1);
     assert!(b.take_report(1).0);
+  }
+
+  /// Tracks 0 (q̂ 1) and 1 (q̂ 3) hold all four objects, 20 Gaussians over the limit. Object scores: track 0's last 0.1, then
+  /// 0.2; track 1's last 0.3. Track 0 loses its last two objects and keeps its first two; whole tracks, it would lose all four.
+  #[test]
+  fn per_object_the_last_object_of_the_least_track_goes_and_its_head_stays() {
+    let mut b = per_object(Policy::Quality, 60);
+    fill(&mut b, 0.0, 0, 4);
+    fill(&mut b, 0.0, 1, 4);
+    b.tick_rows = 0;
+    let q = [1.0, 3.0, 0.0];
+    assert_eq!(b.tick(0.5, &pose(0., 0.), 1.0, &ALL, &[], Some(&q)).evicted, vec![Eviction { track: 0, gaussians: 20, objects: 2, from_object: 2 }]);
+    assert_eq!((b.held_gaussians(), b.bytes_held(0), b.next_object(0), b.next_object(1)), (60, 200, 2, 4));
+    // unsubscribed: what is still in flight is dropped, and it stays out for the horizon
+    assert!(!b.on_object(0.6, 0, 2, 10, 100));
+    assert!(!b.admit(0, &ALL));
+    // subscribed again, from object 2: the head is not counted twice
+    b.on_subscribe(0);
+    // an object of the stream before, still in flight, lands first: held with a gap, and the SUBSCRIBE from object 2 skips only the two before it
+    assert!(b.on_object(1.9, 0, 3, 10, 100));
+    assert_eq!((b.next_object(0), b.prefix_bytes(0), b.bytes_held(0)), (2, 200, 300));
+    assert!(!b.on_object(2.0, 0, 1, 10, 100) && b.on_object(2.0, 0, 2, 10, 100));
+    assert_eq!((b.next_object(0), b.prefix_bytes(0)), (4, 400));
+  }
+
+  /// Full buffer, track 0 holds its first two objects, track 1 all four at q̂ 3 (last object 0.3). Track 0 comes back only when
+  /// its next object (share 0.2) scores 25 % above 0.3.
+  #[test]
+  fn per_object_a_track_is_admitted_by_the_object_it_would_get_next() {
+    let mut b = per_object(Policy::Quality, 60);
+    fill(&mut b, 0.0, 0, 2);
+    fill(&mut b, 0.0, 1, 4);
+    b.active[0] = false;
+    b.q_future = vec![1.8, 3.0, 0.0]; // 0.36: above the lowest object held, not by the margin
+    assert!(!b.admit(0, &ALL));
+    b.q_future = vec![2.0, 3.0, 0.0]; // 0.4 > 1.25 x 0.3
+    assert!(b.admit(0, &ALL));
+  }
+
+  /// Visibility first: a tile out of view now and soon goes whole (track 2), then a tile in view loses only its last object.
+  #[test]
+  fn per_object_a_tile_out_of_view_goes_whole() {
+    let mut b = per_object(Policy::VisibilityQuality, 60);
+    fill(&mut b, 0.0, 0, 4);
+    fill(&mut b, 0.0, 2, 3);
+    b.tick_rows = 0;
+    let (q, here) = ([1.0, 1.0, 1.0], [pose(0., 0.); 5]);
+    assert_eq!(b.tick(0.5, &here[0], 1.0, &ALL, &here, Some(&q)).evicted, vec![Eviction { track: 2, gaussians: 30, objects: 3, from_object: 0 }]);
+    b.limit = 30;
+    assert_eq!(b.tick(0.7, &here[0], 1.0, &ALL, &here, Some(&q)).evicted, vec![Eviction { track: 0, gaussians: 10, objects: 1, from_object: 3 }]);
+  }
+
+  #[test]
+  fn per_object_needs_a_held_quality_score_and_falling_object_energies() {
+    let new = |energies: &[f64], policy, score| Buffer::new(&catalog(energies), 10, policy, score, 1.0, (16, 16), VisBox::Cell).unwrap().set_unit(Unit::Object);
+    assert!(new(&[2.0, 2.0, 1.0, 1.0], Policy::VisibilityQuality, QualityScore::MaxHeld).is_ok());
+    assert!(new(&[2.0, 1.0], Policy::Lru, QualityScore::MaxHeld).is_err());
+    assert!(new(&[2.0, 1.0], Policy::Quality, QualityScore::Mean).is_err());
+    assert!(new(&[1.0, 2.0], Policy::Quality, QualityScore::MeanHeld).is_err());
   }
 
   #[test]
