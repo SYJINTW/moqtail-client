@@ -179,10 +179,6 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub viewer_port_base: u16,
 
-  /// A guard session subscribes every track before the viewers start (subscribe-load only)
-  #[arg(long, default_value_t = false)]
-  pub guard: bool,
-
   /// Tracks tile_<k>_0_0_0, k < this, each session SUBSCRIBEs (subscribe-load only)
   #[arg(long, default_value_t = 565)]
   pub tracks: usize,
@@ -289,7 +285,13 @@ pub struct Cli {
   #[arg(long, default_value_t = 8)]
   pub sh_rest_bits: u8,
 
-  /// Edge only: directory for origin_fetch.csv and edge_ticks_<sid>.csv
+  /// publish-namespace only: PUBLISH every track the dataset's catalog.json names at start (draft-18 §9.5, way 1), so the
+  /// relay's cache holds the scene before a viewer asks; READY is written into --log-dir once the relay reports every
+  /// track's last object. Without it every track is served on demand (a cold relay)
+  #[arg(long, default_value_t = false)]
+  pub publish_tracks: bool,
+
+  /// Edge: directory for origin_fetch.csv and edge_ticks_<sid>.csv. publish-namespace --publish-tracks: where READY is written
   #[arg(long, default_value = "edge_logs")]
   pub log_dir: String,
 

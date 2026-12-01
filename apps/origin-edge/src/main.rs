@@ -48,7 +48,6 @@ async fn main() -> Result<(), anyhow::Error> {
       tracks: cli.tracks,
       duration: std::time::Duration::from_secs(cli.duration),
       update_interval: std::time::Duration::from_millis(cli.interval),
-      guard: cli.guard,
     })
     .await;
   }
@@ -78,6 +77,8 @@ async fn main() -> Result<(), anyhow::Error> {
     Command::PublishNamespace => {
       let config = publisher::PublishNamespaceConfig {
         namespace: cli.namespace,
+        publish_tracks: cli.publish_tracks,
+        log_dir: cli.log_dir,
         send_policy: cli.send_policy,
         delivery_mode: cli.delivery_mode,
         group_count: cli.group_count,

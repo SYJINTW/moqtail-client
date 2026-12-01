@@ -189,6 +189,19 @@ impl TransportSendStream {
     }
   }
 
+  /// Finishes the stream and returns once the peer has acknowledged all of it (`finish` waits for that on
+  /// WebTransport only; on raw QUIC it returns at once).
+  pub async fn finish_acked(&mut self) -> Result<(), TransportWriteError> {
+    self.finish().await?;
+    if let Self::Quic(s) = self {
+      match s.stopped().await {
+        Ok(None) => {}
+        other => return Err(TransportWriteError::Other(format!("stream not acknowledged to its end: {other:?}"))),
+      }
+    }
+    Ok(())
+  }
+
   pub async fn flush(&mut self) -> Result<(), TransportWriteError> {
     let result = match self {
       Self::WebTransport(s) => s.flush().await,

@@ -643,6 +643,34 @@ mod tests {
     out
   }
 
+  /// A track its publisher PUBLISHed (draft-18 §9.5, way 1) has no subscriber while its objects arrive: the relay
+  /// caches them all the same (§9.1), and a viewer that SUBSCRIBEs afterwards gets every object once, in order.
+  #[tokio::test]
+  async fn a_pushed_track_is_cached_without_a_subscriber() {
+    use bytes::Bytes;
+    use moqtail::model::control::constant::FilterType;
+    use moqtail::model::data::{subgroup_header::SubgroupHeader, subgroup_object::SubgroupObject};
+    const OBJECTS: u64 = 40;
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    let track = Track::new(7, FullTrackName::try_new("ns", "tile").unwrap(), config, TrackStatus::Confirmed { subscribe_parameters: vec![] });
+    let header = HeaderInfo::Subgroup { header: SubgroupHeader::new_with_explicit_id(7, 0, 1, Some(1), true, true, true) };
+    let stream_id = StreamId::new_subgroup(7, 0, Some(1));
+    assert_eq!(track.largest_object().await, None, "a track without objects reports no largest object");
+    for object_id in 0..OBJECTS {
+      let object = SubgroupObject { object_id, properties: Some(vec![]), object_status: None, payload: Some(Bytes::from_static(b"x")) };
+      let object = Object::try_from_subgroup(object, 7, 0, Some(1), Some(1)).unwrap();
+      track.new_subgroup_object(&stream_id, &object, (object_id == 0).then_some(&header)).await.unwrap();
+    }
+    assert_eq!((track.subscriber_count().await, track.largest_object().await), (0, Some(Location::new(0, OBJECTS - 1))));
+
+    let (client, dialed, _connection_open) = loopback_client(1).await;
+    let streams = read_streams(dialed);
+    let from_start = vec![MessageParameter::SubscriptionFilter { filter_type: FilterType::AbsoluteStart, start_location: Some(Location::new(0, 0)), end_group: None }];
+    track.add_subscription(client, Subscribe::new(1, Tuple::from_utf8_path("ns"), TupleField::from_utf8("tile"), from_start), false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // the stream read to its end
+    assert_eq!(*streams.lock().unwrap(), vec![(7, (0..OBJECTS).collect::<Vec<u64>>())], "(track alias, object ids) per stream");
+  }
+
   /// K viewers SUBSCRIBE one track from the start at once while its objects arrive, and one more viewer sends two
   /// SUBSCRIBEs of it together (requests 1 and 2; the later replaces the earlier). Each viewer must get every object
   /// once and in order on one stream, replayed from the cache or forwarded live (`ingest_lock`), and the track must end

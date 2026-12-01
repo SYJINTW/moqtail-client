@@ -1806,6 +1806,7 @@ dependencies = [
  "moqtail",
  "predictors",
  "rand 0.9.3",
+ "serde_json",
  "spz-sys",
  "tokio",
  "tracing",

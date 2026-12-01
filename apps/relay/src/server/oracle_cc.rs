@@ -46,7 +46,7 @@ impl Rate {
 /// Connections built so far, over all of the relay's ports.
 static BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Builds oracle controllers for connections after the first `bbr_first` (publisher, guard, ...), which get BBR.
+/// Builds oracle controllers for connections after the first `bbr_first` (the server's: publisher or sender), which get BBR.
 pub struct OracleFactory {
   pub rate: Rate,
   pub bbr_first: u64,

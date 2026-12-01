@@ -297,10 +297,6 @@ pub struct Cli {
     #[arg(long, default_value = "")]
     pub catalog: String,
 
-    /// client-ranked only: subscribe every track once and hold (fills the relay cache); no trace needed
-    #[arg(long, default_value_t = false)]
-    pub guard: bool,
-
     /// client-ranked: priority loop period in ms (paper: 100); server-ranked: buffer tick
     #[arg(long, default_value_t = 100)]
     pub loop_ms: u64,

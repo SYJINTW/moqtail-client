@@ -3,6 +3,8 @@
 //! and sends one REQUEST_UPDATE per answered track every `--interval` ms until `--duration` s. Prints one JSON line
 //! per viewer (answered, time of its last SUBSCRIBE_OK) and a summary line; exits non-zero if a SUBSCRIBE was not
 //! answered within `--duration`. Publisher: `-c publish-namespace` on a dataset with those track names.
+//! For a relay that already holds the tracks: `--publish-tracks` on a dataset whose `catalog.json` names them, and start
+//! this only after the publisher's `<log-dir>/READY`; otherwise the relay starts cold.
 
 use crate::cli::Transport;
 use crate::connection::MoqConnection;
@@ -16,7 +18,7 @@ use moqtail::model::control::subscribe::Subscribe;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct LoadConfig {
@@ -28,9 +30,6 @@ pub struct LoadConfig {
   pub tracks: usize,
   pub duration: Duration,
   pub update_interval: Duration,
-  /// One more session on `server` SUBSCRIBEs every track first and keeps them (as a run's guard), so the viewers
-  /// join tracks the relay already serves; it is not counted
-  pub guard: bool,
 }
 
 pub async fn run(cfg: LoadConfig) -> Result<()> {
@@ -42,26 +41,13 @@ pub async fn run(cfg: LoadConfig) -> Result<()> {
     };
     conns.push(MoqConnection::establish(&server, true, Transport::Quic).await?);
   }
-  let guard = match cfg.guard {
-    true => Some(MoqConnection::establish(&cfg.server, true, Transport::Quic).await?),
-    false => None,
-  };
   let cfg = Arc::new(cfg);
-  let mut guard_task = None;
-  if let Some(moq) = guard {
-    let (t0, done) = (Instant::now(), Arc::new(AtomicUsize::new(0)));
-    guard_task = Some(tokio::spawn(viewer(usize::MAX, moq, cfg.clone(), t0, t0 + 2 * cfg.duration, done.clone())));
-    while done.load(Ordering::Relaxed) < cfg.tracks {
-      anyhow::ensure!(t0.elapsed() < cfg.duration, "guard: {} of {} SUBSCRIBEs answered", done.load(Ordering::Relaxed), cfg.tracks);
-      tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-  }
   let t0 = Instant::now();
   let deadline = t0 + cfg.duration;
   let viewers: Vec<_> = conns
     .into_iter()
     .enumerate()
-    .map(|(v, moq)| tokio::spawn(viewer(v, moq, cfg.clone(), t0, deadline, Arc::new(AtomicUsize::new(0)))))
+    .map(|(v, moq)| tokio::spawn(viewer(v, moq, cfg.clone(), t0, deadline)))
     .collect();
   let mut worst = 0.0f64;
   let (mut answered, mut asked) = (0usize, 0usize);
@@ -75,16 +61,13 @@ pub async fn run(cfg: LoadConfig) -> Result<()> {
     "{{\"summary\":1,\"viewers\":{},\"tracks\":{},\"answered\":{},\"asked\":{},\"slowest_last_ok_s\":{:.3}}}",
     cfg.viewers, cfg.tracks, answered, asked, worst
   );
-  if let Some(g) = guard_task {
-    g.abort();
-  }
   anyhow::ensure!(answered == asked, "{} of {} SUBSCRIBEs not answered within {:?}", asked - answered, asked, cfg.duration);
   Ok(())
 }
 
 /// One viewer: returns its answered SUBSCRIBEs and the time (s from the common start) of its last SUBSCRIBE_OK.
 async fn viewer(
-  v: usize, moq: MoqConnection, cfg: Arc<LoadConfig>, t0: Instant, deadline: Instant, done: Arc<AtomicUsize>,
+  v: usize, moq: MoqConnection, cfg: Arc<LoadConfig>, t0: Instant, deadline: Instant,
 ) -> (usize, f64) {
   let conn = moq.connection.clone();
   let drain = conn.clone();
@@ -99,7 +82,7 @@ async fn viewer(
   let next_req = Arc::new(AtomicU64::new(1));
   let tasks: Vec<_> = (0..cfg.tracks)
     .map(|k| {
-      let (conn, cfg, next_req, done) = (conn.clone(), cfg.clone(), next_req.clone(), done.clone());
+      let (conn, cfg, next_req) = (conn.clone(), cfg.clone(), next_req.clone());
       tokio::spawn(async move {
         let req = next_req.fetch_add(1, Ordering::Relaxed);
         let sub = Subscribe::new_absolute_start(
@@ -118,7 +101,6 @@ async fn viewer(
           return None;
         };
         let answered_s = t0.elapsed().as_secs_f64();
-        done.fetch_add(1, Ordering::Relaxed);
         // priority updates as the client-ranked viewer's tick loop sends them, until the run ends
         let mut tick = tokio::time::interval(cfg.update_interval);
         let mut prio = (k % 256) as u8;

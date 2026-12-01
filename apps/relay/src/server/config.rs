@@ -95,7 +95,7 @@ pub struct Cli {
   #[arg(long, default_value_t = 0)]
   pub max_publish_streams: u64,
 
-  /// With --cc oracle, the first N connections to this relay, in connection order (publisher, guard, edge, ...), use BBR.
+  /// With --cc oracle, the first N connections to this relay, in connection order (the server's publisher or sender), use BBR.
   #[arg(long, default_value_t = 0)]
   pub bbr_first_connections: u64,
 
@@ -283,7 +283,7 @@ impl AppConfig {
     // Request flow control: bound the number of concurrent request streams a peer
     // may open.
     transport_config.max_concurrent_bidi_streams(self.max_request_stream_limit());
-    // Credit the peers that publish into the relay (publisher, guard, edge sender, possibly 130 ms away): 1 Gbit/s x 130 ms
+    // Credit the peers that publish into the relay (publisher, edge sender, possibly 130 ms away): 1 Gbit/s x 130 ms
     // is a 16 MB bandwidth-delay product; the QUIC defaults (1.25 MB per stream, 10 MB per connection) would limit them.
     transport_config.stream_receive_window(quinn::VarInt::from_u32(64 << 20));
     transport_config.receive_window(quinn::VarInt::from_u32(512 << 20));

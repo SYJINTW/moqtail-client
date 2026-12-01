@@ -124,7 +124,6 @@ async fn main() -> Result<(), anyhow::Error> {
       subscriber::run_subscribe_tracks(moq_conn, cli.namespace, cli.duration).await
     }
     Command::ServerRanked => {
-      anyhow::ensure!(!cli.guard, "server-ranked has no --guard");
       anyhow::ensure!(
         cli.predict_base_s == 0.0,
         "server-ranked has no --predict-base-s: the server predicts (origin-edge --predict-base-s)"
@@ -171,7 +170,6 @@ async fn main() -> Result<(), anyhow::Error> {
         width: cli.width,
         height: cli.height,
         trace: core.trace.clone(),
-        guard: cli.guard,
         visibility_box: cli.visibility_box,
       };
       let prepared = client_core::prepare(core)?;

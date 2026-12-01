@@ -44,8 +44,6 @@ pub struct CoreConfig {
   /// the dataset's catalog: the buffer reads `row_bytes`, tile boxes and offsets from it
   pub catalog: String,
   pub loop_ms: u64,
-  /// no buffer, no bandwidth estimate, no predicted pose: the guard only fills the relay's cache
-  pub guard: bool,
   pub bw_estimator: BwEstimator,
   pub predict_base_s: f64,
   pub buffer_mb: f64,
@@ -68,7 +66,6 @@ impl CoreConfig {
       out_dir: cli.save_frame_dir.clone(),
       catalog: cli.catalog.clone(),
       loop_ms: cli.loop_ms,
-      guard: cli.guard,
       bw_estimator: cli.bw_estimator,
       predict_base_s: cli.predict_base_s,
       buffer_mb: cli.buffer_mb,
@@ -359,9 +356,9 @@ fn spawn_receive_loop(
   });
 }
 
-/// The buffer and the catalog's tile offsets; None without `--buffer-mb` (or for the guard).
+/// The buffer and the catalog's tile offsets; None without `--buffer-mb`.
 fn build_buffer(cfg: &CoreConfig, cat: Option<&serde_json::Value>, has_trace: bool) -> Result<Option<(Arc<Mutex<ClientBuffer>>, Vec<u64>)>> {
-  if cfg.buffer_mb <= 0.0 || cfg.guard {
+  if cfg.buffer_mb <= 0.0 {
     return Ok(None);
   }
   anyhow::ensure!(has_trace, "--buffer-mb needs MOQ_TRACE_PATH");
@@ -434,7 +431,6 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     j["visibility_box"] = cfg.visibility_box.to_possible_value().unwrap().get_name().into();
     j["buffer_quality_view_test"] = if cfg.buffer_policy.uses_quality() { cfg.buffer_quality_view_test.into() } else { serde_json::Value::Null };
     j["buffer_horizon_s"] = cfg.buffer_horizon_s.into();
-    j["guard"] = cfg.guard.into();
     j["t0_epoch_ms"] = t0_epoch_ms.into();
     j["local_port"] = moq.local_port.into();
     // off the runtime thread: the run disk is often saturated, and the receive loop starts right after (readers wait for the file)
@@ -451,8 +447,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
   let conn = moq.connection.clone();
   spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0, link_rate.clone());
   spawn_link_log(conn.clone(), received.clone(), &cfg.out_dir, t0)?;
-  let bw_kind = if cfg.guard { None } else { cfg.bw_estimator.kind() };
-  let bw_estimate = match bw_kind {
+  let bw_estimate = match cfg.bw_estimator.kind() {
     Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(received.clone(), k, &cfg.out_dir, t0)?),
     None => None,
   };
@@ -463,7 +458,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     loop_ms: cfg.loop_ms,
     out_dir: cfg.out_dir.clone(),
     trace,
-    pose_src: PoseSource::new(if cfg.guard { 0.0 } else { cfg.predict_base_s }, &cfg.out_dir)?,
+    pose_src: PoseSource::new(cfg.predict_base_s, &cfg.out_dir)?,
     report: BufferReport(buffer.clone()),
     buffer,
     buffer_policy: cfg.buffer_policy,

@@ -19,6 +19,7 @@ use tracing::{debug, error, info, warn};
 use crate::model::control::control_message::{ControlMessage, ControlMessageTrait};
 use crate::model::control::setup::Setup;
 use crate::model::error::{ParseError, TerminationCode};
+use crate::model::control::request_ok::RequestOk;
 use crate::model::control::subscribe::Subscribe;
 use crate::model::control::subscribe_ok::SubscribeOk;
 use crate::transport::connection::{TransportConnection, TransportReadError, TransportRecvStream, TransportSendStream};
@@ -71,16 +72,30 @@ impl std::fmt::Display for SubscribeError {
 impl std::error::Error for SubscribeError {}
 
 impl ControlStreamHandler {
-  /// SUBSCRIBE on a new request stream of `conn` (MoQT: one request per bidirectional stream): the stream, which lives as
-  /// long as the subscription, and the SubscribeOk read from it.
-  pub async fn subscribe(conn: &TransportConnection, sub: Subscribe) -> Result<(Self, SubscribeOk), SubscribeError> {
+  /// A request on a new request stream of `conn` (MoQT: one request per bidirectional stream) and the first reply to it.
+  async fn ask(conn: &TransportConnection, request: ControlMessage) -> Result<(Self, ControlMessage), SubscribeError> {
     use SubscribeError::Transport;
     let (send, recv) = conn.open_bi().await.map_err(|e| Transport(format!("open request stream: {e:?}")))?;
     let mut rs = Self::new(send, recv);
-    rs.send(&ControlMessage::Subscribe(Box::new(sub))).await.map_err(|e| Transport(format!("send: {e:?}")))?;
-    match rs.next_message().await.map_err(|e| Transport(format!("reply: {e:?}")))? {
-      ControlMessage::SubscribeOk(ok) => Ok((rs, *ok)),
-      other => Err(SubscribeError::Refused(other)),
+    rs.send(&request).await.map_err(|e| Transport(format!("send: {e:?}")))?;
+    let reply = rs.next_message().await.map_err(|e| Transport(format!("reply: {e:?}")))?;
+    Ok((rs, reply))
+  }
+
+  /// SUBSCRIBE: the stream, which lives as long as the subscription, and the SubscribeOk read from it.
+  pub async fn subscribe(conn: &TransportConnection, sub: Subscribe) -> Result<(Self, SubscribeOk), SubscribeError> {
+    match Self::ask(conn, ControlMessage::Subscribe(Box::new(sub))).await? {
+      (rs, ControlMessage::SubscribeOk(ok)) => Ok((rs, *ok)),
+      (_, other) => Err(SubscribeError::Refused(other)),
+    }
+  }
+
+  /// A request answered by REQUEST_OK (PUBLISH, PUBLISH_NAMESPACE, TRACK_STATUS): the stream, which lives as long as
+  /// the request, and the REQUEST_OK read from it.
+  pub async fn request(conn: &TransportConnection, request: ControlMessage) -> Result<(Self, RequestOk), SubscribeError> {
+    match Self::ask(conn, request).await? {
+      (rs, ControlMessage::RequestOk(ok)) => Ok((rs, *ok)),
+      (_, other) => Err(SubscribeError::Refused(other)),
     }
   }
 

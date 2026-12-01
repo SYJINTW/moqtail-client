@@ -7,7 +7,6 @@
 //!   D = distance camera → group centroid, θ = angle between view direction and the direction to the centroid.
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
 //! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
-//! - `--guard`: subscribe every track once and hold, so the relay caches all of it before viewers join
 //! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `loop_ms.csv` (compute time of each tick: ranking, priorities, whole tick), `q_hat.csv`
 //!   to `--save-frame-dir`, and its `client.json` keys (delivery mode, known rate; the core writes the file)
 //! - an evicted track is unsubscribed and may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
@@ -30,14 +29,13 @@ use moqtail::model::control::subscribe::Subscribe;
 use moqtail::model::data::object::Object;
 use moqtail::model::error::StreamResetCode;
 use moqtail::model::parameter::message_parameter::MessageParameter;
-use moqtail::transport::control_stream_handler::{ControlStreamHandler, SubscribeError};
+use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use predictors::viewport::C2w;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -59,7 +57,6 @@ pub struct ClientRankedConfig {
   pub width: u32,
   pub height: u32,
   pub trace: Option<String>,
-  pub guard: bool,
   pub visibility_box: VisBox,
 }
 
@@ -157,8 +154,8 @@ pub struct ClientRanked {
   track_of: Arc<RwLock<HashMap<u64, usize>>>,
   tracks_csv: moqtail::log::LogFile,
   q_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
-  prio_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
-  loop_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
+  prio_csv: std::io::BufWriter<moqtail::log::LogFile>,
+  loop_csv: std::io::BufWriter<moqtail::log::LogFile>,
   whole: Option<WholeTile>,
   /// tile quality model of the `--catalog` folder: ranks with `--tile-model online`
   online: Option<Arc<TileModel>>,
@@ -184,15 +181,15 @@ impl ClientRanked {
     let cat: Catalog = serde_json::from_value(cat_json.clone())?;
     let n = cat.track_names.len();
     let size = cat.sizes();
-    let whole = if cfg.delivery == Delivery::Whole && !cfg.guard { Some(WholeTile::new(cat_json, (cfg.width, cfg.height), cfg.visibility_box)?) } else { None };
+    let whole = if cfg.delivery == Delivery::Whole { Some(WholeTile::new(cat_json, (cfg.width, cfg.height), cfg.visibility_box)?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
     let (spec, _) = tile_quality_files(None, &cfg.catalog, cfg.visibility_box);
     let online = match cfg.tile_model {
-      TileModelSource::Online if !cfg.guard => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?, cfg.visibility_box)?)),
+      TileModelSource::Online => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?, cfg.visibility_box)?)),
       _ => None,
     };
-    let quality = match (cfg.buffer_policy, cfg.guard) {
-      (p, false) if p.uses_quality() => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
+    let quality = match cfg.buffer_policy {
+      p if p.uses_quality() => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
         Some(d) => {
           let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog, cfg.visibility_box);
           let catalog = crate::client_core::read_json(&catalog)?;
@@ -209,17 +206,17 @@ impl ClientRanked {
       _ => None,
     };
     let visibility_distance = match cfg.tile_model {
-      TileModelSource::VisibilityDistance if !cfg.guard => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height, cfg.visibility_box)?),
+      TileModelSource::VisibilityDistance => Some(VisibilityDistance::from_catalog(&cat_json, cfg.width, cfg.height, cfg.visibility_box)?),
       _ => None,
     };
-    let weight_gate_boxes = if cfg.delivery == Delivery::Weight && !cfg.guard {
+    let weight_gate_boxes = if cfg.delivery == Delivery::Weight {
       anyhow::ensure!(cfg.trace.is_some(), "--delivery weight needs MOQ_TRACE_PATH (out-of-view tiles go last)");
       Some(view_boxes(cat_json, cfg.visibility_box)?)
     } else {
       None
     };
-    let ranks_online = matches!(cfg.tile_model, TileModelSource::Online | TileModelSource::VisibilityDistance) && !cfg.guard;
-    let pri = if cfg.priorities.is_empty() || cfg.guard || ranks_online {
+    let ranks_online = matches!(cfg.tile_model, TileModelSource::Online | TileModelSource::VisibilityDistance);
+    let pri = if cfg.priorities.is_empty() || ranks_online {
       None
     } else {
       Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
@@ -235,20 +232,10 @@ impl ClientRanked {
       }
       false => None,
     };
-    let prio_csv = if cfg.guard {
-      None
-    } else {
-      let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/priorities.csv"))?);
-      writeln!(f, "t_s,track,priority")?;
-      Some(f)
-    };
-    let loop_csv = if cfg.guard {
-      None
-    } else {
-      let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/loop_ms.csv"))?);
-      writeln!(f, "t_s,rank_ms,priority_ms,total_ms")?;
-      Some(f)
-    };
+    let mut prio_csv = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/priorities.csv"))?);
+    writeln!(prio_csv, "t_s,track,priority")?;
+    let mut loop_csv = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/loop_ms.csv"))?);
+    writeln!(loop_csv, "t_s,rank_ms,priority_ms,total_ms")?;
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
     let requests = Requests::new(cat.groups.len(), n, cat.n_layers);
     Ok(Self {
@@ -450,12 +437,10 @@ impl DeliveryPolicy for ClientRanked {
     for action in self.requests.tick(ranking.as_ref(), eq1, &self.size, &got, cap, admit) {
       match action {
         Action::Subscribe { track: i, prio } => {
-          if let Some(w) = &mut self.prio_csv {
-            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
-          }
+          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
           // from the first object: the relay serves a late joiner the cached track
           let mut sub = Subscribe::new_absolute_start(
-            0, // set per attempt below
+            0, // set when it is sent, below
             Tuple::from_utf8_path(&cfg.namespace),
             TupleField::from_utf8(&cat.track_names[i]),
             Location::new(0, 0),
@@ -465,32 +450,19 @@ impl DeliveryPolicy for ClientRanked {
               MessageParameter::new_forward(true),
             ],
           );
-          // the guard can start before the publisher announced its namespace: retry for up to 60 s
-          let (conn, stx, name, guard, next_req) =
-            (ctx.conn.clone(), self.reply_tx.clone(), cat.track_names[i].clone(), cfg.guard, self.next_req.clone());
+          let (conn, stx, name, next_req) = (ctx.conn.clone(), self.reply_tx.clone(), cat.track_names[i].clone(), self.next_req.clone());
           let name_log = name.clone();
           let (track_of, subs_csv) = (self.track_of.clone(), ctx.subscribes.clone());
           tokio::spawn(async move {
             let t_sub = t0.elapsed().as_secs_f64();
-            let mut req = 0;
-            let reply: Result<(u64, ControlStreamHandler)> = async {
-              let mut tries = 0;
-              loop {
-                // every attempt is a new request (MoQT: request ids are unique in a session): the relay keeps
-                // per-request state by id, so a reused id lets its cleanup of the earlier attempt remove the new one's
-                req = next_req.fetch_add(1, Ordering::Relaxed);
-                sub.request_id = req;
-                match ControlStreamHandler::subscribe(&conn, sub.clone()).await {
-                  Ok((rs, ok)) => return Ok((ok.track_alias, rs)),
-                  Err(SubscribeError::Refused(ControlMessage::RequestError(_))) if guard && tries < 60 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                  }
-                  Err(e) => anyhow::bail!("SUBSCRIBE {}: {}", name, e),
-                }
-              }
-            }
-            .await;
+            // a new request each time a track is asked for (MoQT: request ids are unique in a session): the relay keeps
+            // per-request state by id, so a reused id lets its cleanup of the earlier request remove the new one's
+            let req = next_req.fetch_add(1, Ordering::Relaxed);
+            sub.request_id = req;
+            let reply: Result<(u64, ControlStreamHandler)> = match ControlStreamHandler::subscribe(&conn, sub).await {
+              Ok((rs, ok)) => Ok((ok.track_alias, rs)),
+              Err(e) => Err(anyhow::anyhow!("SUBSCRIBE {}: {}", name, e)),
+            };
             if let Ok((alias, _)) = &reply {
               track_of.write().unwrap().insert(*alias, i); // before any data of this track is logged
               subs_csv.record(t_sub, req, *alias, &name_log);
@@ -503,34 +475,25 @@ impl DeliveryPolicy for ClientRanked {
           let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
           let _ = utx.send(up);
           self.updates += 1;
-          if let Some(w) = &mut self.prio_csv {
-            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
-          }
+          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
         }
         Action::Keep { track: i, prio } => {
-          if let Some(w) = &mut self.prio_csv {
-            writeln!(w, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
-          }
+          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
         }
       }
     }
     self.tracks_csv.flush()?;
-    if let Some(w) = &mut self.loop_csv {
-      writeln!(w, "{:.6},{:.4},{:.4},{:.4}", t_tick, rank_ms, priority_ms, started.elapsed().as_secs_f64() * 1e3)?;
-    }
-    if cfg.guard {
-      let all = (0..n).all(|i| self.subs[i].as_ref().is_some_and(|s| got_now.get(&s.1).copied().unwrap_or(0) >= self.size[i]));
-      if all {
-        std::fs::write(format!("{}/READY", ctx.out_dir), b"")?;
-      }
-    } else if ctx.trace.is_some() && t0.elapsed().as_secs_f64() * ctx.fps as f64 >= ctx.n_frames() as f64 {
+    writeln!(self.loop_csv, "{:.6},{:.4},{:.4},{:.4}", t_tick, rank_ms, priority_ms, started.elapsed().as_secs_f64() * 1e3)?;
+    if ctx.trace.is_some() && t0.elapsed().as_secs_f64() * ctx.fps as f64 >= ctx.n_frames() as f64 {
       return Ok(Flow::Done);
     }
     Ok(Flow::Continue)
   }
 
   fn finish(&mut self) -> Result<()> {
-    for w in [&mut self.q_csv, &mut self.prio_csv, &mut self.loop_csv].into_iter().flatten() {
+    self.prio_csv.flush()?;
+    self.loop_csv.flush()?;
+    if let Some(w) = &mut self.q_csv {
       w.flush()?;
     }
     info!("[client-ranked] {} priority updates", self.updates);

@@ -43,11 +43,8 @@ pub async fn handle(
       if let Some(track_arc) = context.track_manager.get_track(&full_track_name).await {
         info!("track found: {:?}", full_track_name);
         let track = track_arc.read().await;
-        let largest_location = track.largest_location.read().await;
-
-        let params = vec![MessageParameter::new_largest_object(
-          largest_location.clone(),
-        )];
+        // LARGEST_OBJECT only once the track has objects (draft-18 §10.2.11): {0, 0} without any would read as "holds object 0"
+        let params: Vec<MessageParameter> = track.largest_object().await.map(MessageParameter::new_largest_object).into_iter().collect();
 
         let ok_msg = RequestOk::new(params);
         stream_handler

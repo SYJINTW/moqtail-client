@@ -175,7 +175,7 @@ impl MoqConnection {
     let mut transport_config = TransportConfig::default();
     transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
     // The relay opens one request stream per upstream SUBSCRIBE and keeps it while any subscriber holds the
-    // track. The QUIC default (100) stalled a guard on its 101st track; match the relay's own limit.
+    // track. The QUIC default (100) stalled a subscriber of every track on its 101st; match the relay's own limit.
     transport_config.max_concurrent_bidi_streams(10_000u32.into());
     // The relay opens one data stream per subscribed tile and, while it waits for a free stream, holds the lock
     // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all
@@ -241,7 +241,7 @@ impl MoqConnection {
     let mut transport_config = TransportConfig::default();
     transport_config.congestion_controller_factory(Arc::new(BbrConfig::default()));
     // The relay opens one request stream per upstream SUBSCRIBE and keeps it while any subscriber holds the
-    // track. The QUIC default (100) stalled a guard on its 101st track; match the relay's own limit.
+    // track. The QUIC default (100) stalled a subscriber of every track on its 101st; match the relay's own limit.
     transport_config.max_concurrent_bidi_streams(10_000u32.into());
     // The relay opens one data stream per subscribed tile and, while it waits for a free stream, holds the lock
     // that closing a finished stream needs (relay client.rs open_stream / close_stream), so the edge's fetch of all

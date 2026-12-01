@@ -33,13 +33,15 @@ use moqtail::model::control::publish_done::PublishDone;
 use moqtail::model::control::publish_namespace::PublishNamespace;
 use moqtail::model::control::request_ok::RequestOk;
 use moqtail::model::control::subscribe_ok::SubscribeOk;
+use moqtail::model::control::track_status::TrackStatus;
+use moqtail::model::control::constant::GroupOrder;
 use moqtail::model::data::datagram::Datagram;
 use moqtail::model::data::object::Object;
 use moqtail::model::data::subgroup_header::SubgroupHeader;
 use moqtail::model::data::subgroup_object::SubgroupObject;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::model::property::object_property::ObjectProperty;
-use moqtail::transport::connection::TransportConnection;
+use moqtail::transport::connection::{TransportConnection, TransportSendStream};
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
 use std::sync::Arc;
@@ -68,6 +70,9 @@ pub struct PublishConfig {
 
 pub struct PublishNamespaceConfig {
     pub namespace: String,
+    /// PUBLISH every track of the dataset's catalog at start (`publish_tracks`); `READY` goes into `log_dir`
+    pub publish_tracks: bool,
+    pub log_dir: String,
     pub send_policy: crate::cli::SendPolicyKind,
     pub delivery_mode: DeliveryMode,
     pub group_count: u64,
@@ -120,13 +125,25 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
     let send_policy: Arc<dyn SendPolicy> = Arc::from(send_policy::from_kind(config.send_policy, config.publisher_priority));
     let send_gate = send_policy::SendGate::new(4); // 4 concurrent track sends when a policy sets priorities
 
+    // the relay may FETCH while the tracks are pushed, so the push runs beside the request loop below
+    let mut publishing = config.publish_tracks.then(|| tokio::spawn(publish_tracks(connection.clone(), ns.clone(), dataset_dir, config.log_dir.clone(), track_alias_counter.clone(), send_policy.clone(), send_gate.clone())));
+    let mut _published = vec![]; // the PUBLISH request streams, open as long as the publisher runs
+
     info!(
         "Waiting for Subscribe request streams on namespace '{}'...",
         config.namespace
     );
 
     loop {
-        let (send, recv) = match connection.accept_bi().await {
+        let accepted = tokio::select! {
+            streams = connection.accept_bi() => streams,
+            Some(done) = async { match &mut publishing { Some(p) => Some(p.await), None => None } } => {
+                _published = done??; // a track that could not be published stops the publisher with the error
+                publishing = None;
+                continue;
+            }
+        };
+        let (send, recv) = match accepted {
         Ok(streams) => streams,
         Err(e) => {
             warn!("Request stream accept ended: {:?}", e); // the publisher stops here: the reason belongs in its log
@@ -178,39 +195,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
                         let payload = fs::read(&meta_path)
                         .unwrap_or_else(|_| panic!("找不到 {} 檔案！請檢查路徑", meta_path));
                         
-                        // 開啟通道並準備 Header
-                        let mut stream = conn.open_uni().await?;
-                        if let Some(sp) = plan.stream_priority { stream.set_priority(sp); }
-                        let sub_header = SubgroupHeader::new_with_explicit_id(
-                            track_alias,
-                            0, // group_id = 0
-                            1u64,
-                            Some(plan.publisher_priority),
-                            true,
-                            true,
-                            true, // first_object
-                        );
-
-                        let header_info = HeaderInfo::Subgroup { header: sub_header };
-                        let stream_arc = Arc::new(tokio::sync::Mutex::new(stream));
-                        let mut handler = SendDataStream::new(stream_arc, header_info).await?;
-
-                        // 準備 Object 並發送
-                        let subgroup_obj = SubgroupObject {
-                            object_id: 0,
-                            properties: Some(vec![]),
-                            object_status: None,
-                            payload: Some(Bytes::from(payload)),
-                        };
-
-                        let object = Object::try_from_subgroup(
-                            subgroup_obj, track_alias, 0, Some(0), Some(1)
-                        )?;
-
-                        // 寫入通道
-                        handler.send_object(&object, None).await?;
-                        handler.flush().await?;
-                        drop(handler); // 主動關閉資料流，讓 Client 瞬間收到 None
+                        drop(send_group(&conn, track_alias, 0, &plan, &[payload.as_slice()]).await?); // 主動關閉資料流，讓 Client 瞬間收到 None
 
                         info!("[Publisher] scene_manifest.json 發送完畢");
                         
@@ -218,86 +203,9 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
 
                     } else if req_track_name.starts_with("tile_") {
                         info!("[Publisher] 收到點雲請求，準備發送: {}.ply", req_track_name);
-                        
-                        // 1. 將 track_name 用底線 '_' 切割成陣列
-                        let parts: Vec<&str> = req_track_name.split('_').collect();
-                        if parts.len() == 5 {
-                            if let (Ok(x_idx), Ok(y_idx), Ok(z_idx), Ok(layer_idx)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>(), parts[3].parse::<i32>(), parts[4].parse::<i32>()) {
-                                // 讀取本地真實檔案
-                                let folder_name = format!("tile_{}_{}_{}", x_idx, y_idx, z_idx);
-                                
-                                // 用 glob pattern 找出 tile_x_y_z_layer.* 這個前綴對應的唯一檔案，
-                                // 不管實際副檔名是 .ply 還是 .ply.gz 還是之後的 .ply.drc
-                                let pattern = format!("{}/{}/{}.*", dataset_dir, folder_name, req_track_name);
-
-
-                                let slot = match plan.stream_priority {
-                                    Some(sp) => Some(send_gate.acquire(sp).await),
-                                    None => None,
-                                };
-                                // file read off the async threads: with every tile requested at once, blocking reads stalled all
-                                // of them, keep-alives stopped and the relay dropped the connection after the 7 s idle
-                                // timeout (2026-11-03 large-scene pilot: "Upstream subscription failed")
-                                let (dd, fname, tname) = (dataset_dir.clone(), folder_name.clone(), req_track_name.clone());
-                                let payload = tokio::task::spawn_blocking(move || read_track(&dd, &fname, &tname))
-                                    .await?
-                                    .unwrap_or_else(|| panic!("找不到符合 {} 的檔案！請檢查路徑", pattern));
-                        
-                                // 開啟通道並準備 Header
-                                let mut stream = conn.open_uni().await?;
-                                if let Some(sp) = plan.stream_priority { stream.set_priority(sp); }
-                                let sub_header = SubgroupHeader::new_with_explicit_id(
-                                    track_alias,
-                                    0, // group_id = 0
-                                    1u64,
-                                    Some(plan.publisher_priority),
-                                    true,
-                                    true,
-                                    true, // first_object
-                                );
-    
-                                let header_info = HeaderInfo::Subgroup { header: sub_header };
-                                let stream_arc = Arc::new(tokio::sync::Mutex::new(stream));
-                                let mut handler = SendDataStream::new(stream_arc, header_info).await?;
-                        
-                                /* ----------------------------- Multiple chunks ---------------------------- */
-                                // 把大檔案切成每 1MB 一個 Object 連續發送
-                                let chunks = object_chunks(&payload); // 1 MB, or MOQ_OBJECT_ROWS Gaussians per object
-                                let mut object_id = 0;
-                        
-                                for chunk_data in chunks {
-                                    // 準備 Object 並發送
-                                    let subgroup_obj = SubgroupObject {
-                                        object_id,
-                                        properties: Some(vec![]),
-                                        object_status: None,
-                                        payload: Some(bytes::Bytes::copy_from_slice(chunk_data)),
-                                    };
-
-                                    let object = Object::try_from_subgroup(
-                                        subgroup_obj, track_alias, 0, Some(0), Some(1)
-                                    )?;
-
-                                    // 寫入通道
-                                    handler.send_object(&object, object_id.checked_sub(1)).await?; // delta-coded against the previous id
-                                    info!("[Publisher] 📦 發送 {} 的 Chunk ID={}, 大小: {} bytes", req_track_name, object_id, chunk_data.len());
-                                    object_id += 1;
-                                }
-                                
-                                handler.flush().await?;
-                                drop(handler); // 主動關閉資料流，讓 Client 瞬間收到 None
-                                drop(slot); // free the send slot before parking below
-                                drop(payload); // the relay holds the track now; parked tasks kept every track in memory (Exp. 1 smoke 2026-11-10)
-
-                                info!("[Publisher] {} 發送完畢 (共 {} 個 Chunk)，保持軌道開啟等待 Client 斷開...", req_track_name, object_id);
-                                std::future::pending::<()>().await;
-                            
-                            } else {
-                                error!("無效的 track_name 格式: {}", req_track_name);
-                            }
-                        } else {
-                            error!("[Publisher] track_name 長度錯誤 (應為5段): {}", req_track_name);
-                        }
+                        drop(send_tile(&conn, dataset_dir, &req_track_name, track_alias, &plan, &send_gate).await?.0); // 主動關閉資料流，讓 Client 瞬間收到 None
+                        info!("[Publisher] {} 發送完畢，保持軌道開啟等待 Client 斷開...", req_track_name);
+                        std::future::pending::<()>().await;
 
                     } else {
                         // 如果不是我們要的檔案，就執行 Moqtail 原本的送假資料測試程式
@@ -345,6 +253,150 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
     info!("Closing connection...");
     connection.close(0u32, b"Done");
     Ok(())
+}
+
+/// One group of a track on one subgroup stream: the header, then the group's objects in id order. A track of several
+/// groups is one call per group. The stream comes back flushed and open: dropping it closes it.
+async fn send_group(
+  conn: &Arc<TransportConnection>,
+  track_alias: u64,
+  group_id: u64,
+  plan: &send_policy::SendPlan,
+  objects: &[&[u8]],
+) -> Result<Arc<Mutex<TransportSendStream>>> {
+  let stream = conn.open_uni().await?;
+  if let Some(sp) = plan.stream_priority {
+    stream.set_priority(sp);
+  }
+  let stream = Arc::new(Mutex::new(stream));
+  let header = SubgroupHeader::new_with_explicit_id(track_alias, group_id, 1u64, Some(plan.publisher_priority), true, true, true); // last flag: first_object
+  let mut handler = SendDataStream::new(stream.clone(), HeaderInfo::Subgroup { header }).await?;
+  for (id, data) in objects.iter().enumerate() {
+    let id = id as u64;
+    let object = SubgroupObject { object_id: id, properties: Some(vec![]), object_status: None, payload: Some(Bytes::copy_from_slice(data)) };
+    // delta-coded against the previous id
+    handler.send_object(&Object::try_from_subgroup(object, track_alias, group_id, Some(1), Some(plan.publisher_priority))?, id.checked_sub(1)).await?;
+  }
+  handler.flush().await?;
+  Ok(stream)
+}
+
+/// A static tile's track (`tile_x_y_z_L`): its file sent as group 0, the one group a static tile has. Returns the
+/// stream as `send_group` leaves it and the number of objects sent.
+async fn send_tile(
+  conn: &Arc<TransportConnection>,
+  dataset_dir: &'static str,
+  name: &str,
+  track_alias: u64,
+  plan: &send_policy::SendPlan,
+  gate: &Arc<send_policy::SendGate>,
+) -> Result<(Arc<Mutex<TransportSendStream>>, u64)> {
+  let idx: Vec<i32> = name.split('_').skip(1).map(str::parse).collect::<Result<_, _>>().unwrap_or_default();
+  anyhow::ensure!(idx.len() == 4, "track name {name}: want tile_x_y_z_layer");
+  let folder = format!("tile_{}_{}_{}", idx[0], idx[1], idx[2]);
+  let _slot = match plan.stream_priority {
+    Some(sp) => Some(gate.acquire(sp).await),
+    None => None,
+  };
+  // file read off the async threads: with every tile requested at once, blocking reads stalled all
+  // of them, keep-alives stopped and the relay dropped the connection after the 7 s idle
+  // timeout (2026-11-03 large-scene pilot: "Upstream subscription failed")
+  let track = name.to_string();
+  let payload = tokio::task::spawn_blocking(move || read_track(dataset_dir, &folder, &track))
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("no file of track {name} in {dataset_dir}"))?;
+  // the payload ends with this call: the relay holds the track then, and a task that kept it while parked kept every
+  // track in memory (Exp. 1 smoke 2026-11-10)
+  let objects = object_chunks(&payload);
+  Ok((send_group(conn, track_alias, 0, plan, &objects).await?, objects.len() as u64))
+}
+
+/// The catalog's `track_names`, the tracks a client-ranked viewer may ask for.
+fn track_names(catalog: &[u8]) -> Result<Vec<String>> {
+  let catalog: serde_json::Value = serde_json::from_slice(catalog)?;
+  Ok(serde_json::from_value(catalog["track_names"].clone())?)
+}
+
+/// The largest object the relay holds of a track (TRACK_STATUS, draft-18 §10.14); None while it holds none.
+async fn relay_largest(conn: &Arc<TransportConnection>, request_id: u64, namespace: &Tuple, name: &str) -> Result<Option<Location>> {
+  let ask = TrackStatus::new_latest_object(request_id, namespace.clone(), TupleField::from_utf8(name), 128, GroupOrder::Ascending, true, vec![]);
+  let (_, ok) = ControlStreamHandler::request(conn, ControlMessage::TrackStatus(Box::new(ask))).await.map_err(|e| anyhow::anyhow!("TRACK_STATUS {name}: {e}"))?;
+  Ok(ok.parameters.into_iter().find_map(|p| match p {
+    MessageParameter::LargestObject { location } => Some(location),
+    _ => None,
+  }))
+}
+
+/// How long the relay may take to cache a track's end after its QUIC acknowledged it, before the publisher gives up: a
+/// track the relay never takes in must fail the start-up, not hang it. Not tuned; the longest wait seen is in READY.
+const CACHE_WAIT: Duration = Duration::from_secs(60);
+/// The relay allows this many request streams (`--max-request-streams`), and each PUBLISH keeps one for the publisher's life.
+const RELAY_REQUEST_STREAMS: usize = 10_000;
+
+/// PUBLISH (draft-18 §9.5, way 1) of every track the dataset's catalog names, so the relay holds the scene before a
+/// viewer asks (§9.1): each on its own request stream with Forward State 1, its objects sent at once, the request left
+/// open (the relay drops a track and its cache when its last publisher is done). `<log_dir>/READY` is written and the
+/// request streams are returned once the relay itself reports every track's last object: its acknowledgement of the
+/// bytes says only that its QUIC has them, not that its cache does.
+async fn publish_tracks(
+  conn: Arc<TransportConnection>,
+  namespace: Tuple,
+  dataset_dir: &'static str,
+  log_dir: String,
+  aliases: Arc<std::sync::atomic::AtomicU64>,
+  send_policy: Arc<dyn SendPolicy>,
+  gate: Arc<send_policy::SendGate>,
+) -> Result<Vec<ControlStreamHandler>> {
+  use std::sync::atomic::{AtomicU64, Ordering};
+  let catalog = tokio::task::spawn_blocking(move || fs::read(format!("{dataset_dir}/catalog.json"))).await?;
+  let catalog = catalog.map_err(|e| anyhow::anyhow!("--publish-tracks needs {dataset_dir}/catalog.json: {e}"))?;
+  // request ids are unique per session and a client's are even: 0 is the PUBLISH_NAMESPACE
+  let request_ids = Arc::new(AtomicU64::new(2));
+  let mut tasks = tokio::task::JoinSet::new();
+  let names = track_names(&catalog)?;
+  // past the limit open_bi would wait for ever, without a word; 1 000 left for the namespace, TRACK_STATUS and the relay's own requests
+  anyhow::ensure!(names.len() + 1_000 <= RELAY_REQUEST_STREAMS, "{} tracks need more request streams than the relay allows ({RELAY_REQUEST_STREAMS})", names.len());
+  for name in names {
+    let (conn, namespace, aliases, send_policy, gate, request_ids) =
+      (conn.clone(), namespace.clone(), aliases.clone(), send_policy.clone(), gate.clone(), request_ids.clone());
+    tasks.spawn(async move {
+      let alias = aliases.fetch_add(1, Ordering::Relaxed);
+      let publish = Publish::new(request_ids.fetch_add(2, Ordering::Relaxed), namespace.clone(), TupleField::from_utf8(&name), alias, vec![MessageParameter::Forward { forward: true }], vec![]);
+      let (request, ok) = ControlStreamHandler::request(&conn, ControlMessage::Publish(Box::new(publish))).await.map_err(|e| anyhow::anyhow!("PUBLISH {name}: {e}"))?;
+      // The whole track goes out, so the answer must ask for all of it: Forward State 1 (0 would mean: nothing until a
+      // subscriber exists, §9.5) and a filter that starts at {0, 0}. A filter relative to the largest object does: nothing
+      // of the track was published before this PUBLISH (§5.1.2).
+      let wants_all = |p: &MessageParameter| match p {
+        MessageParameter::Forward { forward } => *forward,
+        MessageParameter::SubscriptionFilter { start_location, end_group, .. } => {
+          end_group.is_none() && start_location.as_ref().is_none_or(|s| *s == Location::new(0, 0))
+        }
+        _ => true,
+      };
+      anyhow::ensure!(ok.parameters.iter().all(wants_all), "PUBLISH {name}: want REQUEST_OK for the whole track with Forward State 1, got {ok:?}");
+      let (stream, objects) = send_tile(&conn, dataset_dir, &name, alias, &send_policy.plan(&name, None), &gate).await?;
+      anyhow::ensure!(objects > 0, "track {name} has no objects");
+      stream.lock().await.finish_acked().await.map_err(|e| anyhow::anyhow!("track {name}: {e:?}"))?;
+      let (acked, last) = (std::time::Instant::now(), Some(Location::new(0, objects - 1)));
+      loop {
+        let largest = relay_largest(&conn, request_ids.fetch_add(2, Ordering::Relaxed), &namespace, &name).await?;
+        if largest == last {
+          return Ok((request, acked.elapsed()));
+        }
+        anyhow::ensure!(acked.elapsed() < CACHE_WAIT, "track {name}: the relay holds up to {largest:?} of {last:?}, {CACHE_WAIT:?} after it acknowledged all of it");
+        tokio::time::sleep(Duration::from_millis(50)).await; // its reader has not cached the track's end yet
+      }
+    });
+  }
+  let (mut open, mut slowest) = (Vec::with_capacity(tasks.len()), Duration::ZERO);
+  while let Some(done) = tasks.join_next().await {
+    let (request, waited): (ControlStreamHandler, Duration) = done??;
+    open.push(request);
+    slowest = slowest.max(waited);
+  }
+  let ready = format!("{} tracks in the relay's cache; the slowest {:.3} s after its acknowledgement\n", open.len(), slowest.as_secs_f64());
+  tokio::task::spawn_blocking(move || std::fs::create_dir_all(&log_dir).and_then(|_| std::fs::write(format!("{log_dir}/READY"), ready))).await??;
+  Ok(open)
 }
 
 pub async fn run(moq: MoqConnection, config: PublishConfig) -> Result<()> {
@@ -395,24 +447,12 @@ async fn publish_namespace(
   info!("Publishing namespace...");
   let publish_namespace = PublishNamespace::new(0, namespace.clone(), &[]);
 
-  let (send, recv) = connection.open_bi().await?;
-  let mut request_stream = ControlStreamHandler::new(send, recv);
-  request_stream
-    .send(&ControlMessage::PublishNamespace(Box::new(
-      publish_namespace,
-    )))
-    .await
-    .map_err(|e| anyhow::anyhow!("Failed to send PUBLISH_NAMESPACE: {:?}", e))?;
-
   // The response returns on this same request stream, so it needs no request id.
-  match request_stream.next_message().await {
-    Ok(ControlMessage::RequestOk(_)) => {
-      info!("Namespace published successfully");
-      Ok(request_stream)
-    }
-    Ok(m) => anyhow::bail!("Expected RequestOk, got {:?}", m),
-    Err(e) => anyhow::bail!("Failed waiting for RequestOk: {:?}", e),
-  }
+  let (request_stream, _) = ControlStreamHandler::request(connection, ControlMessage::PublishNamespace(Box::new(publish_namespace)))
+    .await
+    .map_err(|e| anyhow::anyhow!("PUBLISH_NAMESPACE: {e}"))?;
+  info!("Namespace published successfully");
+  Ok(request_stream)
 }
 
 #[derive(Clone)]
@@ -528,23 +568,12 @@ async fn publish_track(
   );
 
   // PUBLISH opens its own bidi request stream; the response returns on it.
-  let (send, recv) = connection.open_bi().await?;
-  let mut request_stream = ControlStreamHandler::new(send, recv);
-  request_stream
-    .send(&ControlMessage::Publish(Box::new(publish)))
+  let (mut request_stream, ok) = ControlStreamHandler::request(connection, ControlMessage::Publish(Box::new(publish)))
     .await
-    .map_err(|e| anyhow::anyhow!("Failed to send PUBLISH: {:?}", e))?;
-
-  match request_stream.next_message().await {
-    // PUBLISH is answered by REQUEST_OK (PUBLISH_OK); Track Properties must be empty.
-    Ok(ControlMessage::RequestOk(m)) => {
-      m.validate_track_properties(false)
-        .map_err(|_| anyhow::anyhow!("PUBLISH_OK carried Track Properties"))?;
-      info!("Track published");
-    }
-    Ok(m) => anyhow::bail!("Expected REQUEST_OK, got {:?}", m),
-    Err(e) => anyhow::bail!("Failed waiting for REQUEST_OK: {:?}", e),
-  }
+    .map_err(|e| anyhow::anyhow!("PUBLISH: {e}"))?;
+  // PUBLISH is answered by REQUEST_OK (PUBLISH_OK); Track Properties must be empty.
+  ok.validate_track_properties(false).map_err(|_| anyhow::anyhow!("PUBLISH_OK carried Track Properties"))?;
+  info!("Track published");
 
   // Hold the request stream open while objects are delivered on uni streams.
   let result = send_data(connection, track_alias, data_config).await;
@@ -856,6 +885,17 @@ pub(crate) fn read_track(dataset_dir: &str, folder: &str, name: &str) -> Option<
     out.extend_from_slice(&base[h + r * row..h + (r + 1) * row]);
   }
   Some(out)
+}
+
+#[cfg(test)]
+mod publish_tests {
+  /// The tracks the publisher PUBLISHes are the catalog's `track_names`, in its order; a catalog without the list is an error.
+  #[test]
+  fn the_published_tracks_are_the_catalogs() {
+    let names = super::track_names(br#"{"scene":"s","track_names":["tile_0_0_0_0","tile_0_0_0_1"]}"#).unwrap();
+    assert_eq!(names, ["tile_0_0_0_0", "tile_0_0_0_1"]);
+    assert!(super::track_names(br#"{"scene":"s"}"#).is_err());
+  }
 }
 
 #[cfg(test)]
