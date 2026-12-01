@@ -34,6 +34,7 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, RecvDataStream, SendDataStream};
 use predictors::link_rate::LinkRate;
+use predictors::names::{EDGE_NAMESPACE, POSE_NAMESPACE, POSE_TRACK, RATE_NAMESPACE};
 use predictors::viewport::{ErrorLog, PosePredictor};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -294,7 +295,7 @@ pub async fn run(down: MoqConnection, cfg: EdgeConfig) -> Result<()> {
   let down_conn = down.connection.clone();
   let down_routes: Routes = Arc::new(Mutex::new(HashMap::new()));
   let mut down_closed = spawn_object_dispatcher(down_conn.clone(), down_routes.clone());
-  let ns = PublishNamespace::new(0, Tuple::from_utf8_path("edge"), &[]);
+  let ns = PublishNamespace::new(0, Tuple::from_utf8_path(EDGE_NAMESPACE), &[]);
   let (send, recv) = down_conn.open_bi().await?;
   let mut ns_stream = ControlStreamHandler::new(send, recv);
   ns_stream.send(&ControlMessage::PublishNamespace(Box::new(ns))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
@@ -436,7 +437,7 @@ async fn subscribe_link_rate(
   log_dir: &str,
   t0: Instant,
 ) -> Result<(ControlStreamHandler, watch::Receiver<Option<LinkRate>>)> {
-  let (rs, mut rx) = subscribe(conn, routes, "rate", sid, request_id).await?;
+  let (rs, mut rx) = subscribe(conn, routes, RATE_NAMESPACE, sid, request_id).await?;
   let mut log = moqtail::log::LogFile::create(format!("{}/link_rate_{}.csv", log_dir, sid))?;
   writeln!(log, "t_edge_s,{}", LinkRate::CSV_COLUMNS)?;
   let (tx, watch) = watch::channel(None);
@@ -464,7 +465,7 @@ async fn session(
 ) -> Result<()> {
   let sid_num: u32 = sid.parse().map_err(|_| anyhow::anyhow!("track name {} is not a numeric sid", sid))?;
   let id = request_ids.fetch_add(1, Ordering::Relaxed);
-  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("pose/{}", sid), "pose", id).await?;
+  let (_pose_rs, mut pose_rx) = subscribe(conn, routes, &format!("{POSE_NAMESPACE}/{sid}"), POSE_TRACK, id).await?;
   let state = Arc::new(std::sync::Mutex::new(PoseState::default()));
   let _link_rate_rs;
   // the relay's rate track carries its RTT toward the viewer: needed for the rate (--bw-source relay), the prediction

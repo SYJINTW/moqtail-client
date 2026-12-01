@@ -4,6 +4,7 @@
 pub mod bandwidth;
 pub mod viewport;
 pub mod link_rate;
+pub mod names;
 
 /// Header of a server batch (edge.rs): pose_frame u32, count u32, tiling hash u32. Bytes counted on both sides
 /// (bandwidth, the selector's backlog) leave it out.

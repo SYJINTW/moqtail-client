@@ -383,7 +383,14 @@ impl Track {
       .send_event_to_subscribers(event)?;
 
     if let Ok(fetch_object) = object.clone().try_into_fetch() {
+      let (group, subgroup, id) = (fetch_object.group_id, fetch_object.subgroup_id, fetch_object.object_id);
       self.cache.add_object(fetch_object).await;
+      // after the object is in: putting it in may first drop an expired copy of the group, and its record with it
+      if let Some(HeaderInfo::Subgroup { header }) = header_info
+        && header.header_type.is_first_object()
+      {
+        self.cache.note_first_object(group, subgroup, id);
+      }
     } else {
       warn!(
         "new_subgroup_object: object cannot be cached | relay_track_id: {} track_alias: {} location: {:?} stream_id: {} diff_ms: {} object: {:?}",
@@ -669,6 +676,33 @@ mod tests {
     track.add_subscription(client, Subscribe::new(1, Tuple::from_utf8_path("ns"), TupleField::from_utf8("tile"), from_start), false).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // the stream read to its end
     assert_eq!(*streams.lock().unwrap(), vec![(7, (0..OBJECTS).collect::<Vec<u64>>())], "(track alias, object ids) per stream");
+  }
+
+  /// A relay forwarding a subgroup that begins with the first object ever published in it sets FIRST_OBJECT
+  /// (draft-18 §2.2): a replay from the track's start does, a replay from further in (a tile's tail asked again) does not.
+  #[tokio::test]
+  async fn a_replay_sets_first_object_only_from_the_subgroups_first_object() {
+    use bytes::Bytes;
+    use moqtail::model::control::constant::FilterType;
+    use moqtail::model::data::{subgroup_header::SubgroupHeader, subgroup_object::SubgroupObject};
+    use moqtail::transport::{connection::TransportRecvStream, data_stream_handler::RecvDataStream};
+    let config: &'static _ = Box::leak(Box::new(test_config(10)));
+    let track = Track::new(7, FullTrackName::try_new("ns", "tile").unwrap(), config, TrackStatus::Confirmed { subscribe_parameters: vec![] });
+    let header = HeaderInfo::Subgroup { header: SubgroupHeader::new_with_explicit_id(7, 0, 1, Some(1), true, true, true) };
+    for object_id in 0..10 {
+      let object = SubgroupObject { object_id, properties: Some(vec![]), object_status: None, payload: Some(Bytes::from_static(b"x")) };
+      let object = Object::try_from_subgroup(object, 7, 0, Some(1), Some(1)).unwrap();
+      track.new_subgroup_object(&StreamId::new_subgroup(7, 0, Some(1)), &object, (object_id == 0).then_some(&header)).await.unwrap();
+    }
+    for (viewer, start, first_object) in [(1, 0, true), (2, 5, false)] {
+      let (client, dialed, _connection_open) = loopback_client(viewer).await;
+      let from = vec![MessageParameter::SubscriptionFilter { filter_type: FilterType::AbsoluteStart, start_location: Some(Location::new(0, start)), end_group: None }];
+      track.add_subscription(client, Subscribe::new(1, Tuple::from_utf8_path("ns"), TupleField::from_utf8("tile"), from), false).await.unwrap();
+      let stream = RecvDataStream::new(TransportRecvStream::WebTransport(dialed.accept_uni().await.unwrap()), Default::default());
+      let object = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_object()).await.unwrap().1.unwrap();
+      let Some(HeaderInfo::Subgroup { header }) = stream.get_header_info().await else { panic!("no subgroup header") };
+      assert_eq!((object.location.object, header.header_type.is_first_object()), (start, first_object), "replay from object {start}");
+    }
   }
 
   /// K viewers SUBSCRIBE one track from the start at once while its objects arrive, and one more viewer sends two

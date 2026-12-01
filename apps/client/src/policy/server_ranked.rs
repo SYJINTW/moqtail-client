@@ -126,7 +126,7 @@ impl ServerRanked {
   /// Publishes `pose/<sid>`, subscribes `edge/<sid>`; the pose objects start with `start`. `offsets`: the tile offsets of
   /// the core's catalog read (`Prepared::tile_offsets`, empty without a buffer); `quality`: the tile quality model.
   pub async fn connect(conn: &Arc<TransportConnection>, sid: u32, offsets: Arc<Vec<u64>>, tiling: Option<u32>, quality: Option<TileModel>) -> Result<Self> {
-    let ns = PublishNamespace::new(0, Tuple::from_utf8_path(&format!("pose/{sid}")), &[]);
+    let ns = PublishNamespace::new(0, Tuple::from_utf8_path(&format!("{}/{sid}", predictors::names::POSE_NAMESPACE)), &[]);
     let (send, recv) = conn.open_bi().await?;
     let mut ns_stream = ControlStreamHandler::new(send, recv);
     ns_stream.send(&ControlMessage::PublishNamespace(Box::new(ns))).await.map_err(|e| anyhow::anyhow!("{:?}", e))?;
@@ -156,7 +156,7 @@ impl ServerRanked {
 
     let sub = Subscribe::new_latest_object(
       1,
-      Tuple::from_utf8_path("edge"),
+      Tuple::from_utf8_path(predictors::names::EDGE_NAMESPACE),
       TupleField::from_utf8(&sid.to_string()),
       vec![
         MessageParameter::new_subscriber_priority(128),
@@ -200,7 +200,7 @@ impl DeliveryPolicy for ServerRanked {
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
     // SUBSCRIBE send time on the arrivals.csv clock (negative: before t0)
-    ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("edge/{}", self.sid));
+    ctx.subscribes.record(-ctx.t0.duration_since(self.t_subscribe).as_secs_f64(), 1, 0, &format!("{}/{}", predictors::names::EDGE_NAMESPACE, self.sid));
     let alias = tokio::time::timeout(Duration::from_secs(10), self.pose_alias.take().unwrap()).await??;
     let trace = ctx.trace.clone().ok_or_else(|| anyhow::anyhow!("server-ranked needs MOQ_TRACE_PATH"))?;
     self.pose_task = Some(tokio::spawn(send_poses(ctx.conn.clone(), alias, trace, ctx.fps, ctx.received.clone(), ctx.bw_estimate.clone(), ctx.report.clone())));

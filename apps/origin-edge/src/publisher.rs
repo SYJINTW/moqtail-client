@@ -525,7 +525,9 @@ async fn serve_fetch(
   let (s, e) = (&props.start_location, &props.end_location);
   let first = if s.group == 0 { s.object } else { n }; // only group 0 exists
   let last = if e.group > 0 || e.object == 0 { n } else { e.object.min(n) };
-  if first >= last {
+  // INVALID_RANGE when Start is past the largest object (draft-18 §10.12.3), and for an End before Start, which a relay
+  // closes the session for. A range inside the track that holds no object (End = Start) is a FETCH_OK and an empty stream.
+  if first >= n || last < first {
     return request_stream.send(&reject(RequestErrorCode::InvalidRange, "range outside the track")).await.map_err(|e| anyhow::anyhow!("{:?}", e));
   }
   let ok = FetchOk::new(last == n, Location::new(0, last), vec![], vec![]);

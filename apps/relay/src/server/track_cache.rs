@@ -16,6 +16,7 @@ use moka::future::Cache;
 use moka::notification::RemovalCause;
 use moqtail::model::common::location::Location;
 use moqtail::model::data::fetch_object::FetchObjectPayload;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
@@ -58,6 +59,8 @@ pub struct TrackCache {
   pub relay_track_id: u64,
   // Moka cache for storing groups of objects with composite keys
   cache: Cache<CacheKey, GroupObjects>,
+  /// (group, subgroup) -> the first object ever published in that subgroup, for the groups in the cache
+  first_objects: Arc<std::sync::Mutex<HashMap<(u64, u64), u64>>>,
   #[allow(dead_code)] // Used in eviction listener closure
   log_folder: String,
 }
@@ -74,11 +77,17 @@ impl TrackCache {
     let log_folder = config.log_folder.clone();
     let log_folder_for_listener = log_folder.clone();
 
+    let first_objects: Arc<std::sync::Mutex<HashMap<(u64, u64), u64>>> = Default::default();
+    let first_objects_of_cached_groups = first_objects.clone();
     let cache_builder = Cache::builder()
       .max_capacity(cache_size as u64)
       .eviction_listener(move |key: Arc<CacheKey>, value: GroupObjects, cause| {
         let relay_track_id = key.relay_track_id;
         let group_id = key.group_id;
+        if !matches!(cause, RemovalCause::Replaced) {
+          // a replaced group is still in the cache
+          first_objects_of_cached_groups.lock().unwrap().retain(|(group, _), _| *group != group_id);
+        }
         let log_folder = log_folder_for_listener.clone();
 
         tokio::spawn(async move {
@@ -112,8 +121,20 @@ impl TrackCache {
     Self {
       relay_track_id,
       cache,
+      first_objects,
       log_folder,
     }
+  }
+
+  /// Records the first object ever published in a subgroup: the one a stream with FIRST_OBJECT in its header begins
+  /// with (draft-18 §2.2).
+  pub fn note_first_object(&self, group: u64, subgroup: u64, object: u64) {
+    self.first_objects.lock().unwrap().insert((group, subgroup), object);
+  }
+
+  /// Whether this object is the first ever published in its subgroup, as far as the relay was told.
+  pub fn is_first_object(&self, group: u64, subgroup: u64, object: u64) -> bool {
+    self.first_objects.lock().unwrap().get(&(group, subgroup)) == Some(&object)
   }
 
   /// Log cache eviction events to cache_eviction.log

@@ -298,13 +298,13 @@ impl LinkRateCell {
 /// SUBSCRIBE `rate/self.<random id>` (the relay keys the track by name: the id is unique across hosts); the returned
 /// handler keeps the subscription open.
 async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCell, out_dir: &str) -> Result<ControlStreamHandler> {
-  let track = format!("self.{}", uuid::Uuid::new_v4().simple());
+  let track = format!("{}{}", predictors::names::RATE_SELF_PREFIX, uuid::Uuid::new_v4().simple());
   let mut f = moqtail::log::LogFile::create(format!("{out_dir}/link_rate.csv"))?;
   writeln!(f, "t_s,{}", LinkRate::CSV_COLUMNS)?;
   *cell.log.lock().unwrap() = Some(f);
   let sub = Subscribe::new_latest_object(
     1 << 40, // far above the policy's request ids, which count from 1
-    Tuple::from_utf8_path("rate"),
+    Tuple::from_utf8_path(predictors::names::RATE_NAMESPACE),
     TupleField::from_utf8(&track),
     vec![
       MessageParameter::new_subscriber_priority(0),

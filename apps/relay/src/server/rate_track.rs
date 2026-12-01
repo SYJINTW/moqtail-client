@@ -33,11 +33,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 
-/// Namespace a viewer SUBSCRIBEs its data in (`edge/<sid>`, the server's namespace).
-const VIEWER_NAMESPACE: &str = "edge";
-pub const RATE_NAMESPACE: &str = "rate";
-/// Track-name prefix for the subscriber's own connection.
-const SELF_PREFIX: &str = "self.";
+use predictors::names::{EDGE_NAMESPACE, RATE_NAMESPACE, RATE_SELF_PREFIX};
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const PUBLISHER_PRIORITY: u8 = 128;
 
@@ -57,7 +53,7 @@ pub fn is_rate_request(namespace: &Tuple) -> bool {
 
 /// Remembers which connection serves viewer `<sid>` when it SUBSCRIBEs `edge/<sid>`.
 pub fn note_viewer(namespace: &Tuple, track_name: &TupleField, client: &MOQTClient) {
-  if is_namespace(namespace, VIEWER_NAMESPACE) {
+  if is_namespace(namespace, EDGE_NAMESPACE) {
     viewers().lock().unwrap().insert(track_name.to_string(), client.connection.clone());
   }
 }
@@ -77,7 +73,7 @@ pub async fn serve(
   context: Arc<SessionContext>,
 ) -> Result<(), TerminationCode> {
   let sid = sub.track_name.to_string();
-  let viewer = if sid.starts_with(SELF_PREFIX) { Some(client.connection.clone()) } else { viewers().lock().unwrap().get(&sid).cloned() };
+  let viewer = if sid.starts_with(RATE_SELF_PREFIX) { Some(client.connection.clone()) } else { viewers().lock().unwrap().get(&sid).cloned() };
   let probe = viewer.as_ref().and_then(|c| rate_probe::get(c.stable_id()));
   let quic = match viewer.as_deref() {
     Some(TransportConnection::Quic(q)) => Some(q.clone()),
