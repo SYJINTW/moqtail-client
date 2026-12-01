@@ -62,7 +62,7 @@ impl MessageHandler {
         track_status_handler::handle(stream_handler, msg, context.clone()).await
       }
       ControlMessage::Fetch(_) => {
-        fetch_handler::handle(client.clone(), stream_handler, msg, context.clone()).await
+        fetch_handler::handle(client.clone(), stream_handler, msg, context.clone(), received_ms).await
       }
       ControlMessage::Publish(_) | ControlMessage::PublishDone(_) => {
         publish_handler::handle(client.clone(), stream_handler, msg, context.clone()).await
@@ -115,7 +115,7 @@ impl MessageHandler {
         // Route to the appropriate handler (defined only once!)
         match route {
           Route::Fetch => {
-            fetch_handler::handle(client.clone(), stream_handler, msg, context.clone()).await
+            fetch_handler::handle(client.clone(), stream_handler, msg, context.clone(), received_ms).await
           }
           Route::Publish => {
             publish_handler::handle(client.clone(), stream_handler, msg, context.clone()).await

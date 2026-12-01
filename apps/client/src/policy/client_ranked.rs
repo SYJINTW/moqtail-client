@@ -6,10 +6,12 @@
 //!   ΔP = W_d · max(0, 1 − min(D, D_max) / D_max) + W_a · max(0, cos θ)
 //!   D = distance camera → group centroid, θ = angle between view direction and the direction to the centroid.
 //!   Subscriber priority = round(255 · (1 − ΔP / (W_d + W_a))) (0 = most urgent).
-//! - missing track: SUBSCRIBE; downloading: REQUEST_UPDATE when the priority changed; complete: nothing
-//! - tells the core each answered SUBSCRIBE for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `loop_ms.csv` (compute time of each tick: ranking, priorities, whole tick), `q_hat.csv`
+//! - missing track: Standalone FETCH of its one group, from the first object the client does not hold (draft-18 §10.12.1: a
+//!   SUBSCRIBE delivers only what is published after it); downloading: REQUEST_UPDATE on the FETCH's request stream when the
+//!   priority changed; complete: nothing. A track's alias in the logs is its index in the catalog (a FETCH has none).
+//! - tells the core each answered FETCH for `subscribes.csv`; writes `tracks.csv`, `priorities.csv` (priority in force per downloading track per tick), `loop_ms.csv` (compute time of each tick: ranking, priorities, whole tick), `q_hat.csv`
 //!   to `--save-frame-dir`, and its `client.json` keys (delivery mode, known rate; the core writes the file)
-//! - an evicted track is unsubscribed and may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
+//! - an evicted track's FETCH is cancelled and the track may be requested again; `--delivery whole`: LTS-like whole tiles (whole_tile.rs)
 
 use crate::arrivals::Units;
 use crate::cli::TileModelSource;
@@ -22,20 +24,20 @@ use crate::whole_tile::WholeTile;
 use anyhow::Result;
 use moqtail::model::common::location::Location;
 use moqtail::model::common::tuple::{Tuple, TupleField};
-use moqtail::model::control::constant::GroupOrder;
 use moqtail::model::control::control_message::ControlMessage;
 use moqtail::model::control::request_update::RequestUpdate;
-use moqtail::model::control::subscribe::Subscribe;
+use moqtail::model::control::fetch::{Fetch, StandaloneFetchProps};
 use moqtail::model::data::object::Object;
 use moqtail::model::error::StreamResetCode;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
+use moqtail::transport::data_stream_handler::FetchRequest;
 use predictors::viewport::C2w;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -70,14 +72,14 @@ struct Priorities {
   q: Vec<Vec<f64>>,
 }
 
-/// Bytes received per track. Without a buffer: what its alias got, 0 for a track not subscribed. With one (`buffer`: per
-/// track the bytes held, and the bytes a SUBSCRIBE of it skips): a subscribed track's bytes held (the alias's count would
-/// include what was evicted or dropped, and an earlier SUBSCRIBE of the track); of a track not subscribed the bytes skipped.
+/// Bytes received per track. Without a buffer: what arrived of it, 0 for a track not requested. With one (`buffer`: per
+/// track the bytes held, and the bytes a request of it skips): a requested track's bytes held (the count of arrivals would
+/// include what was evicted or dropped, and an earlier request of the track); of a track not requested the bytes skipped.
 fn received(subs: &[Option<Sub>], got_now: &HashMap<u64, u64>, buffer: Option<&(Vec<u64>, Vec<u64>)>) -> Vec<u64> {
   let got = |(i, s): (usize, &Option<Sub>)| match (s, buffer) {
     (Some(_), Some((held, _))) => held[i],
     (None, Some((_, skipped))) => skipped[i],
-    (Some(s), None) => got_now.get(&s.1).copied().unwrap_or(0),
+    (Some(_), None) => got_now.get(&(i as u64)).copied().unwrap_or(0),
     (None, None) => 0,
   };
   subs.iter().enumerate().map(got).collect()
@@ -85,9 +87,8 @@ fn received(subs: &[Option<Sub>], got_now: &HashMap<u64, u64>, buffer: Option<&(
 
 struct TrackDecoder {
   cat: Arc<Catalog>,
-  /// bytes received per track alias
+  /// bytes received per track alias (the track's index in the catalog: `Ctx::fetches`)
   got: Arc<Mutex<HashMap<u64, u64>>>,
-  track_of: Arc<RwLock<HashMap<u64, usize>>>,
 }
 
 impl Decoder for TrackDecoder {
@@ -98,18 +99,17 @@ impl Decoder for TrackDecoder {
   fn decode(&self, obj: &Object) -> Option<Units> {
     let p = obj.payload.as_ref()?;
     *self.got.lock().unwrap().entry(obj.track_alias).or_insert(0) += p.len() as u64;
-    let track = self.track_of.read().unwrap().get(&obj.track_alias).copied();
+    let track = Some(obj.track_alias as usize).filter(|&i| i < self.cat.track_names.len());
     let rows = track.map_or(0, |i| self.cat.rows_in_object(i, obj.location.object, p.len() as u64));
     Some(Units::Track { track, alias: obj.track_alias, object: obj.location.object, rows, bytes: p.len() as u64 })
   }
 }
 
-/// A subscribed track: request id, alias, REQUEST_UPDATE sender (a task per subscription owns its request stream; the priority
-/// in force is `Requests`').
-type Sub = (u64, u64, mpsc::UnboundedSender<RequestUpdate>);
-/// SUBSCRIBE_OK replies arrive from per-subscription tasks: under a cap they queue behind data at the relay, so the loop
-/// must not wait.
-type SubReply = (usize, u64, u8, Result<(u64, ControlStreamHandler)>);
+/// A requested track: its FETCH's request id and REQUEST_UPDATE sender (a task per FETCH owns its request stream; the
+/// priority in force is `Requests`').
+type Sub = (u64, mpsc::UnboundedSender<RequestUpdate>);
+/// FETCH_OK replies arrive from per-FETCH tasks: under a cap they queue behind data at the relay, so the loop must not wait.
+type SubReply = (usize, u64, u8, Result<ControlStreamHandler>);
 
 /// Whether two folders (a `--tile-quality-dir` and the folder of `--catalog`) are the same one.
 fn same_folder(dir: &str, catalog: &str) -> bool {
@@ -159,7 +159,6 @@ pub struct ClientRanked {
   cat: Arc<Catalog>,
   size: Vec<u64>,
   got: Arc<Mutex<HashMap<u64, u64>>>,
-  track_of: Arc<RwLock<HashMap<u64, usize>>>,
   tracks_csv: moqtail::log::LogFile,
   q_csv: Option<std::io::BufWriter<moqtail::log::LogFile>>,
   prio_csv: std::io::BufWriter<moqtail::log::LogFile>,
@@ -253,7 +252,6 @@ impl ClientRanked {
       cat: Arc::new(cat),
       size,
       got: Arc::new(Mutex::new(HashMap::new())),
-      track_of: Arc::new(RwLock::new(HashMap::new())),
       tracks_csv,
       q_csv,
       prio_csv,
@@ -292,7 +290,7 @@ impl DeliveryPolicy for ClientRanked {
   }
 
   fn decoder(&self) -> Arc<dyn Decoder> {
-    Arc::new(TrackDecoder { cat: self.cat.clone(), got: self.got.clone(), track_of: self.track_of.clone() })
+    Arc::new(TrackDecoder { cat: self.cat.clone(), got: self.got.clone() })
   }
 
   async fn start(&mut self, ctx: &Ctx) -> Result<()> {
@@ -305,7 +303,7 @@ impl DeliveryPolicy for ClientRanked {
     Ok(())
   }
 
-  /// Not while its SUBSCRIBE waits for the answer: there is nothing to unsubscribe yet. A track not requested now can still
+  /// Not while its FETCH waits for the answer: there is nothing to cancel yet. A track not requested now can still
   /// hold its first objects (`--buffer-unit object`), and those can go.
   fn evictable(&self) -> Vec<bool> {
     self.subs.iter().zip(self.requests.asked()).map(|(s, &asked)| s.is_some() || !asked).collect()
@@ -315,7 +313,7 @@ impl DeliveryPolicy for ClientRanked {
     Some(self.quality.as_ref()?.quality(poses, score, view_test))
   }
 
-  /// An evicted track is unsubscribed (its request task resets the stream) and counts as never requested, so its
+  /// An evicted track's FETCH is cancelled (its request task resets the stream) and it counts as never requested, so its
   /// direction is picked again.
   fn evicted(&mut self, tracks: &[usize]) {
     for &i in tracks {
@@ -335,7 +333,7 @@ impl DeliveryPolicy for ClientRanked {
     let (t_tick, frame, ticks) = (ctx.t_tick, ctx.frame, ctx.ticks);
     let t0 = ctx.t0;
     let got_now = self.got.lock().unwrap().clone();
-    // per track the bytes held now, and the bytes of its first objects that its SUBSCRIBE skips: the one waiting for its
+    // per track the bytes held now, and the bytes of its first objects that its FETCH skips: the one waiting for its
     // answer (`skipped`), else the next one (not 0 only when the buffer kept the track's first objects, `--buffer-unit object`)
     let held = ctx.buffer.as_ref().map(|b| {
       let (b, asked) = (b.lock().unwrap(), self.requests.asked());
@@ -376,7 +374,7 @@ impl DeliveryPolicy for ClientRanked {
     let dprio: Option<Vec<Option<u8>>> = match &plan {
       Some(p) if cfg.delivery != Delivery::Rank => {
         let track = self.requests.tracks(&p.dir);
-        // priorities rank with what was known before this tick's SUBSCRIBE_OKs
+        // priorities rank with what was known before this tick's FETCH_OKs
         let got_before_ok = received(&self.subs, &got_now, held.as_ref());
         Some(match (&mut self.whole, &ctx.trace) {
           (Some(w), Some(t)) => {
@@ -399,8 +397,8 @@ impl DeliveryPolicy for ClientRanked {
     };
     let priority_ms = started.elapsed().as_secs_f64() * 1e3 - rank_ms;
     while let Ok((i, req, prio, reply)) = self.reply_rx.try_recv() {
-      let (alias, mut rs) = reply?;
-      writeln!(self.tracks_csv, "{},{},{},{}", i, cat.track_names[i], alias, self.size[i])?;
+      let mut rs = reply?;
+      writeln!(self.tracks_csv, "{},{},{},{}", i, cat.track_names[i], i, self.size[i])?;
       let (utx, mut urx) = mpsc::unbounded_channel::<RequestUpdate>();
       tokio::spawn(async move {
         // only the newest priority matters, and the next update does not wait for the relay's REQUEST_OK (unread replies
@@ -413,10 +411,11 @@ impl DeliveryPolicy for ClientRanked {
             break;
           }
         }
-        rs.reset_and_stop(StreamResetCode::Cancelled.to_u64()); // sender dropped (evicted, or the run ended): UNSUBSCRIBE
+        // sender dropped (evicted, or the run ended): the FETCH is cancelled (draft-18 §10.12), the relay resets its data stream
+        rs.reset_and_stop(StreamResetCode::Cancelled.to_u64());
       });
-      self.subs[i] = Some((req, alias, utx));
-      self.requests.subscribed(i, prio); // a priority changed since SUBSCRIBE goes out as REQUEST_UPDATE below
+      self.subs[i] = Some((req, utx));
+      self.requests.subscribed(i, prio); // a priority changed since the FETCH goes out as REQUEST_UPDATE below
     }
     // limit on tracks subscribed and not complete: --max-subscribed, ramped up from --ramp-start by --ramp-step per tick
     let mut cap = if cfg.max_subscribed == 0 { n } else { cfg.max_subscribed };
@@ -431,7 +430,7 @@ impl DeliveryPolicy for ClientRanked {
       None => 128,
     };
     let buffer = ctx.buffer.as_ref();
-    // the request decisions see the tracks this tick's SUBSCRIBE_OKs subscribed
+    // the request decisions see the tracks this tick's FETCH_OKs answered
     let got = received(&self.subs, &got_now, held.as_ref());
     // the buffer books a track it admits before the next one is looked at
     let admit = |i: usize| match buffer {
@@ -448,46 +447,41 @@ impl DeliveryPolicy for ClientRanked {
       match action {
         Action::Subscribe { track: i, prio } => {
           writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
-          // from the first object the client does not hold (object 0, unless the buffer kept the track's first objects): the
-          // relay serves the cached track from there
+          // from the first object the client does not hold (object 0, unless the buffer kept the track's first objects) to the
+          // end of the track's one group (End object 0: the whole group, draft-18 §10.12.2)
           let skip = buffer.map_or((0, 0), |b| {
             let b = b.lock().unwrap();
             (b.next_object(i), b.prefix_bytes(i))
           });
           self.skipped[i] = skip.1;
-          let mut sub = Subscribe::new_absolute_start(
-            0, // set when it is sent, below
-            Tuple::from_utf8_path(&cfg.namespace),
-            TupleField::from_utf8(&cat.track_names[i]),
-            Location::new(0, skip.0),
-            vec![
-              MessageParameter::new_subscriber_priority(prio),
-              MessageParameter::new_group_order(GroupOrder::Ascending),
-              MessageParameter::new_forward(true),
-            ],
-          );
+          let range = StandaloneFetchProps {
+            track_namespace: Tuple::from_utf8_path(&cfg.namespace),
+            track_name: TupleField::from_utf8(&cat.track_names[i]),
+            start_location: Location::new(0, skip.0),
+            end_location: Location::new(0, 0),
+          };
           let (conn, stx, name, next_req) = (ctx.conn.clone(), self.reply_tx.clone(), cat.track_names[i].clone(), self.next_req.clone());
-          let name_log = name.clone();
-          let (track_of, subs_csv) = (self.track_of.clone(), ctx.subscribes.clone());
+          let (fetches, subs_csv) = (ctx.fetches.clone(), ctx.subscribes.clone());
           tokio::spawn(async move {
             let t_sub = t0.elapsed().as_secs_f64();
             // a new request each time a track is asked for (MoQT: request ids are unique in a session): the relay keeps
             // per-request state by id, so a reused id lets its cleanup of the earlier request remove the new one's
             let req = next_req.fetch_add(1, Ordering::Relaxed);
-            sub.request_id = req;
-            let reply: Result<(u64, ControlStreamHandler)> = match ControlStreamHandler::subscribe(&conn, sub).await {
-              Ok((rs, ok)) => Ok((ok.track_alias, rs)),
-              Err(e) => Err(anyhow::anyhow!("SUBSCRIBE {}: {}", name, e)),
+            let fetch = Fetch::new_standalone(req, range, vec![MessageParameter::new_subscriber_priority(prio)]);
+            // before the FETCH leaves: its data stream can arrive before its FETCH_OK is read here
+            fetches.write().await.insert(req, FetchRequest::new(req, 0, fetch.clone(), i as u64));
+            let reply = match ControlStreamHandler::fetch(&conn, fetch).await {
+              Ok((rs, _)) => {
+                subs_csv.record(t_sub, req, i as u64, &name, skip);
+                Ok(rs)
+              }
+              Err(e) => Err(anyhow::anyhow!("FETCH {}: {}", name, e)),
             };
-            if let Ok((alias, _)) = &reply {
-              track_of.write().unwrap().insert(*alias, i); // before any data of this track is logged
-              subs_csv.record(t_sub, req, *alias, &name_log, skip);
-            }
             let _ = stx.send((i, req, prio, reply));
           });
         }
         Action::Update { track: i, prio } => {
-          let (req, _, utx) = self.subs[i].as_ref().expect("an update is for a subscribed track");
+          let (req, utx) = self.subs[i].as_ref().expect("an update is for a requested track");
           let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
           let _ = utx.send(up);
           self.updates += 1;
@@ -513,7 +507,7 @@ impl DeliveryPolicy for ClientRanked {
       w.flush()?;
     }
     info!("[client-ranked] {} priority updates", self.updates);
-    self.subs.clear(); // the request tasks reset their streams: UNSUBSCRIBE
+    self.subs.clear(); // the request tasks reset their streams: every FETCH still open is cancelled
     Ok(())
   }
 }
@@ -533,13 +527,13 @@ mod tests {
     assert!(same_folder(d.to_str().unwrap(), d.join("a.json").to_str().unwrap()));
   }
 
-  /// Track 0 is subscribed a second time, on the alias its first SUBSCRIBE had: the alias has counted 900 bytes, the buffer
-  /// holds 100 of the track. Counted by the alias the track looked complete in the tick of its SUBSCRIBE_OK. Track 1 is not
-  /// subscribed and the buffer kept its first objects (40 bytes), which its next SUBSCRIBE skips.
+  /// Track 0 is requested a second time: 900 bytes of it have arrived in all, the buffer holds 100. Counted by arrivals the
+  /// track looked complete in the tick of its second request's answer. Track 1 is not requested and the buffer kept its first
+  /// objects (40 bytes), which its next request skips.
   #[test]
   fn with_a_buffer_a_track_has_received_what_the_buffer_holds() {
-    let subs = vec![Some((7, 5, tokio::sync::mpsc::unbounded_channel().0)), None];
-    let by_alias = std::collections::HashMap::from([(5, 900)]);
+    let subs = vec![Some((7, tokio::sync::mpsc::unbounded_channel().0)), None];
+    let by_alias = std::collections::HashMap::from([(0, 900)]);
     assert_eq!(super::received(&subs, &by_alias, None), vec![900, 0]);
     assert_eq!(super::received(&subs, &by_alias, Some(&(vec![100, 40], vec![0, 40]))), vec![100, 40]);
   }

@@ -100,6 +100,15 @@ impl MessageParameter {
     Self::SubscriberPriority { priority }
   }
 
+  /// The SUBSCRIBER_PRIORITY among a message's parameters, if it carries one (draft-18 §10.2.7: a SUBSCRIBE, PUBLISH_OK
+  /// or FETCH without one has 128; a REQUEST_UPDATE without one leaves the priority as it is).
+  pub fn subscriber_priority(parameters: &[Self]) -> Option<u8> {
+    parameters.iter().find_map(|p| match p {
+      Self::SubscriberPriority { priority } => Some(*priority),
+      _ => None,
+    })
+  }
+
   pub fn new_group_order(order: GroupOrder) -> Self {
     Self::GroupOrder { order }
   }
@@ -608,6 +617,13 @@ mod tests {
   use crate::model::common::pair::KeyValuePair;
   use crate::model::parameter::authorization_token::AuthorizationToken;
   use bytes::{Buf, BytesMut};
+
+  #[test]
+  fn subscriber_priority_is_read_from_among_other_parameters() {
+    let with = [MessageParameter::new_forward(true), MessageParameter::new_subscriber_priority(7)];
+    assert_eq!(MessageParameter::subscriber_priority(&with), Some(7));
+    assert_eq!(MessageParameter::subscriber_priority(&with[..1]), None); // the caller's default (128), or no change
+  }
 
   fn roundtrip(param: MessageParameter) -> MessageParameter {
     let serialized = param.serialize().unwrap();

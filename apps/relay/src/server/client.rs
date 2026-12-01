@@ -17,7 +17,7 @@ pub(crate) mod track_subscription_map;
 
 use crate::server::{
   client::track_subscription_map::TrackSubscriptionMap,
-  message_handlers::fetch_handler::FetchStop,
+  message_handlers::fetch_handler::FetchControl,
   session_context::PendingRequest,
   stream_id::{StreamId, StreamType},
   utils,
@@ -43,7 +43,7 @@ use std::{
   sync::Arc,
 };
 use tokio::sync::Notify;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// Number of partitions for send stream management to reduce lock contention.
@@ -127,7 +127,7 @@ pub(crate) struct MOQTClient {
   pub inbound_requests: Arc<RequestMap<PendingRequest>>,
 
   // Senders for cancelling active fetch tasks, keyed by request_id.
-  pub fetch_cancel_senders: Arc<RwLock<HashMap<u64, watch::Sender<FetchStop>>>>,
+  pub fetch_controls: Arc<RwLock<HashMap<u64, Arc<FetchControl>>>>,
 
   // this contains the subscriptions made by the client
   pub subscriptions: TrackSubscriptionMap,
@@ -206,7 +206,7 @@ impl MOQTClient {
       outgoing_fetch_requests: Arc::new(RwLock::new(BTreeMap::new())),
       subscribe_requests: Default::default(),
       inbound_requests: Default::default(),
-      fetch_cancel_senders: Arc::new(RwLock::new(HashMap::new())),
+      fetch_controls: Arc::new(RwLock::new(HashMap::new())),
       subscriptions: TrackSubscriptionMap::new(),
       switch_context: SwitchContext::new(),
       stream_priorities,
@@ -352,7 +352,7 @@ impl MOQTClient {
     stream_id: &StreamId,
     header_payload: Bytes,
     priority: i32, // Priority for the stream
-    track: Option<String>, // --send-log: the track the stream carries (fetch streams are not logged)
+    track: Option<String>, // --send-log: the track the stream carries
   ) -> Result<Arc<Mutex<TransportSendStream>>> {
     let send_stream = {
       let send_stream_map = self.get_stream_map(stream_id);
@@ -492,16 +492,6 @@ impl MOQTClient {
     let seen_ms = moqtail::log::epoch_ms();
     s.lock().await.set_priority(priority);
     Some(seen_ms)
-  }
-
-  pub async fn write_stream_object(
-    &self,
-    stream_id: &StreamId,
-    object_id: u64,
-    object: Bytes,
-    the_stream: Option<Arc<Mutex<TransportSendStream>>>,
-  ) -> Result<(), anyhow::Error> {
-    self.write_stream_object_parts(stream_id, object_id, object, None, the_stream).await
   }
 
   /// Writes `head` then `payload` to the stream. The payload buffer is handed to QUIC as it is, so every subscriber

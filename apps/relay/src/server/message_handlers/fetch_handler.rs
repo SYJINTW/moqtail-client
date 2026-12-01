@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::server::client::MOQTClient;
+use crate::server::client::{MOQTClient, UpdateWaits};
+use crate::server::subscription::compute_stream_priority;
 use crate::server::session_context::{PendingRequest, SessionContext, UpstreamFetchEvent};
 use crate::server::stream_id::StreamId;
 use crate::server::track::{Track, TrackStatus};
@@ -27,11 +28,17 @@ use moqtail::model::data::fetch_header::FetchHeader;
 use moqtail::model::error::RequestErrorCode;
 use moqtail::model::error::StreamResetCode;
 use moqtail::model::error::TerminationCode;
-use moqtail::model::{common::reason_phrase::ReasonPhrase, control::constant::FetchType};
+use moqtail::model::control::request_ok::RequestOk;
+use moqtail::model::data::fetch_object::{FetchObject, FetchObjectContext, FetchObjectPayload};
+use moqtail::model::parameter::message_parameter::MessageParameter;
+use moqtail::model::{common::reason_phrase::ReasonPhrase, control::constant::{FetchType, GroupOrder}};
+use moqtail::transport::connection::{TransportKind, TransportSendStream};
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{FetchRequest, HeaderInfo};
+use bytes::Bytes;
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use std::sync::atomic::{AtomicU8, Ordering};
+use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{error, info, warn};
 
 const UPSTREAM_FETCH_CHANNEL_CAPACITY: usize = 64;
@@ -89,15 +96,114 @@ pub(crate) fn resolve_standalone_fetch_range(
   Ok(end_location)
 }
 
-/// Why a fetch's object stream is torn down early. A normal cancel closes the
-/// stream with a FIN; a failed REQUEST_UPDATE or a failed upstream FETCH resets it.
+/// Why a fetch's object stream is torn down early: the requester cancelled (or its stream is gone), or the relay's own
+/// FETCH upstream failed. Either way the stream is reset: a FIN would still deliver what the stream has buffered, and
+/// draft-18 §10.12 has the publisher reset the data stream of a cancelled FETCH.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FetchStop {
   Running,
   Cancelled,
-  UpdateFailed,
   /// the relay's own FETCH for objects it does not hold failed: refused, cut short or unanswered (draft-18 §10.12.3)
   UpstreamFailed,
+}
+
+/// A running FETCH as its requester can still change it: stop it, or give it another subscriber priority (REQUEST_UPDATE,
+/// draft-18 §10.2.7). Its one stream gets the QUIC priority a subscription's stream gets: subscriber priority, then
+/// publisher priority, then the group (draft-18 §7).
+#[derive(Debug)]
+pub struct FetchControl {
+  stop: watch::Sender<FetchStop>,
+  subscriber_priority: AtomicU8,
+  /// of the stream's first object; 128 until the stream opens
+  publisher_priority: AtomicU8,
+  group_order: GroupOrder,
+  group: u64,
+  stream_id: StreamId,
+  /// the track's name, for the send log and the priority log
+  track: String,
+}
+
+impl FetchControl {
+  /// Resets the FETCH's stream, if it is open: QUIC drops what is still queued on it (a FIN would deliver the queue
+  /// first). The stream leaves the client's map, so a second call does nothing.
+  async fn reset_stream(&self, client: &MOQTClient) {
+    if let Some(stream) = client.remove_stream_by_stream_id(&self.stream_id).await {
+      // an error: the stream was delivered to its end already
+      let _ = stream.lock().await.reset(StreamResetCode::Cancelled.to_u64());
+    }
+  }
+
+  fn stream_priority(&self) -> i32 {
+    compute_stream_priority(self.subscriber_priority.load(Ordering::Relaxed), self.publisher_priority.load(Ordering::Relaxed), self.group_order, self.group)
+  }
+}
+
+/// A FETCH's stream toward its requester: opened at the first object, each object written without a copy of its payload.
+/// It stays in the client's stream map after its last object and FIN, until the request ends (`cancel_fetch`): the relay
+/// writes without waiting for the link (`--send-window-mb`), so most of a FETCH is still queued in QUIC when its last
+/// object is written, and a new priority or a cancel has to reach that queue.
+struct FetchStream {
+  client: Arc<MOQTClient>,
+  control: Arc<FetchControl>,
+  relay_track_id: u64,
+  header: Bytes,
+  stream: Option<Arc<Mutex<TransportSendStream>>>,
+  prev: Option<FetchObjectContext>,
+  objects: u64,
+}
+
+impl FetchStream {
+  /// Opens the stream if it is not open; false when the requester's connection takes none. The requester may have sent
+  /// a new priority while there was no stream to set it on: the priority is read again once the stream is in the
+  /// client's map, where an update from then on finds it.
+  async fn open(&mut self, publisher_priority: u8) -> bool {
+    if self.stream.is_some() {
+      return true;
+    }
+    let c = &self.control;
+    c.publisher_priority.store(publisher_priority, Ordering::Relaxed);
+    let priority = c.stream_priority();
+    match self.client.open_stream(&c.stream_id, self.header.clone(), priority, Some(c.track.clone())).await {
+      Ok(stream) => {
+        if c.stream_priority() != priority {
+          self.client.set_stream_priority(&c.stream_id, &c.stream_id.get_stream_id(), c.stream_priority()).await;
+        }
+        // cancelled while it opened: `cancel_fetch` found no stream to reset
+        if *c.stop.borrow() != FetchStop::Running {
+          c.reset_stream(&self.client).await;
+          return false;
+        }
+        self.stream = Some(stream);
+        true
+      }
+      Err(e) => {
+        error!("handle_fetch_messages | Error opening stream: {:?}", e);
+        false
+      }
+    }
+  }
+
+  /// One object to the requester; false when its stream is gone.
+  async fn send(&mut self, object: &FetchObjectPayload, from_cache: bool) -> bool {
+    if !self.open(object.publisher_priority).await {
+      return false;
+    }
+    let fetch_obj = FetchObject::Object(object.clone());
+    let (head, payload) = fetch_obj.serialize_parts(self.prev.as_ref(), self.control.group_order).unwrap();
+    self.prev = fetch_obj.context();
+    let n_bytes = head.len() + payload.as_ref().map_or(0, Bytes::len);
+    match self.client.write_stream_object_parts(&self.control.stream_id, object.object_id, head, payload, self.stream.clone()).await {
+      Ok(()) => {
+        crate::server::cache_stats::sent(self.client.connection_id, self.relay_track_id, from_cache, n_bytes);
+        self.objects += 1;
+        true
+      }
+      Err(e) => {
+        error!("handle_fetch_messages | Error writing object to stream: {:?}", e);
+        false
+      }
+    }
+  }
 }
 
 pub async fn handle(
@@ -105,6 +211,7 @@ pub async fn handle(
   stream_handler: &mut ControlStreamHandler,
   msg: ControlMessage,
   context: Arc<SessionContext>,
+  received_ms: u64,
 ) -> Result<(), TerminationCode> {
   match msg {
     ControlMessage::Fetch(m) => {
@@ -324,47 +431,41 @@ pub async fn handle(
           .await?;
       }
 
-      // Register a cancel channel for this fetch request
+      // What the requester's cancel or REQUEST_UPDATE acts on, registered before the first object can leave
       let (cancel_tx, mut cancel_rx) = watch::channel(FetchStop::Running);
-      {
-        let mut senders = client.fetch_cancel_senders.write().await;
-        senders.insert(request_id, cancel_tx);
-      }
+      let control = {
+        let track_read = track.read().await;
+        let header_info = HeaderInfo::Fetch { header: FetchHeader::new(request_id), fetch_request: fetch.clone() };
+        Arc::new(FetchControl {
+          stop: cancel_tx,
+          subscriber_priority: AtomicU8::new(fetch.subscriber_priority()),
+          publisher_priority: AtomicU8::new(128),
+          group_order: fetch.group_order(),
+          group: start_location.group,
+          stream_id: build_stream_id(track_read.relay_track_id, &header_info),
+          track: track_read.full_track_name.to_string(),
+        })
+      };
+      client.fetch_controls.write().await.insert(request_id, control.clone());
+      client.log_priority(received_ms, &control.track, fetch.subscriber_priority(), None);
 
       tokio::spawn(async move {
         let track_read = track.read().await;
 
-        let fetch_header = FetchHeader::new(request_id);
-        let header_info = HeaderInfo::Fetch {
-          header: fetch_header,
-          fetch_request: fetch.clone(),
+        let stream_id = control.stream_id.clone();
+        let mut out = FetchStream {
+          client: client.clone(),
+          control: control.clone(),
+          relay_track_id: track_read.relay_track_id,
+          header: FetchHeader::new(request_id).serialize().unwrap(),
+          stream: None,
+          prev: None,
+          objects: 0,
         };
-
-        let stream_id = build_stream_id(track_read.relay_track_id, &header_info);
-
-        let stream_fn = async move |client: Arc<MOQTClient>, stream_id: &StreamId| {
-          let stream_result = client
-            .open_stream(stream_id, fetch_header.serialize().unwrap(), 0, None)
-            .await;
-
-          match stream_result {
-            Ok(send_stream) => Some(send_stream),
-            Err(e) => {
-              error!("handle_fetch_messages | Error opening stream: {:?}", e);
-              None
-            }
-          }
-        };
-
-        let mut object_count = 0;
         let mut upstream_gap_count: u64 = 0;
-        let mut send_stream = None;
         let mut stop_reason = FetchStop::Running;
         // the requester's answer: FETCH_OK (sent above unless the FETCH is passed on) or REQUEST_ERROR
         let (mut fetch_ok_sent, mut refused) = (!passed_on, false);
-        let mut fetch_prev_ctx: Option<moqtail::model::data::fetch_object::FetchObjectContext> =
-          None;
-        let group_order = fetch.group_order();
         let mut group_id = start_location.group;
 
         while group_id <= end_location.group && stop_reason == FetchStop::Running {
@@ -384,42 +485,21 @@ pub async fn handle(
               request_id, track_read.full_track_name, group_id
             );
             // === CACHE HIT ===
-            let objects = group_objects.read().await;
-            for object in objects.iter() {
-              if !in_fetch_range(&Location::new(group_id, object.object_id), &start_location, &end_location) {
-                continue;
+            // copied out, payloads are shared buffers: the group's lock is not held across the writes
+            let objects: Vec<FetchObjectPayload> = group_objects
+              .read()
+              .await
+              .iter()
+              .filter(|o| in_fetch_range(&Location::new(group_id, o.object_id), &start_location, &end_location))
+              .cloned()
+              .collect();
+            for object in &objects {
+              // the requester's cancel takes effect at the next object, not at the next group
+              stop_reason = *cancel_rx.borrow();
+              if stop_reason != FetchStop::Running {
+                break;
               }
-
-              if object_count == 0 {
-                send_stream = match stream_fn(client.clone(), &stream_id).await {
-                  Some(ss) => Some(ss),
-                  None => {
-                    stop_reason = FetchStop::Cancelled; // no stream toward the requester: as if it had left
-                    break;
-                  }
-                };
-              }
-
-              let fetch_obj =
-                moqtail::model::data::fetch_object::FetchObject::Object(object.clone());
-              let serialized = fetch_obj
-                .serialize(fetch_prev_ctx.as_ref(), group_order)
-                .unwrap();
-              fetch_prev_ctx = fetch_obj.context();
-
-              if let Err(e) = client
-                .write_stream_object(
-                  &stream_id,
-                  object.object_id,
-                  serialized,
-                  send_stream.as_ref().cloned(),
-                )
-                .await
-              {
-                error!(
-                  "handle_fetch_messages | Error writing object to stream: {:?}",
-                  e
-                );
+              if !out.send(object, true).await {
                 stop_reason = FetchStop::Cancelled; // the requester's stream is gone: as if it had left
                 break;
               }
@@ -444,7 +524,6 @@ pub async fn handle(
                 }
               }
 
-              object_count += 1;
             }
             group_id += 1;
           } else {
@@ -513,35 +592,7 @@ pub async fn handle(
                         if !in_fetch_range(&Location::new(object.group_id, object.object_id), &start_location, &end_location) {
                           continue;
                         }
-                        if object_count == 0 {
-                          send_stream = match stream_fn(client.clone(), &stream_id).await {
-                            Some(ss) => Some(ss),
-                            None => {
-                              stop_reason = FetchStop::Cancelled; // no stream toward the requester: as if it had left
-                              break;
-                            }
-                          };
-                        }
-
-                        let fetch_obj =
-                          moqtail::model::data::fetch_object::FetchObject::Object(object.clone());
-                        let serialized =
-                          fetch_obj.serialize(fetch_prev_ctx.as_ref(), group_order).unwrap();
-                        fetch_prev_ctx = fetch_obj.context();
-
-                        if let Err(e) = client
-                          .write_stream_object(
-                            &stream_id,
-                            object.object_id,
-                            serialized,
-                            send_stream.as_ref().cloned(),
-                          )
-                          .await
-                        {
-                          error!(
-                            "handle_fetch_messages | Error writing upstream object to stream: {:?}",
-                            e
-                          );
+                        if !out.send(&object, false).await {
                           stop_reason = FetchStop::Cancelled; // the requester's stream is gone: as if it had left
                           break;
                         }
@@ -566,7 +617,6 @@ pub async fn handle(
                           }
                         }
 
-                        object_count += 1;
                       }
                       Ok(Some(UpstreamFetchEvent::StreamClosed)) => {
                         closed = true;
@@ -623,7 +673,7 @@ pub async fn handle(
         }
 
         // A FETCH passed on that got no answer: the publisher did not answer in time (TIMEOUT), or left before it was
-        // asked (DOES_NOT_EXIST). Not after the requester's own cancel or failed update.
+        // asked (DOES_NOT_EXIST). Not after the requester's own cancel.
         if !fetch_ok_sent && !refused && matches!(stop_reason, FetchStop::Running | FetchStop::UpstreamFailed) {
           let (code, why) = match stop_reason {
             FetchStop::UpstreamFailed => (RequestErrorCode::Timeout, "no answer from the publisher"),
@@ -636,93 +686,48 @@ pub async fn handle(
 
         if stop_reason != FetchStop::Running {
           // A requester that holds a FETCH_OK waits for the stream: after a failed upstream FETCH it gets one, reset.
-          if stop_reason == FetchStop::UpstreamFailed && send_stream.is_none() && !refused {
-            send_stream = stream_fn(client.clone(), &stream_id).await;
+          if stop_reason == FetchStop::UpstreamFailed && !refused {
+            out.open(128).await;
           }
-          if let Some(the_stream) = send_stream {
-            let mut stream = the_stream.lock().await;
-            let result = match stop_reason {
-              FetchStop::UpdateFailed | FetchStop::UpstreamFailed => stream.reset(StreamResetCode::Cancelled.to_u64()),
-              _ => stream.finish().await,
-            };
-            if let Err(e) = result {
-              error!(
-                "handle_fetch_messages | Error closing stream on stop ({:?}): {:?}",
-                stop_reason, e
-              );
-            } else {
-              info!(
-                "handle_fetch_messages | closed fetch stream on stop ({:?}): {:?}",
-                stop_reason, &stream_id
-              );
-            }
-            drop(stream);
+          control.reset_stream(&client).await;
+          info!("handle_fetch_messages | fetch stream stopped ({:?}): {:?}", stop_reason, &stream_id);
+        } else if out.objects > 0 || out.open(128).await {
+          // (an empty range: the header alone, then FIN.) WebTransport's finish returns only when the requester has
+          // acknowledged the whole stream, and the stream is locked that long: there it leaves the map first, so a
+          // priority update or a cancel does not wait for it; neither reaches the queue any more.
+          if client.transport_kind == TransportKind::WebTransport {
             client.remove_stream_by_stream_id(&stream_id).await;
           }
-        } else if object_count == 0 {
-          // Range is valid but empty: FETCH_OK was already sent on the request
-          // stream, so just open the data stream, write the header, and FIN.
-          info!(
-            "handle_fetch_messages | Empty range for request_id: {}. Sending empty stream.",
-            request_id
-          );
-
-          if let Some(the_stream) = stream_fn(client.clone(), &stream_id).await {
-            let mut stream_lock = the_stream.lock().await;
-            if let Err(e) = stream_lock.finish().await {
-              error!(
-                "handle_fetch_messages | Error closing empty fetch stream: {:?}",
-                e
-              );
-            }
-            client.remove_stream_by_stream_id(&stream_id).await;
-          }
-        } else {
-          // close the stream instantly
-          if let Some(the_stream) = send_stream {
-            // gracefully finish the stream here
-            if let Err(e) = the_stream.lock().await.finish().await {
-              error!("handle_fetch_messages | Error closing stream: {:?}", e);
-              // return Err(TerminationCode::InternalError);
-            } else {
-              info!("finished fetch stream: {:?}", &stream_id);
-            }
-            client.remove_stream_by_stream_id(&stream_id).await;
-            info!("removed stream from the map {}", stream_id);
+          if let Some(the_stream) = &out.stream
+            && let Err(e) = the_stream.lock().await.finish().await
+            && *control.stop.borrow() == FetchStop::Running // not a stream the requester's cancel just reset
+          {
+            error!("handle_fetch_messages | Error closing stream: {:?}", e);
           }
         }
 
-        // Clean up the unified map since the fetch is done
-        client.inbound_requests.write().remove(&request_id);
-        client
-          .incoming_fetch_requests
-          .write()
-          .await
-          .remove(&request_id);
-
-        // Clean up cancel sender
-        client
-          .fetch_cancel_senders
-          .write()
-          .await
-          .remove(&request_id);
+        // The delivery is done. The request and its control stay until the request's stream ends (`cancel_fetch`): a
+        // REQUEST_UPDATE that crosses the last object is answered, not taken for an unknown request (which closes the
+        // session), and re-prioritises what QUIC still holds of the stream.
+        client.incoming_fetch_requests.write().await.remove(&request_id);
       });
 
       Ok(())
     }
     ControlMessage::RequestUpdate(m) => {
-      warn!(
-        "REQUEST_UPDATE for FETCH request {} cannot be applied; stopping delivery",
-        m.existing_request_id
-      );
-      let cancel_tx = client
-        .fetch_cancel_senders
-        .write()
-        .await
-        .remove(&m.existing_request_id);
-      if let Some(tx) = cancel_tx {
-        let _ = tx.send(FetchStop::UpdateFailed);
+      // A new SUBSCRIBER_PRIORITY re-prioritises the FETCH's stream (draft-18 §10.2.7), as a subscription's.
+      let control = client.fetch_controls.read().await.get(&m.existing_request_id).cloned();
+      let priority = MessageParameter::subscriber_priority(&m.parameters);
+      if let (Some(control), Some(priority)) = (control, priority) {
+        let taken_ms = moqtail::log::epoch_ms();
+        control.subscriber_priority.store(priority, Ordering::Relaxed);
+        // None: no stream yet, it opens with this priority
+        let seen_ms = client.set_stream_priority(&control.stream_id, &control.stream_id.get_stream_id(), control.stream_priority()).await;
+        let waits = UpdateWaits { taken_ms, seen_ms, sorted_ms: seen_ms.map(|_| moqtail::log::epoch_ms()) };
+        client.log_priority(received_ms, &control.track, priority, Some(waits));
       }
+      // exactly one answer (draft-18 §10.9), also when the FETCH has ended and nothing is left to change
+      let _ = stream_handler.send_impl(&RequestOk::new(vec![])).await;
       Ok(())
     }
     _ => {
@@ -732,25 +737,15 @@ pub async fn handle(
   }
 }
 
-/// Cancel a fetch when its FETCH request stream is reset or closed: signal the
-/// serving task to stop and remove the request from the client maps.
+/// The FETCH's request stream was reset or closed: the serving task stops at its next object, the data stream is reset
+/// (draft-18 §10.12; also when every object is written and part of them still queued), the request leaves the client's maps.
 pub(crate) async fn cancel_fetch(client: Arc<MOQTClient>, request_id: u64) {
-  let cancel_tx = {
-    let mut senders = client.fetch_cancel_senders.write().await;
-    senders.remove(&request_id)
-  };
-
-  {
-    client.inbound_requests.write().remove(&request_id);
-    client
-      .incoming_fetch_requests
-      .write()
-      .await
-      .remove(&request_id);
-  }
-
-  if let Some(tx) = cancel_tx {
-    let _ = tx.send(FetchStop::Cancelled);
+  let control = client.fetch_controls.write().await.remove(&request_id);
+  client.inbound_requests.write().remove(&request_id);
+  client.incoming_fetch_requests.write().await.remove(&request_id);
+  if let Some(control) = control {
+    let _ = control.stop.send(FetchStop::Cancelled); // before the reset: `FetchStream::open` resets a stream opened after it
+    control.reset_stream(&client).await;
     info!("Cancelled fetch delivery for request_id: {}", request_id);
   }
 }
@@ -940,6 +935,29 @@ async fn send_request_error(
 #[cfg(test)]
 mod tests {
   use super::{FetchRangeError, in_fetch_range, resolve_standalone_fetch_range};
+
+  /// A FETCH's stream ranks among the connection's streams by the FETCH's subscriber priority, as a subscription's stream
+  /// does; a new priority from REQUEST_UPDATE changes it.
+  #[test]
+  fn a_fetch_stream_takes_the_priority_of_its_request() {
+    use crate::server::subscription::compute_stream_priority;
+    use moqtail::model::control::constant::GroupOrder;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let fetch = |subscriber_priority: u8| super::FetchControl {
+      stop: tokio::sync::watch::channel(super::FetchStop::Running).0,
+      subscriber_priority: AtomicU8::new(subscriber_priority),
+      publisher_priority: AtomicU8::new(7),
+      group_order: GroupOrder::Ascending,
+      group: 3,
+      stream_id: crate::server::stream_id::StreamId::new_fetch(1, 2),
+      track: String::new(),
+    };
+    let (urgent, late) = (fetch(10), fetch(200));
+    assert!(urgent.stream_priority() > late.stream_priority());
+    assert_eq!(urgent.stream_priority(), compute_stream_priority(10, 7, GroupOrder::Ascending, 3));
+    late.subscriber_priority.store(5, Ordering::Relaxed);
+    assert!(late.stream_priority() > urgent.stream_priority());
+  }
 
   #[test]
   fn an_end_object_of_zero_is_the_whole_end_group() {

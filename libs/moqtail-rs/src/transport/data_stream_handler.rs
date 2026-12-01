@@ -48,6 +48,9 @@ const READ_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Default)]
 struct FetchReadState {
+  /// the alias the receiver gave the FETCH's track when it sent the request (`FetchRequest::track_alias`): a FETCH
+  /// stream names its request, not a track, so its objects take the alias from there
+  track_alias: u64,
   prev_ctx: Option<FetchObjectContext>,
   subgroup_priorities: FetchSubgroupPriorityState,
 }
@@ -359,6 +362,7 @@ impl RecvDataStream {
           is_fetch,
           is_closed.clone(),
           pending_fetches.clone(),
+          &mut fetch_state,
         )
         .await
         .map_err(|e| {
@@ -480,6 +484,7 @@ impl RecvDataStream {
     is_fetch: bool,
     is_closed: Arc<AtomicBool>,
     pending_fetches: Arc<RwLock<BTreeMap<u64, FetchRequest>>>,
+    fetch_state: &mut FetchReadState,
   ) -> Result<Option<(usize, HeaderInfo)>, ParseError> {
     debug!("RecvDataStream::read_header() called");
     let original_remaining = bytes_cursor.remaining();
@@ -489,6 +494,7 @@ impl RecvDataStream {
           let pending_fetches = pending_fetches.read().await;
           if let Some(fetch_request) = pending_fetches.get(&fetch_header.request_id) {
             let consumed = original_remaining - bytes_cursor.remaining();
+            fetch_state.track_alias = fetch_request.track_alias;
 
             let header_info = HeaderInfo::Fetch {
               header: fetch_header,
@@ -576,8 +582,7 @@ impl RecvDataStream {
                   malformed_track.store(true, Ordering::Relaxed);
                   return Err(e);
                 }
-                // TODO: Get track alias from fetch_request
-                let object = Object::try_from_fetch(payload, 0)?;
+                let object = Object::try_from_fetch(payload, fetch_state.track_alias)?;
                 Ok((None, new_ctx, Some(object)))
               }
               FetchObject::EndOfRange { .. } => {
@@ -1160,7 +1165,8 @@ mod tests {
     });
 
     let received = receiver.next_object().await.1.unwrap();
-    assert_eq!(object, received);
+    // the object carries the alias the request was registered with
+    assert_eq!(Object { track_alias: 1, ..object }, received);
   }
 
   // How a FETCH reply ends tells a relay what to pass on: finished by its sender, the objects that did not come do
@@ -1187,7 +1193,8 @@ mod tests {
         }
       });
       let mut got = 0;
-      while receiver.next_object().await.1.is_some() {
+      while let Some(object) = receiver.next_object().await.1 {
+        assert_eq!(object.track_alias, 1); // the alias of the request, which the stream's header names
         got += 1;
       }
       sending.await.unwrap();

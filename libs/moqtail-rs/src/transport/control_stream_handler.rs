@@ -19,6 +19,8 @@ use tracing::{debug, error, info, warn};
 use crate::model::control::control_message::{ControlMessage, ControlMessageTrait};
 use crate::model::control::setup::Setup;
 use crate::model::error::{ParseError, TerminationCode};
+use crate::model::control::fetch::Fetch;
+use crate::model::control::fetch_ok::FetchOk;
 use crate::model::control::request_ok::RequestOk;
 use crate::model::control::subscribe::Subscribe;
 use crate::model::control::subscribe_ok::SubscribeOk;
@@ -86,6 +88,15 @@ impl ControlStreamHandler {
   pub async fn subscribe(conn: &TransportConnection, sub: Subscribe) -> Result<(Self, SubscribeOk), SubscribeError> {
     match Self::ask(conn, ControlMessage::Subscribe(Box::new(sub))).await? {
       (rs, ControlMessage::SubscribeOk(ok)) => Ok((rs, *ok)),
+      (_, other) => Err(SubscribeError::Refused(other)),
+    }
+  }
+
+  /// FETCH: the stream, which lives as long as the FETCH (REQUEST_UPDATE goes on it, resetting it cancels), and the
+  /// FetchOk read from it.
+  pub async fn fetch(conn: &TransportConnection, fetch: Fetch) -> Result<(Self, FetchOk), SubscribeError> {
+    match Self::ask(conn, ControlMessage::Fetch(Box::new(fetch))).await? {
+      (rs, ControlMessage::FetchOk(ok)) => Ok((rs, *ok)),
       (_, other) => Err(SubscribeError::Refused(other)),
     }
   }

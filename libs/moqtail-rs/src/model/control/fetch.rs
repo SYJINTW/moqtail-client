@@ -101,6 +101,11 @@ impl Fetch {
       })
       .unwrap_or(GroupOrder::Ascending)
   }
+
+  /// SUBSCRIBER_PRIORITY; 128 when the FETCH carries none (draft-18 §10.2.7).
+  pub fn subscriber_priority(&self) -> u8 {
+    MessageParameter::subscriber_priority(&self.parameters).unwrap_or(128)
+  }
 }
 
 impl ControlMessageTrait for Fetch {

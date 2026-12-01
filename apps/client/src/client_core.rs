@@ -25,7 +25,7 @@ use moqtail::model::data::object::Object;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::connection::TransportConnection;
-use moqtail::transport::data_stream_handler::RecvDataStream;
+use moqtail::transport::data_stream_handler::{FetchRequest, HeaderInfo, RecvDataStream};
 use predictors::link_rate::LinkRate;
 use predictors::viewport::C2w;
 use std::collections::BTreeMap;
@@ -162,6 +162,10 @@ pub struct Ctx {
   pub buffer_policy: Policy,
   pub report: BufferReport,
   pub subscribes: SubscribeLog,
+  /// The FETCHes this client sent, by request id: a FETCH's data stream names only its request, and the receive loop
+  /// gives its objects the track alias entered here (the client's own choice; a FETCH_OK carries none). Entered before
+  /// the FETCH is sent, and kept: the stream of a cancelled FETCH can still arrive.
+  pub fetches: Arc<RwLock<BTreeMap<u64, FetchRequest>>>,
   /// payload bytes that arrived (`Units::counted_bytes`)
   pub received: Arc<AtomicU64>,
   /// client bandwidth estimate, f64 bits of bytes/s (0 = none yet); None = `--bw-estimator off`
@@ -322,21 +326,26 @@ async fn subscribe_link_rate(conn: &Arc<TransportConnection>, cell: &LinkRateCel
 
 fn spawn_receive_loop(
   conn: Arc<TransportConnection>, decoder: Arc<dyn Decoder>, received: Arc<AtomicU64>, buffer: Option<Arc<Mutex<ClientBuffer>>>,
-  log: Arc<tokio::sync::Mutex<ArrivalLog>>, t0: Instant, link_rate: Arc<LinkRateCell>,
+  log: Arc<tokio::sync::Mutex<ArrivalLog>>, t0: Instant, link_rate: Arc<LinkRateCell>, pending: Arc<RwLock<BTreeMap<u64, FetchRequest>>>,
 ) {
   tokio::spawn(async move {
-    let pending = Arc::new(RwLock::new(BTreeMap::new()));
     while let Ok(stream) = conn.accept_uni().await {
       let (decoder, received, buffer, log, pending, link_rate) =
         (decoder.clone(), received.clone(), buffer.clone(), log.clone(), pending.clone(), link_rate.clone());
       tokio::spawn(async move {
         let h = RecvDataStream::new(stream, pending);
         let mut handler = &h;
+        // whether the stream answers a FETCH: its objects then carry an alias of this client's choice, which may equal the
+        // alias the relay gave the rate track
+        let mut fetched = None;
         loop {
           let (next, obj) = handler.next_object().await;
           let Some(obj) = obj else { break };
           handler = next;
-          if link_rate.take(&obj, t0) {
+          if fetched.is_none() {
+            fetched = Some(matches!(h.get_header_info().await, Some(HeaderInfo::Fetch { .. })));
+          }
+          if fetched == Some(false) && link_rate.take(&obj, t0) {
             continue;
           }
           let Some(units) = decoder.decode(&obj) else { continue };
@@ -450,7 +459,8 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
   let decoder = policy.decoder();
   let log = Arc::new(tokio::sync::Mutex::new(ArrivalLog::new(&cfg.out_dir, decoder.batches(), buffer.is_some())?));
   let conn = moq.connection.clone();
-  spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0, link_rate.clone());
+  let fetches = Arc::new(RwLock::new(BTreeMap::new()));
+  spawn_receive_loop(conn.clone(), decoder.clone(), received.clone(), buffer.clone(), log.clone(), t0, link_rate.clone(), fetches.clone());
   spawn_link_log(conn.clone(), received.clone(), &cfg.out_dir, t0)?;
   let bw_estimate = match cfg.bw_estimator.kind() {
     Some(k) => Some(crate::estimates::spawn_bandwidth_reporter(received.clone(), k, &cfg.out_dir, t0)?),
@@ -468,6 +478,7 @@ pub async fn run<P: DeliveryPolicy>(moq: MoqConnection, prepared: Prepared, mut 
     buffer,
     buffer_policy: cfg.buffer_policy,
     subscribes: SubscribeLog::create(&cfg.out_dir)?,
+    fetches,
     received,
     bw_estimate,
     link_rate,

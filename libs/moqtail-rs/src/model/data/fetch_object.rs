@@ -112,6 +112,21 @@ impl FetchObject {
     prev: Option<&FetchObjectContext>,
     group_order: GroupOrder,
   ) -> Result<Bytes, ParseError> {
+    let (head, payload) = self.serialize_parts(prev, group_order)?;
+    let mut buf = BytesMut::from(&head[..]);
+    if let Some(payload) = payload {
+      buf.extend_from_slice(&payload);
+    }
+    Ok(buf.freeze())
+  }
+
+  /// The wire form in two parts: everything before the payload, and the payload itself without a copy (a relay that
+  /// answers many FETCHes of the same object shares the one payload buffer it holds).
+  pub fn serialize_parts(
+    &self,
+    prev: Option<&FetchObjectContext>,
+    group_order: GroupOrder,
+  ) -> Result<(Bytes, Option<Bytes>), ParseError> {
     match self {
       FetchObject::EndOfRange {
         kind,
@@ -122,9 +137,9 @@ impl FetchObject {
         buf.put_vi(kind.as_flag_value())?;
         buf.put_vi(*group_id)?;
         buf.put_vi(*object_id)?;
-        Ok(buf.freeze())
+        Ok((buf.freeze(), None))
       }
-      FetchObject::Object(p) => serialize_payload(p, prev, group_order),
+      FetchObject::Object(p) => Ok((payload_head(p, prev, group_order)?, (!p.payload.is_empty()).then(|| p.payload.clone()))),
     }
   }
 
@@ -368,7 +383,8 @@ impl FetchObject {
   }
 }
 
-fn serialize_payload(
+/// Everything of a payload-bearing object before its payload bytes, the payload length included.
+fn payload_head(
   p: &FetchObjectPayload,
   prev: Option<&FetchObjectContext>,
   group_order: GroupOrder,
@@ -480,7 +496,6 @@ fn serialize_payload(
   }
 
   buf.put_vi(p.payload.len() as u64)?;
-  buf.extend_from_slice(&p.payload);
 
   Ok(buf.freeze())
 }
@@ -510,6 +525,26 @@ mod tests {
   }
 
   const ASC: GroupOrder = GroupOrder::Ascending;
+
+  #[test]
+  fn parts_are_the_wire_form_and_share_the_payload() {
+    let obj = FetchObject::Object(sample_payload());
+    let (head, payload) = obj.serialize_parts(None, GroupOrder::Ascending).unwrap();
+    let payload = payload.unwrap();
+    assert_eq!([&head[..], &payload[..]].concat(), obj.serialize(None, GroupOrder::Ascending).unwrap());
+    assert_eq!(payload.as_ptr(), sample_payload_bytes(&obj).as_ptr()); // the same buffer, not a copy
+    let empty = FetchObject::Object(FetchObjectPayload { payload: Bytes::new(), ..sample_payload() });
+    let (head, payload) = empty.serialize_parts(None, GroupOrder::Ascending).unwrap();
+    assert!(payload.is_none());
+    assert_eq!(head, empty.serialize(None, GroupOrder::Ascending).unwrap());
+  }
+
+  fn sample_payload_bytes(o: &FetchObject) -> Bytes {
+    match o {
+      FetchObject::Object(p) => p.payload.clone(),
+      FetchObject::EndOfRange { .. } => Bytes::new(),
+    }
+  }
 
   #[test]
   fn roundtrip_first_object() {

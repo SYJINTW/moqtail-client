@@ -125,17 +125,7 @@ impl From<SubscriptionOrigin> for SubscriptionState {
   fn from(origin: SubscriptionOrigin) -> Self {
     match origin {
       SubscriptionOrigin::Subscribe(subscribe) => {
-        let subscriber_priority = subscribe
-          .subscribe_parameters
-          .iter()
-          .find_map(|p| {
-            if let MessageParameter::SubscriberPriority { priority } = p {
-              Some(*priority)
-            } else {
-              None
-            }
-          })
-          .unwrap_or(128);
+        let subscriber_priority = MessageParameter::subscriber_priority(&subscribe.subscribe_parameters).unwrap_or(128);
 
         let group_order = subscribe
           .subscribe_parameters
@@ -192,17 +182,7 @@ impl From<SubscriptionOrigin> for SubscriptionState {
         }
       }
       SubscriptionOrigin::Publish(publish) => {
-        let subscriber_priority = publish
-          .parameters
-          .iter()
-          .find_map(|p| {
-            if let MessageParameter::SubscriberPriority { priority } = p {
-              Some(*priority)
-            } else {
-              None
-            }
-          })
-          .unwrap_or(128);
+        let subscriber_priority = MessageParameter::subscriber_priority(&publish.parameters).unwrap_or(128);
 
         let group_order = publish
           .parameters
@@ -268,7 +248,7 @@ impl From<SubscriptionOrigin> for SubscriptionState {
 /// Within each band, group_id determines relative position according to group_order:
 ///   Ascending / Original – lower group_id = higher priority (counts down from band_max)
 ///   Descending            – higher group_id = higher priority (counts up from band_min)
-fn compute_stream_priority(
+pub(crate) fn compute_stream_priority(
   sub_prio: u8,
   pub_prio: u8,
   group_order: GroupOrder,
