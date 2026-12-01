@@ -1017,16 +1017,20 @@ fn spawn_send_log(
     let (mut ids, mut listed, mut rows, mut out) = (Vec::new(), HashMap::new(), Vec::new(), String::new());
     while !closed.load(std::sync::atomic::Ordering::Relaxed) {
       std::thread::sleep(std::time::Duration::from_millis(50));
-      let ms = moqtail::log::epoch_ms();
       ids.clear();
       ids.extend(streams.lock().unwrap().values().map(|e| e.quic_id));
       // Without the maps: it takes quinn's connection lock.
       listed.clear();
       listed.extend(ids.iter().copied().zip(connection.retransmitted_bytes(&ids)));
       rows.clear();
+      let ms;
       {
         let priorities = priorities.lock().unwrap();
         let mut streams = streams.lock().unwrap();
+        // The sample's time is read under the priorities' lock, so no priority set after it is in the sample
+        // (edge/check_priority.py compares a sample with the updates received by its time). Stamped before the quinn
+        // call above, which waits for the connection's lock, at times over 10 ms, a sample showed later priorities.
+        ms = moqtail::log::epoch_ms();
         // A row's last sample is the one before QUIC no longer lists its stream, so that sample repeats the last count.
         // A stream opened since `ids` was read is read the next tick.
         streams.retain(|key, e| {
