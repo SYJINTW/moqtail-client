@@ -291,6 +291,7 @@ pub struct RecvDataStream {
   pending_fetches: Arc<RwLock<BTreeMap<u64, FetchRequest>>>, // Mutable borrow to potentially remove entry
   objects: Arc<RwLock<VecDeque<Object>>>,                    // Buffer for parsed objects
   is_closed: Arc<AtomicBool>,
+  fin: Arc<AtomicBool>,
   malformed_track: Arc<AtomicBool>,
   started_read_task: Arc<AtomicBool>,
   notify: Arc<Notify>,
@@ -307,6 +308,7 @@ impl RecvDataStream {
       pending_fetches,
       objects: Arc::new(RwLock::new(VecDeque::new())), // Initialize the object buffer
       is_closed: Arc::new(AtomicBool::new(false)),
+      fin: Arc::new(AtomicBool::new(false)),
       malformed_track: Arc::new(AtomicBool::new(false)),
       started_read_task: Arc::new(AtomicBool::new(false)),
       notify: Arc::new(Notify::new()),
@@ -315,6 +317,12 @@ impl RecvDataStream {
 
   pub fn is_malformed_track(&self) -> bool {
     self.malformed_track.load(Ordering::Relaxed)
+  }
+
+  /// Whether the sender finished the stream. False after `next_object` returned None means it was cut short (reset,
+  /// connection lost, timeout, unreadable data): what came is not all there was.
+  pub fn ended_with_fin(&self) -> bool {
+    self.fin.load(Ordering::Relaxed)
   }
 
   pub async fn get_header_info(&self) -> Option<HeaderInfo> {
@@ -326,6 +334,7 @@ impl RecvDataStream {
   async fn read(
     recv_stream: Arc<Mutex<TransportRecvStream>>,
     is_closed: Arc<AtomicBool>,
+    fin: Arc<AtomicBool>,
     the_header_info: Arc<Mutex<Option<HeaderInfo>>>,
     pending_fetches: Arc<RwLock<BTreeMap<u64, FetchRequest>>>,
     objects: Arc<RwLock<VecDeque<Object>>>,
@@ -336,6 +345,7 @@ impl RecvDataStream {
     let mut recv_buf = vec![0u8; READ_BUF_SIZE];
     let mut recv_bytes = BytesMut::new();
     let mut timeout_at = Instant::now() + DATA_STREAM_TIMEOUT;
+    let mut eof = false; // the sender finished the stream; what is buffered is parsed before the stream counts as closed
 
     let mut previous_object_id: Option<u64> = None;
     let mut fetch_state = FetchReadState::default();
@@ -413,6 +423,11 @@ impl RecvDataStream {
 
       // Check if the stream is closed
       // If it is closed, notify waiters and return
+      if eof {
+        // a clean end only with a header and nothing unparsed left; `fin` is stored before `is_closed` shows
+        fin.store(header_info.is_some() && recv_bytes.is_empty(), Ordering::Relaxed);
+        is_closed.store(true, Ordering::Release);
+      }
       if is_closed.load(Ordering::Relaxed) {
         notify.notify_waiters();
         return Ok(());
@@ -444,7 +459,7 @@ impl RecvDataStream {
               Ok(None) => {
                 // If the stream is closed and no more data is available, break or return error
                 // otherwise, handle the remaining bytes in the next iteration
-                is_closed.store(true, Ordering::Relaxed);
+                eof = true;
               }
               Err(e) => {
                 debug!("RecvDataStream::read() Read error: {:?}", e);
@@ -630,6 +645,7 @@ impl RecvDataStream {
     {
       let recv_stream = self.recv_stream.clone();
       let is_closed = self.is_closed.clone();
+      let fin = self.fin.clone();
       let malformed_track = self.malformed_track.clone();
       let pending_fetches = self.pending_fetches.clone();
       let objects = self.objects.clone();
@@ -642,6 +658,7 @@ impl RecvDataStream {
         match Self::read(
           recv_stream,
           is_closed,
+          fin,
           header_info,
           pending_fetches,
           objects,
@@ -680,7 +697,7 @@ impl RecvDataStream {
         }
       }
 
-      if self.is_closed.load(Ordering::Relaxed) {
+      if self.is_closed.load(Ordering::Acquire) {
         if self.objects.read().await.is_empty() {
           debug!("Stream is closed, returning EOF");
           return (self, None);
@@ -1146,6 +1163,41 @@ mod tests {
     assert_eq!(object, received);
   }
 
+  // How a FETCH reply ends tells a relay what to pass on: finished by its sender, the objects that did not come do
+  // not exist (FIN downstream); cut short, they may (reset downstream). A reply of a header alone is a finished one.
+  #[tokio::test]
+  async fn only_a_stream_its_sender_finished_ends_with_fin() {
+    for (cut_short, objects) in [(false, 1), (false, 0), (true, 1)] {
+      let (send, recv) = setup_stream_pair().await;
+      let (fetch_header, fetch_req) = make_fetch_header_and_request();
+      let request = FetchRequest { original_request_id: fetch_req.request_id, requested_by: 1, fetch_request: fetch_req.clone(), track_alias: 1 };
+      let header_info = HeaderInfo::Fetch { header: fetch_header, fetch_request: fetch_req.clone() };
+      let sender = SendDataStream::new(Arc::new(Mutex::new(TransportSendStream::WebTransport(send))), header_info).await.unwrap();
+      let receiver = RecvDataStream::new(TransportRecvStream::WebTransport(recv), Arc::new(RwLock::new(BTreeMap::from([(fetch_req.request_id, request)]))));
+      let bytes = FetchObject::Object(make_fetch_object()).serialize(None, fetch_req.group_order()).unwrap();
+      let sending = tokio::spawn(async move {
+        let mut s = sender.send_stream.lock().await;
+        for _ in 0..objects {
+          s.write_all(&bytes).await.unwrap();
+        }
+        if cut_short {
+          s.reset(0).unwrap();
+        } else {
+          s.finish().await.unwrap();
+        }
+      });
+      let mut got = 0;
+      while receiver.next_object().await.1.is_some() {
+        got += 1;
+      }
+      sending.await.unwrap();
+      assert_eq!(receiver.ended_with_fin(), !cut_short, "cut short: {cut_short}, objects sent: {objects}");
+      if !cut_short {
+        assert_eq!((got, receiver.get_header_info().await.is_some()), (objects, true)); // a reset may drop what was sent before it
+      }
+    }
+  }
+
   // The reader queues the last object, closes the stream and notifies; if that happens while the consumer is between
   // its queue check and its wait, the wake-up must not be lost (notify_waiters stores no permit). No read task here:
   // the test plays the reader, many times. It lands in the gap only rarely, so a pass is weak evidence;
@@ -1162,6 +1214,7 @@ mod tests {
         pending_fetches: Arc::new(RwLock::new(BTreeMap::new())),
         objects: Arc::new(RwLock::new(VecDeque::new())),
         is_closed: Arc::new(AtomicBool::new(false)),
+        fin: Arc::new(AtomicBool::new(false)),
         malformed_track: Arc::new(AtomicBool::new(false)),
         started_read_task: Arc::new(AtomicBool::new(true)),
         notify: Arc::new(Notify::new()),

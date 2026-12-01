@@ -296,7 +296,7 @@ async fn refill_cache_gaps(
     let sent = {
       let track = track_arc.read().await;
       // no parameters: SUBSCRIBE's (filter, forward) are not valid on a FETCH and the publisher fails to parse it
-      super::fetch_handler::send_upstream_fetch_for_range(client, context, &track, &[], g0, g1).await
+      super::fetch_handler::send_upstream_fetch_for_range(client, context, &track, &[], Location::new(g0, 0), Location::new(g1, 0)).await
     };
     let Some((relay_request_id, publisher, mut rx)) = sent else {
       warn!("refill_cache_gaps | could not fetch groups [{}..{}] from the publisher", g0, g1);
@@ -307,7 +307,8 @@ async fn refill_cache_gaps(
     loop {
       match tokio::time::timeout(timeout, rx.recv()).await {
         Ok(Some(crate::server::session_context::UpstreamFetchEvent::Object(_))) => n += 1,
-        Ok(Some(crate::server::session_context::UpstreamFetchEvent::Error(e))) => {
+        Ok(Some(crate::server::session_context::UpstreamFetchEvent::Ok(_))) => {}
+        Ok(Some(crate::server::session_context::UpstreamFetchEvent::Error(_, e))) => {
           warn!("refill_cache_gaps | upstream fetch error for groups [{}..{}]: {}", g0, g1, e);
           break;
         }
@@ -319,9 +320,7 @@ async fn refill_cache_gaps(
       }
     }
     info!("refill_cache_gaps | groups [{}..{}]: {} objects fetched into the cache", g0, g1, n);
-    context.upstream_fetch_senders.write().await.remove(&relay_request_id);
-    context.relay_pending_requests.write().await.remove(&relay_request_id);
-    publisher.outgoing_fetch_requests.write().await.remove(&relay_request_id);
+    super::fetch_handler::forget_upstream_fetch(context, &publisher, relay_request_id).await;
   }
 }
 

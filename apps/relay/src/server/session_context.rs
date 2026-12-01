@@ -21,7 +21,9 @@ use std::{
 };
 use tokio::sync::{RwLock, mpsc};
 
+use moqtail::model::control::fetch_ok::FetchOk;
 use moqtail::model::data::fetch_object::FetchObjectPayload;
+use moqtail::model::error::RequestErrorCode;
 
 use moqtail::transport::connection::{TransportConnection, TransportKind};
 use moqtail::transport::data_stream_handler::{FetchRequest, SubscribeRequest};
@@ -71,9 +73,12 @@ pub enum PendingRequest {
 /// The receiver awaits entries in a loop and sends them downstream.
 #[allow(dead_code)]
 pub(crate) enum UpstreamFetchEvent {
+  /// The publisher's FETCH_OK; it may come before, between or after the objects (draft-18 §10.12.3).
+  Ok(FetchOk),
   Object(FetchObjectPayload),
   StreamClosed,
-  Error(String),
+  /// The publisher's REQUEST_ERROR, or INTERNAL_ERROR when its answer could not be read.
+  Error(RequestErrorCode, String),
 }
 
 pub struct RequestMaps {

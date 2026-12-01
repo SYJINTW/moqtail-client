@@ -31,6 +31,12 @@ pub struct StandaloneFetchProps {
   pub end_location: Location,
 }
 
+impl StandaloneFetchProps {
+  pub fn full_track_name(&self) -> crate::model::data::full_track_name::FullTrackName {
+    crate::model::data::full_track_name::FullTrackName { namespace: self.track_namespace.clone(), name: self.track_name.clone() }
+  }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct JoiningFetchProps {
   pub joining_request_id: u64,

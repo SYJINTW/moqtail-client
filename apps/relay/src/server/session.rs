@@ -866,24 +866,28 @@ impl Session {
             // Unwrap the header info
             let header_info = header.unwrap();
 
-            match header_info {
+            match &header_info {
               HeaderInfo::Subgroup { header } => {
                 debug!("received Subgroup header: {:?}", header);
                 track_alias = header.track_alias;
               }
               HeaderInfo::Fetch {
                 header,
-                fetch_request: _,
+                fetch_request,
               } => {
                 debug!("received Fetch header: {:?}", header);
                 is_fetch = true;
                 let fetch_request_id = header.request_id;
-                track_alias = client
-                  .outgoing_fetch_requests
-                  .read()
-                  .await
-                  .get(&fetch_request_id)
-                  .map_or(0, |r| r.track_alias);
+                // The reply of an upstream FETCH fills the track the relay asked it for: found by the name asked,
+                // and only while that is still the track of then (its id is kept with the request). A FETCH passed
+                // on to the publisher (fetch_handler) has no such track: its objects go to whoever asked, uncached.
+                let fills = client.outgoing_fetch_requests.read().await.get(&fetch_request_id).map(|r| r.track_alias);
+                if let Some(asked) = &fetch_request.standalone_fetch_props
+                  && let Some(track) = context.track_manager.get_track(&asked.full_track_name()).await
+                {
+                  let id = track.read().await.relay_track_id;
+                  current_track = (Some(id) == fills).then_some(track);
+                }
 
                 // Check if this stream is a response to a relay-initiated
                 // upstream fetch. If so, grab the sender to forward objects.
@@ -903,7 +907,7 @@ impl Session {
             let mut attempt_count = 5;
             let attempt_interval_ms = 100;
             debug!("looking for track with alias: {:?}", track_alias);
-            loop {
+            while !is_fetch {
               if attempt_count == 0 {
                 error!("track not found after multiple attempts: {:?}", track_alias);
                 return Err(anyhow::Error::msg(TerminationCode::InternalError.to_json()));
@@ -939,38 +943,42 @@ impl Session {
               break;
             }
 
-            let relay_track_id = match current_track.as_ref() {
-              Some(t) => t.read().await.relay_track_id,
+            match current_track.as_ref() {
+              Some(t) => stream_id = Some(utils::build_stream_id(t.read().await.relay_track_id, &header_info)),
+              None if is_fetch => {}
               None => {
                 error!("track not found when building stream_id: {:?}", track_alias);
                 return Err(anyhow::Error::msg(TerminationCode::InternalError.to_json()));
               }
             };
-            stream_id = Some(utils::build_stream_id(relay_track_id, &header_info));
             Some(header_info)
           } else {
             None
           };
 
-          let track = current_track.as_ref().unwrap().read().await;
-
           if is_fetch {
-            if let Ok(fetch_object) = object.clone().try_into_fetch() {
+            if let Some(track) = &current_track
+              && let Ok(fetch_object) = object.clone().try_into_fetch()
+            {
+              let track = track.read().await;
               crate::server::cache_stats::upstream(track.relay_track_id, object.payload.as_ref().map_or(0, |b| b.len()));
               track.cache.add_object(fetch_object).await;
             }
-          } else if let Err(e) = track
-            .new_subgroup_object(
-              &stream_id.clone().unwrap().clone(),
-              &object,
-              header_info.as_ref(),
-            )
-            .await
-          {
-            warn!(
-              "Failed to process object track: alias: {:?} track name: {:?} error: {:?}",
-              track_alias, &track.full_track_name, e
-            );
+          } else {
+            let track = current_track.as_ref().unwrap().read().await;
+            if let Err(e) = track
+              .new_subgroup_object(
+                &stream_id.clone().unwrap().clone(),
+                &object,
+                header_info.as_ref(),
+              )
+              .await
+            {
+              warn!(
+                "Failed to process object track: alias: {:?} track name: {:?} error: {:?}",
+                track_alias, &track.full_track_name, e
+              );
+            }
           }
 
           // Forward object to upstream fetch channel if this is a relay-initiated fetch
@@ -987,7 +995,11 @@ impl Session {
           object_count += 1;
           first_object = false; // reset the first object flag after processing the header
         }
-        (_, None) => {
+        (handler, None) => {
+          // a reply without objects (its header, then the end) still has to reach whoever asked
+          if first_object && let Some(HeaderInfo::Fetch { header, .. }) = handler.get_header_info().await {
+            upstream_sender = context.upstream_fetch_senders.read().await.get(&header.request_id).cloned();
+          }
           // error!("Failed to receive object: {:?}", e);
           info!(
             "no more objects in the stream client: {} track: {} stream_id: {:?} objects: {}",
@@ -996,11 +1008,15 @@ impl Session {
             stream_id.clone(),
             object_count
           );
-          // Tell a relay-initiated upstream fetch that its data is complete.
+          // Tell a relay-initiated upstream fetch that its data is complete, or that it was cut short.
           if let Some(ref sender) = upstream_sender {
-            let _ = sender
-              .send(super::session_context::UpstreamFetchEvent::StreamClosed)
-              .await;
+            use super::session_context::UpstreamFetchEvent;
+            let end = if handler.ended_with_fin() {
+              UpstreamFetchEvent::StreamClosed
+            } else {
+              UpstreamFetchEvent::Error(moqtail::model::error::RequestErrorCode::InternalError, "the publisher's stream ended without FIN".to_string())
+            };
+            let _ = sender.send(end).await;
           }
           // Close the stream for all subscribers
           if !is_fetch && let Some(track_lock) = &current_track {

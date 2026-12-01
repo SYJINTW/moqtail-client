@@ -15,6 +15,7 @@
 use crate::server::client::MOQTClient;
 use crate::server::session_context::{PendingRequest, SessionContext, UpstreamFetchEvent};
 use crate::server::stream_id::StreamId;
+use crate::server::track::{Track, TrackStatus};
 use crate::server::utils::build_stream_id;
 use core::result::Result::{Err, Ok};
 use moqtail::model::common::location::Location;
@@ -89,12 +90,14 @@ pub(crate) fn resolve_standalone_fetch_range(
 }
 
 /// Why a fetch's object stream is torn down early. A normal cancel closes the
-/// stream with a FIN; a failed REQUEST_UPDATE resets it.
+/// stream with a FIN; a failed REQUEST_UPDATE or a failed upstream FETCH resets it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FetchStop {
   Running,
   Cancelled,
   UpdateFailed,
+  /// the relay's own FETCH for objects it does not hold failed: refused, cut short or unanswered (draft-18 §10.12.3)
+  UpstreamFailed,
 }
 
 pub async fn handle(
@@ -225,11 +228,7 @@ pub async fn handle(
           let props = fetch.standalone_fetch_props.clone().unwrap();
 
           // let's see whether the track is in the cache
-          let full_track_name = moqtail::model::data::full_track_name::FullTrackName {
-            namespace: props.track_namespace.clone(),
-            name: props.track_name.clone(),
-          };
-          let track = context.track_manager.get_track(&full_track_name).await;
+          let track = context.track_manager.get_track(&props.full_track_name()).await;
 
           if let Some(track) = track {
             (
@@ -251,27 +250,60 @@ pub async fn handle(
         return Ok(());
       }
 
-      // TODO: send fetch message to the publisher
-      if track.is_none() {
-        // TODO: send fetch message to the possible publishers
-        // for now just return REQUEST_ERROR
-        send_request_error(
-          client.clone(),
-          request_id,
-          RequestErrorCode::DoesNotExist,
-          ReasonPhrase::try_new(String::from("Track does not exist")).unwrap(),
-        )
-        .await;
-        return Ok(());
-      }
+      // What the relay answers itself and what it passes on. A Standalone FETCH whose range the relay holds no object
+      // of (no state for the track, or nothing published at or after Start) is DOES_NOT_EXIST or INVALID_RANGE only
+      // without a publisher of the track or of its namespace; with one it is passed on, as a SUBSCRIBE would be
+      // (draft-18 §9.5, §10.12.3). A FETCH passed on runs the delivery loop over a track that lives for this FETCH
+      // alone and is not registered: its empty cache sends the loop upstream once, for exactly the request; nothing
+      // is kept (a later SUBSCRIBE still finds no track and is forwarded); and the requester's answer is the
+      // publisher's (its FETCH_OK with the track's real end, or its error), sent when it comes.
+      let (track, start_location, end_location, passed_on) = match (&fetch.standalone_fetch_props, track) {
+        // a Joining FETCH resolved its range above
+        (None, Some(track)) => (track, start_location.unwrap(), end_location.unwrap(), false),
+        (Some(asked), track) => {
+          let largest = match &track {
+            Some(t) => t.read().await.largest_object().await,
+            None => None,
+          };
+          let (start, end) = (asked.start_location.clone(), asked.end_location.clone());
+          match (resolve_standalone_fetch_range(start.clone(), end.clone(), largest.clone()), track) {
+            (Ok(clamped), Some(track)) => (track, start, clamped, false),
+            (Err(FetchRangeError::ProtocolViolation), _) => {
+              warn!(
+                "FETCH request {}: End {:?} precedes Start {:?}; closing session (PROTOCOL_VIOLATION)",
+                request_id, end, start
+              );
+              return Err(TerminationCode::ProtocolViolation);
+            }
+            _ if has_publisher(&context, &asked.full_track_name()).await => {
+              let passing = Track::new(
+                context.track_manager.generate_relay_track_id(),
+                asked.full_track_name(),
+                context.server_config,
+                TrackStatus::Confirmed { subscribe_parameters: vec![] },
+              );
+              (Arc::new(tokio::sync::RwLock::new(passing)), start, end, true)
+            }
+            (_, track) => {
+              let (code, why) = match track {
+                Some(_) => (RequestErrorCode::InvalidRange, "Invalid range"),
+                None => (RequestErrorCode::DoesNotExist, "Track does not exist"),
+              };
+              warn!("FETCH request {}: {:?} (start {:?}, end {:?}, largest {:?})", request_id, code, start, end, largest);
+              send_request_error(client.clone(), request_id, code, ReasonPhrase::try_new(String::from(why)).unwrap()).await;
+              return Ok(());
+            }
+          }
+        }
+        (None, None) => {
+          let why = ReasonPhrase::try_new(String::from("Track does not exist")).unwrap();
+          send_request_error(client.clone(), request_id, RequestErrorCode::DoesNotExist, why).await;
+          return Ok(());
+        }
+      };
 
-      info!(
-        "handle_fetch_messages | Fetching objects from {:?} to {:?}",
-        start_location.clone().unwrap(),
-        end_location.clone().unwrap()
-      );
+      info!("handle_fetch_messages | Fetching objects from {:?} to {:?}", start_location, end_location);
 
-      let track = track.unwrap();
       {
         let track_read = track.read().await;
 
@@ -284,51 +316,9 @@ pub async fn handle(
         }
       }
 
-      // Standalone FETCH: validate the requested range and clamp the FETCH_OK
-      // End Location to published data. Joining fetches
-      // resolve their own range above.
-      let end_location = if fetch.joining_fetch_props.is_none() {
-        let largest = track.read().await.largest_object().await;
-        let start = start_location.clone().unwrap();
-        let requested_end = end_location.clone().unwrap();
-        match resolve_standalone_fetch_range(start.clone(), requested_end.clone(), largest.clone())
-        {
-          Ok(clamped) => Some(clamped),
-          Err(FetchRangeError::ProtocolViolation) => {
-            warn!(
-              "FETCH request {}: End {:?} precedes Start {:?}; closing session (PROTOCOL_VIOLATION)",
-              request_id, requested_end, start
-            );
-            return Err(TerminationCode::ProtocolViolation);
-          }
-          Err(FetchRangeError::InvalidRange) => {
-            // Only authoritative when there is no upstream publisher that could
-            // still serve the range; otherwise fall through to upstream fetch.
-            if has_upstream_publisher(&context, &track).await {
-              end_location
-            } else {
-              warn!(
-                "FETCH request {}: INVALID_RANGE (start {:?}, end {:?}, largest {:?})",
-                request_id, start, requested_end, largest
-              );
-              send_request_error(
-                client.clone(),
-                request_id,
-                RequestErrorCode::InvalidRange,
-                ReasonPhrase::try_new(String::from("Invalid range")).unwrap(),
-              )
-              .await;
-              return Ok(());
-            }
-          }
-        }
-      } else {
-        end_location
-      };
-
       // Send FetchOk on the request stream before delivering objects.
-      {
-        let fetch_ok = FetchOk::new(false, end_location.clone().unwrap(), vec![], vec![]);
+      if !passed_on {
+        let fetch_ok = FetchOk::new(false, end_location.clone(), vec![], vec![]);
         stream_handler
           .send(&ControlMessage::FetchOk(Box::new(fetch_ok)))
           .await?;
@@ -343,8 +333,6 @@ pub async fn handle(
 
       tokio::spawn(async move {
         let track_read = track.read().await;
-        let start_location = start_location.unwrap();
-        let end_location = end_location.unwrap();
 
         let fetch_header = FetchHeader::new(request_id);
         let header_info = HeaderInfo::Fetch {
@@ -372,12 +360,14 @@ pub async fn handle(
         let mut upstream_gap_count: u64 = 0;
         let mut send_stream = None;
         let mut stop_reason = FetchStop::Running;
+        // the requester's answer: FETCH_OK (sent above unless the FETCH is passed on) or REQUEST_ERROR
+        let (mut fetch_ok_sent, mut refused) = (!passed_on, false);
         let mut fetch_prev_ctx: Option<moqtail::model::data::fetch_object::FetchObjectContext> =
           None;
         let group_order = fetch.group_order();
         let mut group_id = start_location.group;
 
-        while group_id <= end_location.group {
+        while group_id <= end_location.group && stop_reason == FetchStop::Running {
           let reason = *cancel_rx.borrow();
           if reason != FetchStop::Running {
             info!(
@@ -396,23 +386,16 @@ pub async fn handle(
             // === CACHE HIT ===
             let objects = group_objects.read().await;
             for object in objects.iter() {
-              if group_id == start_location.group && object.object_id < start_location.object {
+              if !in_fetch_range(&Location::new(group_id, object.object_id), &start_location, &end_location) {
                 continue;
-              }
-              if group_id == end_location.group && object.object_id >= end_location.object {
-                break;
               }
 
               if object_count == 0 {
                 send_stream = match stream_fn(client.clone(), &stream_id).await {
                   Some(ss) => Some(ss),
                   None => {
-                    client
-                      .fetch_cancel_senders
-                      .write()
-                      .await
-                      .remove(&request_id);
-                    return Err(TerminationCode::InternalError);
+                    stop_reason = FetchStop::Cancelled; // no stream toward the requester: as if it had left
+                    break;
                   }
                 };
               }
@@ -437,12 +420,8 @@ pub async fn handle(
                   "handle_fetch_messages | Error writing object to stream: {:?}",
                   e
                 );
-                client
-                  .fetch_cancel_senders
-                  .write()
-                  .await
-                  .remove(&request_id);
-                return Err(TerminationCode::InternalError);
+                stop_reason = FetchStop::Cancelled; // the requester's stream is gone: as if it had left
+                break;
               }
 
               if context.server_config.enable_object_logging {
@@ -472,7 +451,8 @@ pub async fn handle(
             // === CACHE MISS ===
             // Scan ahead to find contiguous gap [gap_start .. gap_end]
             let gap_start: u64 = group_id;
-            let mut gap_end = group_id;
+            // a FETCH passed on has nothing cached: one gap, the whole request (its End may be any group number)
+            let mut gap_end = if passed_on { end_location.group } else { group_id };
             while gap_end < end_location.group
               && track_read.cache.get_group(gap_end + 1).await.is_none()
             {
@@ -490,7 +470,10 @@ pub async fn handle(
                 "handle_fetch_delivery | Reached max upstream fetch gap limit ({}), skipping gap at group {}",
                 max_upstream_fetch_gaps, gap_start
               );
-              group_id = gap_end + 1;
+              match gap_end.checked_add(1) {
+                Some(next) => group_id = next,
+                None => break,
+              }
               continue;
             }
             upstream_gap_count += 1;
@@ -501,28 +484,41 @@ pub async fn handle(
               &context,
               &track_read,
               &fetch.parameters,
-              gap_start,
-              gap_end,
+              // A track with state caches what comes back and takes a group in its cache as complete: whole groups.
+              // One without state keeps nothing: exactly the request.
+              if passed_on { start_location.clone() } else { Location::new(gap_start, 0) },
+              if passed_on { end_location.clone() } else { Location::new(gap_end, 0) },
             )
             .await;
 
             if let Some((relay_request_id, upstream_publisher, mut rx)) = upstream_rx {
               let timeout = context.server_config.upstream_fetch_timeout;
+              let mut closed = false; // the publisher's object stream ended
               loop {
                 tokio::select! {
                   result = tokio::time::timeout(timeout, rx.recv()) => {
                     match result {
+                      Ok(Some(UpstreamFetchEvent::Ok(ok))) => {
+                        if !fetch_ok_sent {
+                          let ok = FetchOk::new(ok.end_of_track, ok.end_location, vec![], ok.track_properties);
+                          client.send_response(request_id, ControlMessage::FetchOk(Box::new(ok))).await;
+                          fetch_ok_sent = true;
+                        }
+                        if closed {
+                          break;
+                        }
+                      }
                       Ok(Some(UpstreamFetchEvent::Object(object))) => {
+                        // the requester gets its range only: whole groups were asked for the cache
+                        if !in_fetch_range(&Location::new(object.group_id, object.object_id), &start_location, &end_location) {
+                          continue;
+                        }
                         if object_count == 0 {
                           send_stream = match stream_fn(client.clone(), &stream_id).await {
                             Some(ss) => Some(ss),
                             None => {
-                              client
-                                .fetch_cancel_senders
-                                .write()
-                                .await
-                                .remove(&request_id);
-                              return Err(TerminationCode::InternalError);
+                              stop_reason = FetchStop::Cancelled; // no stream toward the requester: as if it had left
+                              break;
                             }
                           };
                         }
@@ -546,12 +542,8 @@ pub async fn handle(
                             "handle_fetch_messages | Error writing upstream object to stream: {:?}",
                             e
                           );
-                          client
-                            .fetch_cancel_senders
-                            .write()
-                            .await
-                            .remove(&request_id);
-                          return Err(TerminationCode::InternalError);
+                          stop_reason = FetchStop::Cancelled; // the requester's stream is gone: as if it had left
+                          break;
                         }
 
                         if context.server_config.enable_object_logging {
@@ -577,13 +569,22 @@ pub async fn handle(
                         object_count += 1;
                       }
                       Ok(Some(UpstreamFetchEvent::StreamClosed)) => {
-                        break;
+                        closed = true;
+                        if fetch_ok_sent {
+                          break;
+                        }
                       }
-                      Ok(Some(UpstreamFetchEvent::Error(e))) => {
+                      Ok(Some(UpstreamFetchEvent::Error(code, e))) => {
                         warn!(
-                          "handle_fetch_messages | Upstream fetch error for gap [{}, {}]: {}",
-                          gap_start, gap_end, e
+                          "handle_fetch_messages | Upstream fetch error for gap [{}, {}]: {:?} {}",
+                          gap_start, gap_end, code, e
                         );
+                        if !fetch_ok_sent {
+                          let why = ReasonPhrase::try_new(e).unwrap_or_else(|_| ReasonPhrase::try_new(String::new()).unwrap());
+                          send_request_error(client.clone(), request_id, code, why).await;
+                          refused = true;
+                        }
+                        stop_reason = FetchStop::UpstreamFailed;
                         break;
                       }
                       Ok(None) => {
@@ -594,6 +595,7 @@ pub async fn handle(
                           "handle_fetch_messages | Upstream fetch timed out for gap [{}, {}]",
                           gap_start, gap_end
                         );
+                        stop_reason = FetchStop::UpstreamFailed;
                         break;
                       }
                     }
@@ -610,33 +612,37 @@ pub async fn handle(
                 }
               }
 
-              // Clean up upstream fetch state
-              context
-                .upstream_fetch_senders
-                .write()
-                .await
-                .remove(&relay_request_id);
-              context
-                .relay_pending_requests
-                .write()
-                .await
-                .remove(&relay_request_id);
-              upstream_publisher
-                .outgoing_fetch_requests
-                .write()
-                .await
-                .remove(&relay_request_id);
+              forget_upstream_fetch(&context, &upstream_publisher, relay_request_id).await;
             }
 
-            group_id = gap_end + 1;
+            match gap_end.checked_add(1) {
+              Some(next) => group_id = next,
+              None => break,
+            }
           }
         }
 
+        // A FETCH passed on that got no answer: the publisher did not answer in time (TIMEOUT), or left before it was
+        // asked (DOES_NOT_EXIST). Not after the requester's own cancel or failed update.
+        if !fetch_ok_sent && !refused && matches!(stop_reason, FetchStop::Running | FetchStop::UpstreamFailed) {
+          let (code, why) = match stop_reason {
+            FetchStop::UpstreamFailed => (RequestErrorCode::Timeout, "no answer from the publisher"),
+            _ => (RequestErrorCode::DoesNotExist, "no publisher of the track"),
+          };
+          send_request_error(client.clone(), request_id, code, ReasonPhrase::try_new(String::from(why)).unwrap()).await;
+          refused = true;
+          stop_reason = FetchStop::UpstreamFailed;
+        }
+
         if stop_reason != FetchStop::Running {
+          // A requester that holds a FETCH_OK waits for the stream: after a failed upstream FETCH it gets one, reset.
+          if stop_reason == FetchStop::UpstreamFailed && send_stream.is_none() && !refused {
+            send_stream = stream_fn(client.clone(), &stream_id).await;
+          }
           if let Some(the_stream) = send_stream {
             let mut stream = the_stream.lock().await;
             let result = match stop_reason {
-              FetchStop::UpdateFailed => stream.reset(StreamResetCode::Cancelled.to_u64()),
+              FetchStop::UpdateFailed | FetchStop::UpstreamFailed => stream.reset(StreamResetCode::Cancelled.to_u64()),
               _ => stream.finish().await,
             };
             if let Err(e) = result {
@@ -700,7 +706,6 @@ pub async fn handle(
           .write()
           .await
           .remove(&request_id);
-        Ok(())
       });
 
       Ok(())
@@ -750,17 +755,31 @@ pub(crate) async fn cancel_fetch(client: Arc<MOQTClient>, request_id: u64) {
   }
 }
 
-/// Send an upstream Fetch to the publisher for a cache gap [gap_start, gap_end].
+/// Whether an object is in a FETCH's range: from Start to End, where End's object is the last one plus 1, or 0 for
+/// the whole End group (draft-18 §10.12.2).
+fn in_fetch_range(at: &Location, start: &Location, end: &Location) -> bool {
+  at >= start && (at.group < end.group || (at.group == end.group && (end.object == 0 || at.object < end.object)))
+}
+
+/// Drops the relay's state of an upstream FETCH that ended or could not be sent.
+pub(crate) async fn forget_upstream_fetch(context: &SessionContext, publisher: &MOQTClient, relay_request_id: u64) {
+  context.upstream_fetch_senders.write().await.remove(&relay_request_id);
+  context.relay_pending_requests.write().await.remove(&relay_request_id);
+  publisher.outgoing_fetch_requests.write().await.remove(&relay_request_id);
+}
+
+/// Send an upstream Fetch to the publisher for the range [start_location, end_location) of a track (Standalone FETCH
+/// locations: an end object of 0 means the whole end group).
 /// Returns the relay request ID, the publisher client, and an mpsc::Receiver through which
 /// upstream objects will be forwarded.
 /// Also used by a late SUBSCRIBE whose cached range has gaps (subscribe_handler::refill_cache_gaps).
 pub(crate) async fn send_upstream_fetch_for_range(
   client: &Arc<MOQTClient>,
   context: &Arc<SessionContext>,
-  track_read: &crate::server::track::Track,
+  track_read: &Track,
   parameters: &[moqtail::model::parameter::message_parameter::MessageParameter],
-  gap_start: u64,
-  gap_end: u64,
+  start_location: Location,
+  end_location: Location,
 ) -> Option<(u64, Arc<MOQTClient>, mpsc::Receiver<UpstreamFetchEvent>)> {
   let publisher = {
     let m = context.client_manager.read().await;
@@ -794,8 +813,8 @@ pub(crate) async fn send_upstream_fetch_for_range(
   let standalone_props = moqtail::model::control::fetch::StandaloneFetchProps {
     track_namespace: track_read.full_track_name.namespace.clone(),
     track_name: track_read.full_track_name.name.clone(),
-    start_location: Location::new(gap_start, 0),
-    end_location: Location::new(gap_end, 0),
+    start_location,
+    end_location,
   };
   let upstream_fetch = Fetch::new_standalone(
     relay_request_id,
@@ -804,31 +823,14 @@ pub(crate) async fn send_upstream_fetch_for_range(
   );
 
   let (upstream_tx, upstream_rx) = mpsc::channel(UPSTREAM_FETCH_CHANNEL_CAPACITY);
-  let error_tx = upstream_tx.clone();
+  let reply_tx = upstream_tx.clone();
 
   {
-    // Use the publisher's track alias so handle_uni_stream can resolve the track on the response.
-    let publisher_alias = match track_read
-      .publisher_aliases
-      .read()
-      .await
-      .get(&publisher.connection_id)
-      .copied()
-    {
-      Some(alias) => alias,
-      None => {
-        warn!(
-          "send_upstream_fetch_for_range | No publisher alias found for connection {}",
-          publisher.connection_id
-        );
-        return None;
-      }
-    };
     let req = FetchRequest {
       original_request_id: relay_request_id,
       requested_by: client.connection_id,
       fetch_request: upstream_fetch.clone(),
-      track_alias: publisher_alias,
+      track_alias: track_read.relay_track_id, // the track the reply fills, if it is still registered then (session.rs)
     };
     publisher
       .outgoing_fetch_requests
@@ -853,6 +855,7 @@ pub(crate) async fn send_upstream_fetch_for_range(
     Ok(streams) => streams,
     Err(e) => {
       error!("send_upstream_fetch_for_range | Failed to open upstream fetch stream: {:?}", e);
+      forget_upstream_fetch(context, &publisher, relay_request_id).await;
       return None;
     }
   };
@@ -862,6 +865,7 @@ pub(crate) async fn send_upstream_fetch_for_range(
     .await
   {
     error!("send_upstream_fetch_for_range | Failed to send upstream FETCH: {:?}", e);
+    forget_upstream_fetch(context, &publisher, relay_request_id).await;
     return None;
   }
   // Objects arrive on a uni stream (routed via upstream_fetch_senders); this
@@ -869,25 +873,22 @@ pub(crate) async fn send_upstream_fetch_for_range(
   // publisher closes it.
   tokio::spawn(async move {
     match upstream.next_message().await {
-      Ok(ControlMessage::FetchOk(_)) => {
+      Ok(ControlMessage::FetchOk(ok)) => {
         info!("send_upstream_fetch_for_range | Upstream FETCH_OK for request {}", relay_request_id);
+        let _ = reply_tx.send(UpstreamFetchEvent::Ok(*ok)).await;
         while upstream.next_message().await.is_ok() {}
       }
       Ok(ControlMessage::RequestError(m)) => {
-        let _ = error_tx
-          .send(UpstreamFetchEvent::Error(format!(
-            "{:?}: {}",
-            m.error_code,
-            m.reason_phrase.as_str()
-          )))
+        let _ = reply_tx
+          .send(UpstreamFetchEvent::Error(m.error_code, m.reason_phrase.as_str().to_string()))
           .await;
       }
       Ok(other) => {
         warn!("send_upstream_fetch_for_range | Unexpected upstream response {:?}", other.get_type());
       }
       Err(e) => {
-        let _ = error_tx
-          .send(UpstreamFetchEvent::Error(format!("{:?}", e)))
+        let _ = reply_tx
+          .send(UpstreamFetchEvent::Error(RequestErrorCode::InternalError, format!("{:?}", e)))
           .await;
       }
     }
@@ -899,13 +900,9 @@ pub(crate) async fn send_upstream_fetch_for_range(
 /// Whether a connected publisher could still serve Objects for this track, as
 /// its origin or via an announced namespace. Used to decide whether an empty
 /// local range is authoritative (INVALID_RANGE) or should be fetched upstream.
-async fn has_upstream_publisher(
-  context: &Arc<SessionContext>,
-  track: &Arc<tokio::sync::RwLock<crate::server::track::Track>>,
-) -> bool {
-  let full_track_name = track.read().await.full_track_name.clone();
+async fn has_publisher(context: &Arc<SessionContext>, full_track_name: &moqtail::model::data::full_track_name::FullTrackName) -> bool {
   let m = context.client_manager.read().await;
-  m.get_publisher_by_full_track_name(&full_track_name)
+  m.get_publisher_by_full_track_name(full_track_name)
     .await
     .is_some()
     || m
@@ -942,7 +939,19 @@ async fn send_request_error(
 
 #[cfg(test)]
 mod tests {
-  use super::{FetchRangeError, resolve_standalone_fetch_range};
+  use super::{FetchRangeError, in_fetch_range, resolve_standalone_fetch_range};
+
+  #[test]
+  fn an_end_object_of_zero_is_the_whole_end_group() {
+    let at = |g, o| Location::new(g, o);
+    let inside = |g, o, s: (u64, u64), e: (u64, u64)| in_fetch_range(&at(g, o), &at(s.0, s.1), &at(e.0, e.1));
+    // objects 10..19 of group 0
+    assert_eq!([9, 10, 19, 20].map(|o| inside(0, o, (0, 10), (0, 20))), [false, true, true, false]);
+    // from object 90 to the end of group 0; the next group is outside
+    assert_eq!([(0, 89), (0, 90), (0, 5000), (1, 0)].map(|(g, o)| inside(g, o, (0, 90), (0, 0))), [false, true, true, false]);
+    // groups 1 to 3 whole: the End group counts in full, the one after it does not
+    assert_eq!([(0, 7), (1, 0), (2, 9), (3, 0), (3, 9), (4, 0)].map(|(g, o)| inside(g, o, (1, 0), (3, 0))), [false, true, true, true, true, false]);
+  }
   use moqtail::model::common::location::Location;
 
   fn loc(group: u64, object: u64) -> Location {
