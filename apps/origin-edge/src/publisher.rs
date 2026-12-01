@@ -123,7 +123,7 @@ pub async fn run_namespace(moq: MoqConnection, config: PublishNamespaceConfig) -
     // stream. Accept those streams and answer SUBSCRIBE on the same stream.
     let track_alias_counter = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let send_policy: Arc<dyn SendPolicy> = Arc::from(send_policy::from_kind(config.send_policy, config.publisher_priority));
-    let send_gate = send_policy::SendGate::new(4); // 4 concurrent track sends when a policy sets priorities
+    let send_gate = send_policy::SendGate::new(4); // 4 track sends at once: of requested tracks when a policy sets priorities, of pushed tracks (--publish-tracks) always
 
     // the relay may FETCH while the tracks are pushed, so the push runs beside the request loop below
     let mut publishing = config.publish_tracks.then(|| tokio::spawn(publish_tracks(connection.clone(), ns.clone(), dataset_dir, config.log_dir.clone(), track_alias_counter.clone(), send_policy.clone(), send_gate.clone())));
@@ -374,7 +374,13 @@ async fn publish_tracks(
         _ => true,
       };
       anyhow::ensure!(ok.parameters.iter().all(wants_all), "PUBLISH {name}: want REQUEST_OK for the whole track with Forward State 1, got {ok:?}");
-      let (stream, objects) = send_tile(&conn, dataset_dir, &name, alias, &send_policy.plan(&name, None), &gate).await?;
+      // A push has no requester to wait for, so it always takes a slot of the send gate, also under a policy that sets
+      // no priorities (send_tile takes none then): 3,390 tracks read and sent at once held the machine at load 100.
+      let plan = send_policy.plan(&name, None);
+      let (stream, objects) = {
+        let _slot = if plan.stream_priority.is_none() { Some(gate.acquire(0).await) } else { None };
+        send_tile(&conn, dataset_dir, &name, alias, &plan, &gate).await?
+      };
       anyhow::ensure!(objects > 0, "track {name} has no objects");
       stream.lock().await.finish_acked().await.map_err(|e| anyhow::anyhow!("track {name}: {e:?}"))?;
       let (acked, last) = (std::time::Instant::now(), Some(Location::new(0, objects - 1)));
