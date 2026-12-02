@@ -5,6 +5,8 @@
 //! `<dataset>/tile_model_online.json` from `data/export_tile_model.py` (LightGBM text dump, tile boxes and counts,
 //! per-tile statistics). Features: v_k (edge/visibility.py tiles_in_view), cos_cam_tile, f_lNs, f_ld, f_s0-2, f_lWs,
 //! f_lWN + per-tile statistics; q̂ = exp(model) on tiles in view with tile weight > 0, else 0 (`quality` with `view_test` false: on every tile with weight > 0).
+//! A spec with `view_test` false (a model fitted on every tile, optionally with the `MARGINS` inputs): no box test anywhere, the request
+//! plan and the buffer's score are q̂ on every tile with weight > 0.
 //! Tile weight = catalog `weight_key` of the track taken (the order nearest to the tile -> camera direction).
 //! float32 where the Python side computes in float32.
 
@@ -131,6 +133,14 @@ struct Spec {
   /// or tile_model_online_extent.json, then says it)
   #[serde(default)]
   visibility_box: Option<String>,
+  /// false: the model was fitted on every tile with weight > 0 and takes no box test (data/train_tile_model.py
+  /// --view-test-variants): the request plan and the buffer's score are its q̂ on every such tile. Absent: true.
+  #[serde(default = "yes")]
+  view_test: bool,
+}
+
+fn yes() -> bool {
+  true
 }
 
 /// The trace as the Python side reads it (float64). The browser has no trace: `camera_angle_x` only, no frames (`plan_at`).
@@ -249,6 +259,23 @@ pub fn box_in_view(corners: &[[f32; 3]; 8], tx: f32, ty: f32) -> bool {
     }
   }
   !all.iter().any(|&o| o)
+}
+
+/// Model inputs of a model fitted without the box test (edge/visibility.py view_margins): per side of the view (right, left,
+/// bottom, top, front) the largest angle, over the box's 8 corners in camera space, between the direction to the corner and that
+/// side's plane, in degrees, positive inside. All five positive is `box_in_view` (but for its near distance).
+pub const MARGINS: [&str; 5] = ["m_right", "m_left", "m_bottom", "m_top", "m_front"];
+
+pub fn view_margins(corners: &[[f32; 3]; 8], half_fov_x: f64, half_fov_y: f64) -> [f32; 5] {
+  let (sx, cx, sy, cy) = (half_fov_x.sin() as f32, half_fov_x.cos() as f32, half_fov_y.sin() as f32, half_fov_y.cos() as f32);
+  let mut m = [f32::NEG_INFINITY; 5];
+  for &[x, y, z] in corners {
+    let r = (x * x + y * y + z * z).sqrt().max(1e-12);
+    for (s, v) in [z * sx - x * cx, z * sx + x * cx, z * sy - y * cy, z * sy + y * cy, z].into_iter().enumerate() {
+      m[s] = m[s].max(v / r);
+    }
+  }
+  m.map(|v| v.clamp(-1.0, 1.0).asin().to_degrees())
 }
 
 /// The tiles' centres, from their boxes.
@@ -375,7 +402,7 @@ impl TileModel {
     }
     for c in &spec.cols {
       let per_pose =
-        matches!(c.as_str(), "v_k" | "cos_cam_tile" | "f_lNs" | "f_ld" | "f_s0" | "f_s1" | "f_s2" | "f_lWs" | "f_lWN");
+        matches!(c.as_str(), "v_k" | "cos_cam_tile" | "f_lNs" | "f_ld" | "f_s0" | "f_s1" | "f_s2" | "f_lWs" | "f_lWN") || MARGINS.contains(&c.as_str());
       if !per_pose && !stat.contains_key(c) {
         bail!("tile model input {c}: neither computed nor in the spec's static columns");
       }
@@ -393,8 +420,10 @@ impl TileModel {
   }
 
   /// q̂ per tile over the poses, their mean or their largest as `score` says (the buffer's valuation of a tile). `view_test` false:
-  /// q̂ of every tile with weight > 0, as the model predicts it at that pose, not 0 outside the view (`q_client`).
+  /// q̂ of every tile with weight > 0, as the model predicts it at that pose, not 0 outside the view (`q_client`); a model fitted
+  /// without the box test never takes it.
   pub fn quality(&self, poses: &[predictors::viewport::C2w], score: QualityScore, view_test: bool) -> Vec<f64> {
+    let view_test = view_test && self.spec.view_test;
     let per_pose: Vec<Vec<f64>> = poses.iter().map(|p| self.plan_with(&p.map(|r| r.map(|v| v as f64)), view_test).q).collect();
     over_poses(&per_pose, self.n_tiles(), score.is_mean())
   }
@@ -406,7 +435,7 @@ impl TileModel {
 
   /// The tile plan at camera-to-world pose `fr` (trace row order).
   pub fn plan_at(&self, fr: &[[f64; 4]; 4]) -> Plan {
-    self.plan_with(fr, true)
+    self.plan_with(fr, self.spec.view_test)
   }
 
   fn plan_with(&self, fr: &[[f64; 4]; 4], view_test: bool) -> Plan {
@@ -477,8 +506,9 @@ impl TileModel {
     let s_mean: Vec<f64> = (0..3).map(|j| mean(&|k| s[j][k])).collect();
     let wn = |k: usize| (w[k] / n[k].max(1.0)).ln();
     let wn_mean = mean(&wn);
+    let margins = self.spec.cols.iter().any(|c| MARGINS.contains(&c.as_str()));
     for &k in &m {
-      let f: HashMap<&str, f32> = [
+      let mut f: HashMap<&str, f32> = [
         ("v_k", 1.0f32),
         ("cos_cam_tile", cos[k] as f32),
         ("f_lNs", (n[k].max(1.0) / n_sum).ln() as f32),
@@ -491,6 +521,9 @@ impl TileModel {
       ]
       .into_iter()
       .collect();
+      if margins {
+        f.extend(MARGINS.into_iter().zip(view_margins(&box_corners(self.mn[k], self.mx[k]).map(|c| cam.view(c)), 0.5 * cam.fov_x, 0.5 * cam.fov_y)));
+      }
       q[k] = self.predict(&f, k).exp();
     }
     q
@@ -634,7 +667,7 @@ fn round_half_even(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-  use super::{Gbdt, QualityScore, TileModel, VisibilityDistance, round_half_even};
+  use super::{Gbdt, QualityScore, TileModel, VisibilityDistance, box_corners, box_in_view, round_half_even, view_margins};
   use std::io::Write;
 
   /// Dump every trace frame's plan in the q_hat.csv format, to compare with the Python q̂:
@@ -740,6 +773,43 @@ mod tests {
       trace: super::Trace { camera_angle_x: 1.0, frames: vec![super::TraceFrame { transform_matrix: identity }] },
       centroid: vec![[0.0; 3]; 2], track_weight: vec![1.0, 1.0], n_layers: 1, axes: vec![],
     }
+  }
+
+  #[test]
+  fn model_fitted_without_the_view_test_plans_and_scores_tiles_out_of_view() {
+    let mut m = two_tile_model();
+    m.spec.view_test = false;
+    let pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let plan = m.plan_at(&m.trace.frames[0].transform_matrix);
+    assert!(plan.q[1] > plan.q[0] && plan.q[0] > 0.0, "{:?}", plan.q); // the near tile behind the camera is requested first
+    assert!(plan.prio[1] < plan.prio[0]);
+    assert_eq!(m.quality(&[pose], QualityScore::Max, true), plan.q); // the buffer's flag cannot bring the test back
+  }
+
+  #[test]
+  fn view_margins_are_all_positive_exactly_when_the_box_test_passes() {
+    let (hx, hy) = (0.4f64, 0.3f64);
+    let (tx, ty) = (hx.tan() as f32, hy.tan() as f32);
+    let (mut inside, mut outside) = (0, 0);
+    for i in 0..6000u32 {
+      let u = |k: u32| ((i.wrapping_mul(2654435761).wrapping_add(k.wrapping_mul(40503)) >> 8) % 2001) as f32 / 100.0 - 10.0; // -10..10
+      let (c, h) = ([u(1), u(2), u(3)], [u(4).abs() / 4.0 + 0.05, u(5).abs() / 4.0 + 0.05, u(6).abs() / 4.0 + 0.05]);
+      let corners = box_corners([c[0] - h[0], c[1] - h[1], c[2] - h[2]], [c[0] + h[0], c[1] + h[1], c[2] + h[2]]);
+      if corners.iter().any(|p| p[2] > 0.0 && p[2] < 0.02) {
+        continue; // the box test's near distance (0.01) has no margin
+      }
+      let m = view_margins(&corners, hx, hy);
+      if m.iter().any(|v| v.abs() < 1e-3) {
+        continue; // on a side's plane within rounding
+      }
+      let seen = box_in_view(&corners, tx, ty);
+      assert_eq!(m.iter().all(|&v| v > 0.0), seen, "{corners:?} {m:?}");
+      if seen { inside += 1 } else { outside += 1 }
+    }
+    assert!(inside > 300 && outside > 300, "{inside} {outside}");
+    // a long box across the view, every corner outside it: in view, all margins positive
+    let stick = box_corners([-50.0, -0.5, 5.0], [50.0, 0.5, 6.0]);
+    assert!(view_margins(&stick, 0.785, 0.785).iter().all(|&v| v > 0.0));
   }
 
   #[test]
