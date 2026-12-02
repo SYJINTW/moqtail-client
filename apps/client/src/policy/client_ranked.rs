@@ -60,6 +60,7 @@ pub struct ClientRankedConfig {
   pub height: u32,
   pub trace: Option<String>,
   pub visibility_box: VisBox,
+  pub tile_model_variant: Option<String>,
 }
 
 /// Per-frame tile priorities and the layer (one order of the tile) to take (`data/make_tile_orders.py`).
@@ -142,9 +143,10 @@ pub fn ensure_same_tile_boxes(delivery: &serde_json::Value, quality: &serde_json
 
 /// The tile quality model's spec and catalog files: in `dir`, else the delivery catalog and the spec beside it.
 /// With `--visibility-box extent` the spec of the model trained on the extent boxes (`tile_model_online_extent.json`, GS-MOQT
-/// data/export_tile_model.py --visibility-box extent): its v_k input was computed on those boxes.
-pub fn tile_quality_files(dir: Option<&str>, catalog: &str, vb: VisBox) -> (String, String) {
-  let spec = if vb == VisBox::Extent { "tile_model_online_extent.json" } else { "tile_model_online.json" };
+/// data/export_tile_model.py --visibility-box extent): its v_k input was computed on those boxes. `variant`: the spec of a
+/// candidate model exported under that name (`--tile-model-variant`), none = the scene's own.
+pub fn tile_quality_files(dir: Option<&str>, catalog: &str, vb: VisBox, variant: Option<&str>) -> (String, String) {
+  let spec = &format!("tile_model_online{}{}.json", if vb == VisBox::Extent { "_extent" } else { "" }, variant.map(|v| format!("_{v}")).unwrap_or_default());
   match dir {
     Some(d) => {
       let d = std::path::Path::new(d);
@@ -192,7 +194,7 @@ impl ClientRanked {
     let size = cat.sizes();
     let whole = if cfg.delivery == Delivery::Whole { Some(WholeTile::new(cat_json, (cfg.width, cfg.height), cfg.visibility_box)?) } else { None };
     let trace_for = |flag: &str| cfg.trace.as_deref().ok_or_else(|| anyhow::anyhow!("{flag} needs MOQ_TRACE_PATH"));
-    let (spec, _) = tile_quality_files(None, &cfg.catalog, cfg.visibility_box);
+    let (spec, _) = tile_quality_files(None, &cfg.catalog, cfg.visibility_box, cfg.tile_model_variant.as_deref());
     let online = match cfg.tile_model {
       TileModelSource::Online => Some(Arc::new(TileModel::load(&spec, cat_json, trace_for("--tile-model online")?, cfg.visibility_box)?)),
       _ => None,
@@ -200,7 +202,7 @@ impl ClientRanked {
     let quality = match cfg.buffer_policy {
       p if p.uses_quality() => match cfg.tile_quality_dir.as_deref().filter(|d| !same_folder(d, &cfg.catalog)) {
         Some(d) => {
-          let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog, cfg.visibility_box);
+          let (spec, catalog) = tile_quality_files(Some(d), &cfg.catalog, cfg.visibility_box, cfg.tile_model_variant.as_deref());
           let catalog = crate::client_core::read_json(&catalog)?;
           let model = TileModel::load(&spec, &catalog, trace_for("--buffer-policy quality")?, cfg.visibility_box)?;
           anyhow::ensure!(model.n_tiles() == cat.groups.len(), "--tile-quality-dir has {} tiles, --catalog {}", model.n_tiles(), cat.groups.len());
@@ -298,7 +300,7 @@ impl DeliveryPolicy for ClientRanked {
       anyhow::bail!("--predict-base-s needs a trace and --tile-model online | visibility-distance or MoQSplat's Eq. 1: a --priorities file ranks at the true pose");
     }
     if ctx.buffer_policy.uses_quality() && ctx.buffer.is_some() && self.quality.is_none() {
-      anyhow::bail!("--buffer-policy {:?} needs the tile quality model (tile_model_online.json in --tile-quality-dir or the --catalog folder)", ctx.buffer_policy);
+      anyhow::bail!("--buffer-policy {:?} needs the tile quality model (its exported tile_model_online*.json in --tile-quality-dir or the --catalog folder)", ctx.buffer_policy);
     }
     Ok(())
   }
@@ -514,7 +516,17 @@ impl DeliveryPolicy for ClientRanked {
 
 #[cfg(test)]
 mod tests {
-  use super::{VisBox, ensure_same_tile_boxes, same_folder};
+  use super::{VisBox, ensure_same_tile_boxes, same_folder, tile_quality_files};
+
+  /// The exported model's file name: unchanged without a variant, the box before the variant with one.
+  #[test]
+  fn tile_quality_file_names() {
+    let spec = |dir, vb, variant| tile_quality_files(dir, "c/catalog.json", vb, variant).0;
+    assert_eq!(spec(Some("d"), VisBox::Cell, None), "d/tile_model_online.json");
+    assert_eq!(spec(Some("d"), VisBox::Extent, None), "d/tile_model_online_extent.json");
+    assert_eq!(spec(Some("d"), VisBox::Cell, Some("cross_scene")), "d/tile_model_online_cross_scene.json");
+    assert_eq!(spec(None, VisBox::Extent, Some("cross_scene")), "c/tile_model_online_extent_cross_scene.json");
+  }
 
   #[test]
   fn tile_boxes_compared_exactly() {

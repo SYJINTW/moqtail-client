@@ -392,4 +392,10 @@ pub struct Cli {
     /// (data/export_tile_model.py); default the --catalog's folder (client-ranked). server-ranked: required, with the same tiles as --catalog
     #[arg(long)]
     pub tile_quality_dir: Option<String>,
+
+    /// client-ranked, server-ranked with --buffer-policy quality: which exported tile quality model the client reads. Not given: the scene's own
+    /// (tile_model_online.json, with --visibility-box extent tile_model_online_extent.json); NAME: the candidate model exported
+    /// as tile_model_online[_extent]_NAME.json (GS-MOQT data/export_tile_model.py --variant NAME; config ml_tile_model.variant)
+    #[arg(long)]
+    pub tile_model_variant: Option<String>,
 }
