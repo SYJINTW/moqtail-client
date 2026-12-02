@@ -1,5 +1,5 @@
 // End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
-//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--size 1920x1080] --out <dir>
+//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--size 1920x1080] --out <dir>
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
 //   --host <name>: the name browsers reach the relay by (certificate and URL; default localhost); the relay then listens
 //   on every address and a remote browser needs UDP <port> open. The page itself is always opened as http://localhost:...
@@ -20,7 +20,7 @@ import { chromium } from 'playwright'
 const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
-    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' },
+    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' },
     serve: { type: 'boolean', default: false }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
   },
 })
@@ -55,7 +55,7 @@ process.env.GSMOQ_DATA = resolve(a.data)
 if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
 await vite.listen()
-const q = new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: '/trace.json' } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}) })
+const q = new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: '/trace.json' } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}), ...(a.model !== undefined ? { model: a.model } : {}) })
 const url = `http://localhost:${vite.config.server.port}/?${q}`
 if (a.serve) {
   console.log(`open ${url}\n(Ctrl-C stops relay, publisher and page server; logs in ${out})`)

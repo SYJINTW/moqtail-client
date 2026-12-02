@@ -1,10 +1,12 @@
 // GS-MoQ web client: the client-ranked loop of `client -c client-ranked` in a browser. The ranking is the Rust
 // client's own code compiled to WASM (libs/gsmoq-rank-wasm); this file only moves bytes and draws them.
 // URL parameters: relay (https://host:port/), hash (base64 SHA-256 of the relay's certificate, for a self-signed one),
-// data (URL of the dataset folder: catalog.json, tile_model_online.json, model.txt = the trees its model_txt names), trace (optional camera path
+// data (URL of the dataset folder: catalog.json, tile_model_online_<model>.json, model_<model>.txt = the trees its model_txt names), trace (optional camera path
 // JSON, replayed at its fps; without it the mouse moves the camera), ns (namespace, default mymoqtail),
 // rank=all (no ranking: every track once at priority 128, as the Rust client's --guard), box=extent (the tile quality model
-// trained on the tiles' extent boxes: tile_model_online_extent.json and model_extent.txt, and the in-view test on those boxes).
+// trained on the tiles' extent boxes: tile_model_online_extent.json and model_extent.txt, and the in-view test on those boxes),
+// model (the exported tile quality model, the Rust client's --tile-model-variant; default view_margins = ours: fitted on every tile with the
+// box's angles to the view's sides, ranked without the box test; model= (empty): the scene's own behind the box test, tile_model_online.json and model.txt).
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
@@ -44,8 +46,10 @@ async function makeRanker() {
   if (p.get('rank') === 'all') return null
   await initRanker()
   const ext = p.get('box') === 'extent' ? '_extent' : ''
-  const specText = await (await fetch(data + `tile_model_online${ext}.json`)).text()
-  const modelText = await (await fetch(data + `model${ext}.txt`)).text()
+  const model = ext ? '' : (p.get('model') ?? 'view_margins') // the model on the extent boxes exists only behind the box test
+  const suffix = ext + (model ? `_${model}` : '')
+  const specText = await (await fetch(data + `tile_model_online${suffix}.json`)).text()
+  const modelText = await (await fetch(data + `model${suffix}.txt`)).text()
   return new Ranker(catalogText, specText, modelText, width, height, fovX, 'share', ext ? 'extent' : 'cell')
 }
 stats.stage = 'ranker'

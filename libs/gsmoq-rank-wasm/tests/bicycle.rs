@@ -3,7 +3,8 @@
 //!   native:  cargo test -p gsmoq-rank-wasm
 //!   wasm:    wasm-pack test --node libs/gsmoq-rank-wasm
 //!   rewrite: GSMOQ_TRACE=<camera path .json> cargo test -p gsmoq-rank-wasm write_fixture -- --ignored
-//! Data: GS-MOQT/data/bicycle_client_tiles_energy_surface_spz8-8/ (catalog.json, tile_model_online.json and the LightGBM file it names).
+//! Data: GS-MOQT/data/bicycle_client_tiles_energy_surface_spz8-8/ (catalog.json, tile_model_online_view_margins.json = ours' model, the page's
+//! default: ranked without the box test, its inputs the box's angles to the view's sides, so the trigonometry must agree too; and the LightGBM file it names).
 //! Needs that data, which is outside this repo: the whole file is compiled only with `--features gsmoq-data` (add it to the commands above),
 //! so `cargo test --workspace` builds on a clone without it.
 
@@ -14,10 +15,10 @@ use gsmoq_rank_wasm::Ranker;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const CATALOG: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../data/bicycle_client_tiles_energy_surface_spz8-8/catalog.json"));
-const SPEC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../data/bicycle_client_tiles_energy_surface_spz8-8/tile_model_online.json"));
+const SPEC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../data/bicycle_client_tiles_energy_surface_spz8-8/tile_model_online_view_margins.json"));
 const MODEL: &str = include_str!(concat!(
   env!("CARGO_MANIFEST_DIR"),
-  "/../../../data/large_scene_prep/bicycle/tile_model_client_energy/surface_area_weight_per_tile.txt"
+  "/../../../data/large_scene_prep/bicycle/tile_model_client_energy_view_margins/surface_area_weight_per_tile.txt"
 ));
 const FIXTURE: &str = include_str!("../testdata/bicycle_actions.json");
 const POSES: usize = 30;
