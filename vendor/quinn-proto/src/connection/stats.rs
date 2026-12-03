@@ -153,6 +153,13 @@ pub struct PathStats {
     /// The part of `pacer_discarded_bytes` the pacer kept for a late sender and gave up unsent: the congestion window blocked
     /// the sender or it had nothing to send
     pub pacer_given_up_bytes: u64,
+    /// Bytes the application may still write to streams before the peer's connection flow-control window is used up
+    /// (the peer's MAX_DATA less what streams were given)
+    pub send_credit: u64,
+    /// Bytes written to streams and not yet acknowledged (unsent or in flight)
+    pub buffered_data: u64,
+    /// One-way streams this side may still open under the peer's MAX_STREAMS
+    pub uni_streams_left: u64,
     /// Refills that ended a pacing wait at or after its deadline
     pub pacer_late_wakes: u64,
     /// Time between the deadline and the wake, summed over `pacer_late_wakes`

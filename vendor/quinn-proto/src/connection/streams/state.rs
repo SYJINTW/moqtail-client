@@ -852,6 +852,13 @@ impl StreamsState {
     }
 
     /// Returns the maximum amount of data this is allowed to be written on the connection
+    /// (bytes of the peer's connection window not yet given to streams, bytes written and not acknowledged, one-way streams
+    /// still allowed to open): what a stalled sender is held by
+    pub(crate) fn flow_stats(&self) -> (u64, u64, u64) {
+        let uni = Dir::Uni as usize;
+        (self.max_data - self.data_sent, self.buffered_data, self.max[uni].saturating_sub(self.next[uni]))
+    }
+
     pub(crate) fn write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `buffered_data`

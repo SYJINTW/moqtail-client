@@ -1326,6 +1326,7 @@ impl Connection {
         stats.path.pacer_late = pacer.late;
         stats.path.current_mtu = self.path.mtud.current_mtu();
         stats.path.packet_threshold = self.spaces[SpaceId::Data].packet_threshold;
+        (stats.path.send_credit, stats.path.buffered_data, stats.path.uni_streams_left) = self.streams.flow_stats();
 
         stats
     }
