@@ -100,6 +100,12 @@ export class SubscribeRequest implements PromiseLike<SubscribeOk | RequestError>
   }
   unsubscribe(): void {
     this.isCanceled = true
+    // the reader of the objects is told too: it waited on this stream for good
+    try {
+      this.controller.close()
+    } catch {
+      // closed already
+    }
   }
   resolve(value: SubscribeOk | RequestError | PromiseLike<SubscribeOk | RequestError>): void {
     if (value instanceof RequestError) {

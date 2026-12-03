@@ -1,6 +1,7 @@
 //! What the browser runs each frame: the tile quality model at the live pose, `Delivery` priorities, the request decisions.
-//! No cap; a client buffer when the page sets one (`set_buffer`: ours, eviction per MoQ object by the tile quality model at the
-//! live pose, no predicted poses). The Rust client runs the same steps in `policy/client_ranked.rs` `tick`, with a cap, `got` read
+//! A cap on open requests when the page sets one (`set_max_requests`); a client buffer when the page sets one (`set_buffer`: ours,
+//! eviction per MoQ object by the tile quality model at the live pose, no predicted poses). The Rust client runs the same steps in
+//! `policy/client_ranked.rs` `tick`, `got` read
 //! twice (before and after the tick's SUBSCRIBE_OKs; here once for both), and ranks with `TileModel::plan(frame)` when it is not
 //! predicting.
 
@@ -25,6 +26,8 @@ pub struct Ranker {
   subs: Vec<bool>,
   /// bytes of the first objects a track's SUBSCRIBE in flight skips (held when it was sent)
   skipped: Vec<u64>,
+  /// most requests open at once (asked and not whole); the track count = no limit
+  max_requests: usize,
 }
 
 /// Ours' buffer valuation (`edge/methods.py` single_order): q̂ of the tile times the share of its energy held.
@@ -50,7 +53,13 @@ impl Ranker {
     let n = cat.track_names.len();
     let size = cat.sizes();
     let requests = Requests::new(cat.groups.len(), n, cat.n_layers);
-    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n] })
+    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n], max_requests: n })
+  }
+
+  /// At most `n` requests open at once, the most urgent tracks first (the Rust client's `--max-subscribed`): a browser lets the
+  /// relay hold about 100 streams open at once, and a SUBSCRIBE's stream stays open until the page ends it.
+  pub fn set_max_requests(&mut self, n: usize) {
+    self.max_requests = n;
   }
 
   /// A limit on what the page holds, in MB of decoded Gaussians (the catalog's `row_bytes` each, as `--buffer-mb`), replaced as
@@ -88,6 +97,12 @@ impl Ranker {
     evicted
   }
 
+  /// The request of `track` was refused, or ended short of the track's last object: the track counts as not asked, so it
+  /// holds no request slot and is asked again. (A request never answered is not seen here: the page only counts it.)
+  pub fn failed(&mut self, track: usize) {
+    self.requests.evicted(track);
+  }
+
   /// The object a SUBSCRIBE of `track` sent now starts at: the first one not held.
   pub fn first_object(&mut self, track: usize) -> u64 {
     let Some(b) = &self.buffer else { return 0 };
@@ -121,7 +136,7 @@ impl Ranker {
       mode => Some(delivery_priorities(mode, 0, &plan.q, &self.cat, &self.size, &track, got, self.requests.asked(), &[])),
     };
     let ranking = Ranking { prio: &plan.prio, dir: &plan.dir, delivery: delivery.as_deref() };
-    let (n, buffer) = (self.subs.len(), &mut self.buffer);
+    let (n, buffer) = (self.max_requests, &mut self.buffer);
     // the buffer books a track it admits before the next one is looked at
     let admit = |i: usize| buffer.as_mut().is_none_or(|b| b.admit(i, &evictable) && {
       b.on_subscribe(i);

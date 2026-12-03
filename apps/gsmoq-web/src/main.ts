@@ -9,8 +9,8 @@
 // box's angles to the view's sides, ranked without the box test; model= (empty): the scene's own behind the box test, tile_model_online.json and model.txt).
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
-import { MOQtailClient, FullTrackName, Location, FilterType, GroupOrder } from 'moqtail'
+import { PackedSplats, SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
+import { MOQtailClient, FullTrackName, Location, FilterType, FetchType, GroupOrder } from 'moqtail'
 // built by `wasm-pack build libs/gsmoq-rank-wasm --target web --release --out-dir pkg`
 import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank_wasm.js'
 
@@ -25,9 +25,24 @@ const ns = p.get('ns') ?? 'mymoqtail'
 // limit on what the page holds, MB of decoded Gaussians (236 B each, as the Rust client's --buffer-mb); 0 = none. 250 unless the URL
 // says otherwise (user 2026-12-03): a laptop without a separate GPU lost the tab at about 2.5 M Gaussians (590 MB)
 const bufferMb = Number(p.get('buffer_mb') ?? 250)
+// requests= in the URL: most SUBSCRIBEs open at once. A browser lets the relay hold a limited number of streams open (Chromium: the relay
+// got 101 open of the 565 it wanted, Campus 2026-12-03) and a SUBSCRIBE's stream stays open until the page ends it; 90 leaves room for
+// the streams of requests just ended. Measured range: output/experiments/2026-12-03_web_client_campus_stress.
+// request= in the URL: how a tile is asked for. fetch: a Standalone FETCH of the tile's one group from the first object not held, as the
+// Rust viewers (draft-18: objects that already exist come by FETCH; its stream ends by itself after the last object). subscribe: a
+// SUBSCRIBE from that object, which only a relay that replays its cache on SUBSCRIBE (ours) serves, and whose stream stays open.
+const byFetch = (p.get('request') ?? 'subscribe') === 'fetch'
+const maxRequests = Math.max(1, Math.floor(Number(p.get('requests') ?? 90)) || 90)
 
 // stage: how far start-up got (e2e.mjs logs it)
-const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0 }
+// asked: SUBSCRIBEs sent, answered: of those, the ones the relay answered (accepted or not); objects: received; refused: of those, the ones the buffer did not take; frames: drawn; longtask_ms: time the main thread was held by
+// tasks over 50 ms (Chromium only); all counted from the start, so a reader takes differences
+// stuck: SUBSCRIBEs unanswered for over 5 s right now
+// meshes, textures, programs, js_heap_mb: what the page holds for drawing (groups of Gaussians in the scene, three.js's count of GPU
+// textures and of compiled shader programs, the JavaScript heap; Chromium only)
+// streams_*: the client library's count of incoming data streams (accepted, read to their end, reset by the relay, left by a handler
+// that threw); sent: requests whose SUBSCRIBE or FETCH this side has written (asked counts them before that)
+const stats = { stage: 'catalog', streams_accepted: 0, streams_ended: 0, streams_reset: 0, streams_failed: 0, streams_waiting: 0, sent: 0, meshes: 0, textures: 0, programs: 0, js_heap_mb: 0, stuck: 0, asked: 0, answered: 0, objects: 0, refused: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0, frames: 0, longtask_ms: 0 }
 ;(window as any).GSMOQ = stats
 const hud = document.createElement('pre')
 hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
@@ -37,12 +52,14 @@ const stage = (name: string, text: string) => {
   hud.textContent = text
 }
 stage('catalog', `loading the catalog from ${data}`)
-type Trace = { camera_angle_x: number; fps?: number; frames: { transform_matrix: number[][] }[] }
+type Trace = { camera_angle_x: number; fps?: number; frames: { t?: number; transform_matrix: number[][] }[] }
 const getJson = async (u: string) => (await fetch(u)).json()
 const catalogText = await (await fetch(data + 'catalog.json')).text()
 const catalog = JSON.parse(catalogText)
 const names: string[] = catalog.track_names
 const trace: Trace | null = p.get('trace') ? await getJson(p.get('trace')!) : null
+// a path's rate: its own fps, else its frames' times (the session paths of data/traces carry t and no fps), else 30
+const traceFps = trace?.fps ?? (trace?.frames[1]?.t ? 1 / trace.frames[1].t : 30)
 
 const width = innerWidth, height = innerHeight
 const fovX = trace?.camera_angle_x ?? Math.PI / 2
@@ -75,6 +92,7 @@ async function makeRanker() {
 stage('ranker', 'loading the tile quality model')
 const ranker = await makeRanker()
 if (ranker && bufferMb > 0) ranker.set_buffer(bufferMb)
+ranker?.set_max_requests(maxRequests)
 stage('connect', `connecting to the relay at ${relay} (QUIC over UDP: the port must be reachable from this machine)`)
 
 const client = await MOQtailClient.new({
@@ -87,10 +105,46 @@ const client = await MOQtailClient.new({
   throw e
 })
 stage('streaming', '')
+// unread=leave in the URL: a data stream the client library will not read is left open instead of cancelled (the library's switch)
+client.cancelUnreadDataStreams = p.get('unread') !== 'leave'
+// a call into the client library that fails without anyone waiting for it, and the library ending the session by itself
+addEventListener('unhandledrejection', (e) => console.error(`unhandled: ${e.reason?.message ?? e.reason}`))
+client.onSessionTerminated = (e: unknown) => console.error(`session ended by the client library: ${(e as Error)?.message ?? e}`)
 const got = new Float64Array(names.length)
 const requestId: (bigint | undefined)[] = new Array(names.length)
 // the meshes held per track by MoQ object id: what an eviction removes
-const meshes: Map<number, { shown: SplatMesh | THREE.Points; rows: number }>[] = names.map(() => new Map())
+const meshes: Map<number, { shown: SplatMesh | THREE.Points | null; rows: number }>[] = names.map(() => new Map())
+// group= in the URL: object (default) = one group of Gaussians (a Spark SplatMesh) per MoQ object; tile = one per tile: an arriving
+// object's Gaussians are appended to its tile's storage and an eviction cuts the tile's tail off (a tile's held objects are its first
+// ones, in order). Thousands of small groups cost the page memory and frames (output/experiments/2026-12-03_web_client_campus_stress).
+const byTile = p.get('group') === 'tile'
+const tiles: (SplatMesh | undefined)[] = []
+const SH_WORDS: [1 | 2 | 3, number, 'sh1' | 'sh2' | 'sh3'][] = [[1, 2, 'sh1'], [2, 4, 'sh2'], [3, 4, 'sh3']] // Spark's words per Gaussian
+
+function append(track: number, mesh: SplatMesh, rows: number) {
+  const from = mesh.packedSplats!
+  if (!tiles[track]) scene.add((tiles[track] = new SplatMesh({ packedSplats: new PackedSplats({ splatEncoding: from.splatEncoding }) })))
+  const to = tiles[track]!.packedSplats!
+  const at = to.numSplats
+  to.ensureSplats(at + rows).set(from.packedArray!.subarray(0, 4 * rows), 4 * at)
+  for (const [level, words, key] of SH_WORDS) {
+    const sh = (from.extra as any)[key] as Uint32Array | undefined
+    if (sh) to.ensureSplatsSh(level, at + rows).set(sh.subarray(0, words * rows), words * at)
+  }
+  resize(track, at + rows)
+  mesh.dispose()
+}
+
+function resize(track: number, rows: number) {
+  const tile = tiles[track]!
+  tile.packedSplats!.numSplats = rows
+  tile.packedSplats!.needsUpdate = true
+  tile.updateVersion()
+  if (rows > 0) return
+  scene.remove(tile)
+  tile.dispose()
+  tiles[track] = undefined
+}
 
 // points= in the URL: no splatting. Each Gaussian is drawn as one opaque point of that many pixels at its centre, in its base
 // colour: no blending and no depth sort, for a graphics chip that cannot fill the window with splats.
@@ -111,11 +165,20 @@ function pointCloud(mesh: SplatMesh): THREE.Points {
 }
 const seconds = () => (performance.now() - stats.t0) / 1000
 
-async function receive(track: number, stream: ReadableStream<any>) {
+async function receive(track: number, stream: ReadableStream<any>, id: bigint) {
   const reader = stream.getReader()
+  let last = -1
   for (;;) {
-    const { value, done } = await reader.read()
-    if (done) return
+    // a stream the relay reset (its own FETCH upstream failed) ends like one that broke off
+    const { value, done } = await reader.read().catch((e) => (console.warn(`stream of ${names[track]}: ${e}`), { value: undefined, done: true }))
+    if (done) {
+      // a FETCH's stream ended: the request is over; short of the track's last object it is asked again
+      if (requestId[track] !== id) return
+      requestId[track] = undefined
+      if (last < catalog.object_weight[track].length - 1) ranker?.failed(track)
+      return
+    }
+    last = Number(value.location.object)
     const payload: Uint8Array | null = value.payload
     if (!payload) continue
     got[track] += payload.length
@@ -126,14 +189,29 @@ async function receive(track: number, stream: ReadableStream<any>) {
     const [object, rows] = [Number(value.location.object), mesh.packedSplats!.numSplats]
     // the buffer refuses an object of a track it evicted meanwhile, and one it holds
     if (ranker && !ranker.object(seconds(), track, object, rows, payload.length)) {
+      stats.refused += 1
       mesh.dispose()
       continue
     }
     stats.gaussians += rows
-    const shown = pointSize > 0 ? pointCloud(mesh) : mesh
-    meshes[track].set(object, { shown, rows })
-    scene.add(shown)
+    if (byTile && pointSize === 0) {
+      append(track, mesh, rows)
+      meshes[track].set(object, { shown: null, rows })
+    } else {
+      const shown = pointSize > 0 ? pointCloud(mesh) : mesh
+      meshes[track].set(object, { shown, rows })
+      scene.add(shown)
+    }
+    // the track's last object: its SUBSCRIBE ends, so the relay closes the stream and the browser can take another
+    // (only while this stream's request is the track's current one: an older stream may still deliver)
+    if (!byFetch && object === catalog.object_weight[track].length - 1 && requestId[track] === id) endRequest(track)
   }
+}
+
+function endRequest(track: number) {
+  const id = requestId[track]
+  requestId[track] = undefined
+  if (id !== undefined) (byFetch ? client.fetchCancel(id) : client.unsubscribe(id)).catch((e) => console.error(`ending the request of ${names[track]}: ${e}`))
 }
 
 // The buffer evicted the objects of `track` from `from` on: they leave the scene and the track's SUBSCRIBE ends.
@@ -142,33 +220,48 @@ function evict(track: number, from: number) {
     if (object < from) continue
     stats.gaussians -= rows
     stats.evicted += 1
-    scene.remove(shown)
-    if (shown instanceof THREE.Points) shown.geometry.dispose()
-    else shown.dispose()
+    if (shown) {
+      scene.remove(shown)
+      if (shown instanceof THREE.Points) shown.geometry.dispose()
+      else shown.dispose()
+    }
     meshes[track].delete(object)
   }
-  if (requestId[track] !== undefined) client.unsubscribe(requestId[track]!)
-  requestId[track] = undefined
+  if (tiles[track]) resize(track, [...meshes[track].values()].reduce((sum, m) => sum + m.rows, 0))
+  endRequest(track)
 }
+
+// when each SUBSCRIBE still without an answer was sent: a request the relay or the client library never answers keeps its request
+// slot for good, and with every slot gone the page asks for nothing and evicts nothing (2 of 28 Campus runs, 2026-12-03)
+const unanswered = new Map<number, number>()
+setInterval(() => {
+  const late = [...unanswered].filter(([, t]) => performance.now() - t > 5000)
+  if (late.length > stats.stuck) console.warn(`SUBSCRIBE unanswered for 5 s: ${late.map(([i]) => names[i]).join(' ')}`)
+  stats.stuck = late.length
+}, 1000)
 
 async function subscribe(track: number, prio: number) {
   const first = ranker?.first_object(track) ?? 0 // the first object not held: 0 unless the buffer kept the track's first objects
-  const r = await client.subscribe({
-    fullTrackName: FullTrackName.tryNew(ns, names[track]),
-    priority: prio,
-    groupOrder: GroupOrder.Ascending,
-    forward: true,
-    filterType: FilterType.AbsoluteStart,
-    startLocation: new Location(0, first), // the relay serves the cached track from there
-  })
+  stats.asked += 1
+  const sent = performance.now()
+  unanswered.set(track, sent)
+  const fullTrackName = FullTrackName.tryNew(ns, names[track])
+  const start = new Location(0, first) // the relay serves the cached track from there
+  const asked = byFetch
+    ? client.fetch({ priority: prio, groupOrder: GroupOrder.Ascending, typeAndProps: { type: FetchType.Standalone, props: { fullTrackName, startLocation: start, endLocation: new Location(0, 0) } } })
+    : client.subscribe({ fullTrackName, priority: prio, groupOrder: GroupOrder.Ascending, forward: true, filterType: FilterType.AbsoluteStart, startLocation: start })
+  const r: any = await asked.catch((e) => e)
+  stats.answered += 1
+  if (unanswered.get(track) === sent) unanswered.delete(track)
   if (!('stream' in r)) {
     stats.failed += 1
-    console.warn('SUBSCRIBE', names[track], r)
+    console.warn(byFetch ? 'FETCH' : 'SUBSCRIBE', names[track], r)
+    ranker?.failed(track) // it keeps no request slot and is asked again
     return
   }
   requestId[track] = r.requestId
   ranker?.subscribed(track, prio)
-  receive(track, r.stream)
+  receive(track, r.stream, r.requestId)
 }
 
 let frame = 0
@@ -186,7 +279,7 @@ function pose(): number[] {
 
 if (!ranker) names.forEach((_, i) => subscribe(i, 128))
 setInterval(() => {
-  frame = Math.floor(((performance.now() - stats.t0) / 1000) * (trace?.fps ?? 30))
+  frame = Math.floor(((performance.now() - stats.t0) / 1000) * traceFps)
   if (!ranker) return
   const at = Float64Array.from(pose())
   const gone = ranker.evict(seconds(), at)
@@ -196,7 +289,9 @@ setInterval(() => {
     const [kind, track, prio] = [acts[k], acts[k + 1], acts[k + 2]]
     if (kind === 0) subscribe(track, prio)
     else if (requestId[track] !== undefined)
-      client.subscribeUpdate({ subscriptionRequestId: requestId[track]!, priority: prio })
+      (byFetch ? client.fetchUpdate(requestId[track]!, prio) : client.subscribeUpdate({ subscriptionRequestId: requestId[track]!, priority: prio })).catch((e) =>
+        console.error(`priority update of ${names[track]}: ${e}`),
+      )
   }
 }, LOOP_MS)
 
@@ -256,13 +351,18 @@ const info = gl.getExtension('WEBGL_debug_renderer_info')
 const drawnBy = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
 let [stalled, stall] = [0, '']
 if (PerformanceObserver.supportedEntryTypes?.includes('longtask'))
-  new PerformanceObserver((l) => l.getEntries().forEach((e) => (stalled += e.duration))).observe({ entryTypes: ['longtask'] })
+  new PerformanceObserver((l) => l.getEntries().forEach((e) => ((stalled += e.duration), (stats.longtask_ms += e.duration)))).observe({ entryTypes: ['longtask'] })
+// the graphics memory ran out, or the browser took the context away: nothing is drawn from here on
+renderer.domElement.addEventListener('webglcontextlost', () => (stats.stage = 'context_lost'))
 let [fps, drawn, since] = [0, 0, performance.now()]
 renderer.setAnimationLoop(() => {
   drawn += 1
+  stats.frames += 1
   if (performance.now() - since >= 1000) {
     if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) stall = `  main thread held ${stalled.toFixed(0)} ms of the last second`
     ;[fps, drawn, since, stalled] = [drawn, 0, performance.now(), 0]
+    const ds = client.dataStreams
+    Object.assign(stats, { streams_accepted: ds.accepted, streams_ended: ds.ended, streams_reset: ds.reset, streams_failed: ds.failed, streams_waiting: ds.waiting, sent: client.requestStreamsOpened, meshes: scene.children.length, textures: renderer.info.memory.textures, programs: renderer.info.programs?.length ?? 0, js_heap_mb: Math.round(((performance as any).memory?.usedJSHeapSize ?? 0) / 1e6) })
   }
   if (trace) pose()
   keyboard()

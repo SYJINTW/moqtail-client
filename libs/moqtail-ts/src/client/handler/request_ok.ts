@@ -15,6 +15,7 @@
  */
 
 import { SubscribeRequest } from '../request/subscribe'
+import { FetchRequest } from '../request/fetch'
 import { RequestOk } from '../../model/control'
 import { RequestStreamMessageHandler } from './handler'
 import { logger } from '../../util/logger'
@@ -59,8 +60,9 @@ export const handlerRequestOk: RequestStreamMessageHandler<RequestOk> = async (c
   }
 
   // A REQUEST_UPDATE on a live subscription is answered with REQUEST_OK on that subscription's own stream; the
-  // subscription carries on (as upstream moqtail-ts handles it from draft 22 on).
-  if (request instanceof SubscribeRequest) return
+  // subscription carries on (as upstream moqtail-ts handles it from draft 22 on). The same for a FETCH under way
+  // (its priority update, `MOQtailClient.fetchUpdate`): throwing here ended the reading of its request stream.
+  if (request instanceof SubscribeRequest || request instanceof FetchRequest) return
 
   if (
     request instanceof PublishNamespaceRequest ||

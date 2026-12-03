@@ -50,6 +50,16 @@ impl Ranker {
     )
   }
 
+  /// The SUBSCRIBE of `track` failed: it is asked again.
+  pub fn failed(&mut self, track: usize) {
+    self.0.failed(track)
+  }
+
+  /// At most `n` requests open at once, the most urgent tracks first.
+  pub fn set_max_requests(&mut self, n: usize) {
+    self.0.set_max_requests(n)
+  }
+
   /// A limit on what the page holds, MB of decoded Gaussians; eviction per MoQ object as ours.
   pub fn set_buffer(&mut self, mb: f64) -> Result<(), JsError> {
     self.0.set_buffer(mb).map_err(|e| JsError::new(&format!("{e:#}")))

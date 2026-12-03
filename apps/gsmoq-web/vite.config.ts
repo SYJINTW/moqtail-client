@@ -1,5 +1,5 @@
 // GSMOQ_DATA: dataset folder served at /data/ (catalog.json, tile_model_online<suffix>.json; its model_txt at /data/model<suffix>.txt,
-// suffix '' | _extent | _<exported model's name>); GSMOQ_TRACE: camera path served at /trace.json; GSMOQ_RELAY: the relay's URL and
+// suffix '' | _extent | _<exported model's name>); GSMOQ_TRACE: camera paths (comma list) served at /trace.json and /trace<k>.json; GSMOQ_RELAY: the relay's URL and
 // certificate hash as JSON, served at /relay.json (the page's defaults: the bare page URL then works, no hash to copy);
 // GSMOQ_RECORD_DIR: where a viewer's recorded camera path is kept (PUT /record/<name>, the page's record=).
 import { defineConfig } from 'vite'
@@ -26,7 +26,9 @@ export default defineConfig({
             res.statusCode = process.env.GSMOQ_RELAY ? 200 : 404
             return res.end(process.env.GSMOQ_RELAY)
           }
-          if (url === '/trace.json') file = process.env.GSMOQ_TRACE
+          // /trace.json the first camera path of GSMOQ_TRACE (a comma list), /trace<k>.json its k-th, round and round
+          const paths = (process.env.GSMOQ_TRACE ?? '').split(',')
+          if (/^\/trace\d*\.json$/.test(url)) file = paths[Number(url.slice(6, -5)) % paths.length]
           // the tile quality model's trees: model.txt in the dataset folder (a copied dataset), else where its spec says
           // (model<suffix>.txt: the one tile_model_online<suffix>.json names)
           else if (/^\/data\/model(_\w+)?\.txt$/.test(url) && data) {
