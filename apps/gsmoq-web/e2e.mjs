@@ -1,6 +1,7 @@
 // End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
 //   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--buffer-mb MB] [--size 1920x1080] --out <dir>
-//   --buffer-mb: limit on what the page holds, MB of decoded Gaussians (the page's buffer_mb=; ours' eviction per MoQ object); none: it holds everything.
+//   --buffer-mb: limit on what the page holds, MB of decoded Gaussians (the page's buffer_mb=; ours' eviction per MoQ object); the page's
+//   own default is 250, 0 = it holds everything.
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
 //   --inspect <port>: the page in headless Chromium on this machine's GPU, kept open until Ctrl-C, with Chrome's remote debugging on
 //   that TCP port (localhost only): from a machine without a GPU, forward the port (ssh -L <port>:localhost:<port> <this machine>),
@@ -58,7 +59,7 @@ start('publisher', join(repo, 'target/release/origin-edge'),
 while (!existsSync(join(out, 'publisher', 'READY'))) await sleep(200)
 
 process.env.GSMOQ_DATA = resolve(a.data)
-process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash, buffer_mb: Number(a['buffer-mb']) })
+process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash })
 if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
 await vite.listen()

@@ -17,13 +17,14 @@ import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank
 const LOOP_MS = 100 // client.priority_loop_ms of config/gsmoqt.yaml
 const p = new URLSearchParams(location.search)
 // the launcher's page server knows the relay it started (vite.config.ts /relay.json); the URL's relay and hash win
-const served: { relay?: string; hash?: string; buffer_mb?: number } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
+const served: { relay?: string; hash?: string } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
 const relay = p.get('relay') ?? served.relay ?? 'https://localhost:4433/'
 const hash = p.get('hash') ?? served.hash
 const data = (p.get('data') ?? '/data/').replace(/\/?$/, '/')
 const ns = p.get('ns') ?? 'mymoqtail'
-// limit on what the page holds, MB of decoded Gaussians (236 B each, as the Rust client's --buffer-mb); 0 = none
-const bufferMb = Number(p.get('buffer_mb') ?? served.buffer_mb ?? 0)
+// limit on what the page holds, MB of decoded Gaussians (236 B each, as the Rust client's --buffer-mb); 0 = none. 250 unless the URL
+// says otherwise (user 2026-12-03): a laptop without a separate GPU lost the tab at about 2.5 M Gaussians (590 MB)
+const bufferMb = Number(p.get('buffer_mb') ?? 250)
 
 // stage: how far start-up got (e2e.mjs logs it)
 const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0 }
@@ -173,8 +174,38 @@ setInterval(() => {
   }
 }, LOOP_MS)
 
+// Keyboard beside the mouse: W A S D move, Q E down and up, arrows turn, Shift faster. The orbit centre moves with the camera.
+const MOVE_PER_S = 1.0 // scene units
+const TURN_PER_S = 0.8 // rad
+const keys = new Set<string>()
+addEventListener('keydown', (e) => keys.add(e.code))
+addEventListener('keyup', (e) => keys.delete(e.code))
+addEventListener('blur', () => keys.clear())
+const clock = new THREE.Clock()
+// position and view direction (the key test of e2e reads it)
+;(window as any).GSMOQ_CAMERA = () => [camera.position.toArray(), camera.getWorldDirection(new THREE.Vector3()).toArray()]
+function keyboard() {
+  const dt = clock.getDelta()
+  if (!controls || !keys.size) return
+  const axis = (plus: string, minus: string) => Number(keys.has(plus)) - Number(keys.has(minus))
+  const forward = camera.getWorldDirection(new THREE.Vector3())
+  const right = new THREE.Vector3().crossVectors(forward, camera.up).normalize()
+  const step = new THREE.Vector3()
+    .addScaledVector(forward, axis('KeyW', 'KeyS'))
+    .addScaledVector(right, axis('KeyD', 'KeyA'))
+    .addScaledVector(camera.up, axis('KeyE', 'KeyQ'))
+    .multiplyScalar(MOVE_PER_S * dt * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 4 : 1))
+  camera.position.add(step)
+  // turning in place: the orbit centre swings around the camera
+  const look = controls.target.clone().add(step).sub(camera.position)
+  look.applyAxisAngle(camera.up, axis('ArrowLeft', 'ArrowRight') * TURN_PER_S * dt)
+  look.applyAxisAngle(right, axis('ArrowUp', 'ArrowDown') * TURN_PER_S * dt)
+  controls.target.copy(camera.position).add(look)
+}
+
 renderer.setAnimationLoop(() => {
   if (trace) pose()
+  keyboard()
   controls?.update()
   renderer.render(scene, camera)
   const s = (performance.now() - stats.t0) / 1000
