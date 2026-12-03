@@ -16,7 +16,10 @@ import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank
 
 const LOOP_MS = 100 // client.priority_loop_ms of config/gsmoqt.yaml
 const p = new URLSearchParams(location.search)
-const relay = p.get('relay') ?? 'https://localhost:4433/'
+// the launcher's page server knows the relay it started (vite.config.ts /relay.json); the URL's relay and hash win
+const served: { relay?: string; hash?: string } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
+const relay = p.get('relay') ?? served.relay ?? 'https://localhost:4433/'
+const hash = p.get('hash') ?? served.hash
 const data = (p.get('data') ?? '/data/').replace(/\/?$/, '/')
 const ns = p.get('ns') ?? 'mymoqtail'
 
@@ -66,8 +69,8 @@ stage('connect', `connecting to the relay at ${relay} (QUIC over UDP: the port m
 
 const client = await MOQtailClient.new({
   url: relay,
-  transportOptions: p.get('hash')
-    ? { serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(p.get('hash')!), (c) => c.charCodeAt(0)) }] }
+  transportOptions: hash
+    ? { serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(hash), (c) => c.charCodeAt(0)) }] }
     : {},
 }).catch((e) => {
   hud.textContent = `cannot reach the relay at ${relay}: ${e}`

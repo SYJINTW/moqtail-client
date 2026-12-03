@@ -55,6 +55,7 @@ start('publisher', join(repo, 'target/release/origin-edge'),
 await sleep(3000)
 
 process.env.GSMOQ_DATA = resolve(a.data)
+process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash })
 if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
 await vite.listen()

@@ -1,5 +1,6 @@
 // GSMOQ_DATA: dataset folder served at /data/ (catalog.json, tile_model_online<suffix>.json; its model_txt at /data/model<suffix>.txt,
-// suffix '' | _extent | _<exported model's name>); GSMOQ_TRACE: camera path served at /trace.json.
+// suffix '' | _extent | _<exported model's name>); GSMOQ_TRACE: camera path served at /trace.json; GSMOQ_RELAY: the relay's URL and
+// certificate hash as JSON, served at /relay.json (the page's defaults: the bare page URL then works, no hash to copy).
 import { defineConfig } from 'vite'
 import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,6 +15,10 @@ export default defineConfig({
           const url = decodeURIComponent((req.url ?? '').split('?')[0])
           const data = process.env.GSMOQ_DATA
           let file: string | undefined
+          if (url === '/relay.json') {
+            res.statusCode = process.env.GSMOQ_RELAY ? 200 : 404
+            return res.end(process.env.GSMOQ_RELAY)
+          }
           if (url === '/trace.json') file = process.env.GSMOQ_TRACE
           // the tile quality model's trees: model.txt in the dataset folder (a copied dataset), else where its spec says
           // (model<suffix>.txt: the one tile_model_online<suffix>.json names)
