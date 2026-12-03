@@ -50,6 +50,31 @@ impl Ranker {
     )
   }
 
+  /// A limit on what the page holds, MB of decoded Gaussians; eviction per MoQ object as ours.
+  pub fn set_buffer(&mut self, mb: f64) -> Result<(), JsError> {
+    self.0.set_buffer(mb).map_err(|e| JsError::new(&format!("{e:#}")))
+  }
+
+  /// An object arrived (`t` s, `rows` Gaussians in `bytes`): false = drop it.
+  pub fn object(&mut self, t: f64, track: usize, object: u32, rows: u32, bytes: u32) -> bool {
+    self.0.object(t, track, object as u64, rows as u64, bytes as u64)
+  }
+
+  /// The buffer's step before `tick`. Flat pairs [track, from_object]: the page removes that track's objects from that one on and
+  /// ends its SUBSCRIBE.
+  pub fn evict(&mut self, t: f64, c2w: &[f64]) -> Result<Vec<i32>, JsError> {
+    if c2w.len() != 16 {
+      return Err(JsError::new(&format!("evict: {} pose values (16)", c2w.len())));
+    }
+    let pose = std::array::from_fn(|r| std::array::from_fn(|c| c2w[4 * r + c]));
+    Ok(self.0.evict(t, &pose).into_iter().flat_map(|e| [e.track as i32, e.from_object as i32]).collect())
+  }
+
+  /// The object a SUBSCRIBE of `track` sent now starts at.
+  pub fn first_object(&mut self, track: usize) -> u32 {
+    self.0.first_object(track) as u32
+  }
+
   /// SUBSCRIBE_OK arrived.
   pub fn subscribed(&mut self, track: usize, prio: u8) {
     self.0.subscribed(track, prio);

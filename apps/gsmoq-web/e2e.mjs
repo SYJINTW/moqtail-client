@@ -1,5 +1,6 @@
 // End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
-//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--size 1920x1080] --out <dir>
+//   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--buffer-mb MB] [--size 1920x1080] --out <dir>
+//   --buffer-mb: limit on what the page holds, MB of decoded Gaussians (the page's buffer_mb=; ours' eviction per MoQ object); none: it holds everything.
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
 //   --inspect <port>: the page in headless Chromium on this machine's GPU, kept open until Ctrl-C, with Chrome's remote debugging on
 //   that TCP port (localhost only): from a machine without a GPU, forward the port (ssh -L <port>:localhost:<port> <this machine>),
@@ -14,7 +15,7 @@
 // serverCertificateHashes accepts at most 14), so no CA is involved.
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync, appendFileSync, openSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, appendFileSync, openSync, existsSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { createServer } from 'vite'
@@ -23,7 +24,7 @@ import { chromium } from 'playwright'
 const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
-    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' },
+    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' },
     serve: { type: 'boolean', default: false }, inspect: { type: 'string' }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
   },
 })
@@ -49,17 +50,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const remote = a.host !== 'localhost'
 start('relay', join(repo, 'target/release/relay'), ['--port', a.port, '--cert-file', cert, '--key-file', key, ...(remote ? ['--host', '::'] : [])])
 await sleep(1000)
+// the server PUBLISHes every track and the page opens once the relay holds the scene (READY), as edge/run_round.py starts every run
+rmSync(join(out, 'publisher'), { recursive: true, force: true })
 start('publisher', join(repo, 'target/release/origin-edge'),
-  ['-c', 'publish-namespace', '--namespace', 'mymoqtail', '--server', `moqt://127.0.0.1:${a.port}`, '--no-cert-validation', '--send-policy', 'base_first'],
+  ['-c', 'publish-namespace', '--namespace', 'mymoqtail', '--server', `moqt://127.0.0.1:${a.port}`, '--no-cert-validation', '--send-policy', 'base_first', '--publish-tracks', '--log-dir', join(out, 'publisher')],
   { MOQ_DATASET_DIR: resolve(a.data) })
-await sleep(3000)
+while (!existsSync(join(out, 'publisher', 'READY'))) await sleep(200)
 
 process.env.GSMOQ_DATA = resolve(a.data)
-process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash })
+process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash, buffer_mb: Number(a['buffer-mb']) })
 if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
 await vite.listen()
-const q = new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: '/trace.json' } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}), ...(a.model !== undefined ? { model: a.model } : {}) })
+const q = new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: '/trace.json' } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}), ...(a.model !== undefined ? { model: a.model } : {}), ...(a['buffer-mb'] ? { buffer_mb: a['buffer-mb'] } : {}) })
 const url = `http://localhost:${vite.config.server.port}/?${q}`
 if (a.serve) {
   console.log(`open ${url}\n(Ctrl-C stops relay, publisher and page server; logs in ${out})`)
@@ -91,13 +94,13 @@ page.on('console', (m) => consoleLog.push(`${m.type()} ${m.text()}`))
 page.on('pageerror', (e) => consoleLog.push(`pageerror ${e.message}`))
 await page.goto(url)
 
-const rows = ['t_s,stage,gaussians,objects,bytes,failed']
+const rows = ['t_s,stage,gaussians,objects,bytes,failed,evicted']
 writeFileSync(join(out, 'stats.csv'), rows[0] + '\n')
 for (let s = 1; s <= Number(a.seconds); s++) {
   await sleep(1000)
   // a page whose main thread is busy answers late: a missing answer is an empty row, not a stalled run
   const st = await Promise.race([page.evaluate(() => window.GSMOQ ?? null), sleep(2000).then(() => null)])
-  rows.push(st ? `${s},${st.stage},${st.gaussians},${st.objects},${st.bytes},${st.failed}` : `${s},,,,,`)
+  rows.push(st ? `${s},${st.stage},${st.gaussians},${st.objects},${st.bytes},${st.failed},${st.evicted}` : `${s},,,,,,`)
   appendFileSync(join(out, 'stats.csv'), rows.at(-1) + '\n')
 }
 await page.screenshot({ path: join(out, 'last.png') })

@@ -17,14 +17,16 @@ import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank
 const LOOP_MS = 100 // client.priority_loop_ms of config/gsmoqt.yaml
 const p = new URLSearchParams(location.search)
 // the launcher's page server knows the relay it started (vite.config.ts /relay.json); the URL's relay and hash win
-const served: { relay?: string; hash?: string } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
+const served: { relay?: string; hash?: string; buffer_mb?: number } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
 const relay = p.get('relay') ?? served.relay ?? 'https://localhost:4433/'
 const hash = p.get('hash') ?? served.hash
 const data = (p.get('data') ?? '/data/').replace(/\/?$/, '/')
 const ns = p.get('ns') ?? 'mymoqtail'
+// limit on what the page holds, MB of decoded Gaussians (236 B each, as the Rust client's --buffer-mb); 0 = none
+const bufferMb = Number(p.get('buffer_mb') ?? served.buffer_mb ?? 0)
 
 // stage: how far start-up got (e2e.mjs logs it)
-const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0 }
+const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0 }
 ;(window as any).GSMOQ = stats
 const hud = document.createElement('pre')
 hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
@@ -65,6 +67,7 @@ async function makeRanker() {
 }
 stage('ranker', 'loading the tile quality model')
 const ranker = await makeRanker()
+if (ranker && bufferMb > 0) ranker.set_buffer(bufferMb)
 stage('connect', `connecting to the relay at ${relay} (QUIC over UDP: the port must be reachable from this machine)`)
 
 const client = await MOQtailClient.new({
@@ -79,6 +82,9 @@ const client = await MOQtailClient.new({
 stage('streaming', '')
 const got = new Float64Array(names.length)
 const requestId: (bigint | undefined)[] = new Array(names.length)
+// the meshes held per track by MoQ object id: what an eviction removes
+const meshes: Map<number, SplatMesh>[] = names.map(() => new Map())
+const seconds = () => (performance.now() - stats.t0) / 1000
 
 async function receive(track: number, stream: ReadableStream<any>) {
   const reader = stream.getReader()
@@ -92,19 +98,41 @@ async function receive(track: number, stream: ReadableStream<any>) {
     stats.objects += 1
     const mesh = new SplatMesh({ fileBytes: payload })
     await mesh.initialized
-    stats.gaussians += mesh.packedSplats!.numSplats
+    const [object, rows] = [Number(value.location.object), mesh.packedSplats!.numSplats]
+    // the buffer refuses an object of a track it evicted meanwhile, and one it holds
+    if (ranker && !ranker.object(seconds(), track, object, rows, payload.length)) {
+      mesh.dispose()
+      continue
+    }
+    stats.gaussians += rows
+    meshes[track].set(object, mesh)
     scene.add(mesh)
   }
 }
 
+// The buffer evicted the objects of `track` from `from` on: they leave the scene and the track's SUBSCRIBE ends.
+function evict(track: number, from: number) {
+  for (const [object, mesh] of meshes[track]) {
+    if (object < from) continue
+    stats.gaussians -= mesh.packedSplats!.numSplats
+    stats.evicted += 1
+    scene.remove(mesh)
+    mesh.dispose()
+    meshes[track].delete(object)
+  }
+  if (requestId[track] !== undefined) client.unsubscribe(requestId[track]!)
+  requestId[track] = undefined
+}
+
 async function subscribe(track: number, prio: number) {
+  const first = ranker?.first_object(track) ?? 0 // the first object not held: 0 unless the buffer kept the track's first objects
   const r = await client.subscribe({
     fullTrackName: FullTrackName.tryNew(ns, names[track]),
     priority: prio,
     groupOrder: GroupOrder.Ascending,
     forward: true,
     filterType: FilterType.AbsoluteStart,
-    startLocation: new Location(0, 0), // from the first object: the relay serves the cached track
+    startLocation: new Location(0, first), // the relay serves the cached track from there
   })
   if (!('stream' in r)) {
     stats.failed += 1
@@ -133,7 +161,10 @@ if (!ranker) names.forEach((_, i) => subscribe(i, 128))
 setInterval(() => {
   frame = Math.floor(((performance.now() - stats.t0) / 1000) * (trace?.fps ?? 30))
   if (!ranker) return
-  const acts = ranker.tick(Float64Array.from(pose()), got)
+  const at = Float64Array.from(pose())
+  const gone = ranker.evict(seconds(), at)
+  for (let k = 0; k < gone.length; k += 2) evict(gone[k], gone[k + 1])
+  const acts = ranker.tick(at, got)
   for (let k = 0; k < acts.length; k += 3) {
     const [kind, track, prio] = [acts[k], acts[k + 1], acts[k + 2]]
     if (kind === 0) subscribe(track, prio)
@@ -147,5 +178,6 @@ renderer.setAnimationLoop(() => {
   controls?.update()
   renderer.render(scene, camera)
   const s = (performance.now() - stats.t0) / 1000
-  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s`
+  const held = bufferMb > 0 ? `  held ${((stats.gaussians * 236) / 1e6).toFixed(0)} of ${bufferMb} MB, ${stats.evicted} objects evicted` : ''
+  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s${held}`
 })
