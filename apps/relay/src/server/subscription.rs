@@ -1270,6 +1270,12 @@ impl Subscription {
       };
 
       info!("Created stream: {}", stream_id.get_stream_id());
+      // a priority update that came while the open waited for the viewer's stream limit found no stream to set
+      let now = self.subscription_state.read().await.subscriber_priority;
+      if now != sub_prio {
+        let priority = compute_stream_priority(now, pub_prio, group_order, group_id);
+        self.subscriber.set_stream_priority(&stream_id, &stream_id.get_stream_id(), priority).await;
+      }
 
       // Count every data stream opened for this subscription (PUBLISH_DONE
       // Stream Count), including subgroups that end up carrying no objects.

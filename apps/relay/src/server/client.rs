@@ -354,37 +354,46 @@ impl MOQTClient {
     priority: i32, // Priority for the stream
     track: Option<String>, // --send-log: the track the stream carries
   ) -> Result<Arc<Mutex<TransportSendStream>>> {
-    let send_stream = {
-      let send_stream_map = self.get_stream_map(stream_id);
-      let mut send_streams = send_stream_map.write().await;
-      match send_streams.entry(stream_id.get_stream_id().to_string()) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
-          let send_stream = self
-            .connection
-            .open_uni()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to open send stream: {:?}", e))?;
-
-          send_stream.set_priority(priority);
-          self.stream_priorities.lock().unwrap().insert(stream_id.get_stream_id().to_string(), priority);
-          if let Some(track) = track {
-            let entry = StreamEntry { track: track.into(), written: 0, quic_id: send_stream.quic_id(), retransmitted: 0 };
-            self.stream_log.lock().unwrap().insert(stream_id.get_stream_id().to_string(), entry);
+    let key = stream_id.get_stream_id().to_string();
+    let send_stream_map = self.get_stream_map(stream_id);
+    let existing = send_stream_map.read().await.get(&key).cloned();
+    let send_stream = match existing {
+      Some(s) => {
+        debug!(
+          "open_stream | Send stream for {} already exists connection_id: {}",
+          stream_id, self.connection_id
+        );
+        s
+      }
+      None => {
+        // The table is not locked while the viewer makes room for one more stream: a viewer at its limit of streams (a browser
+        // allows about 100 at once, a scene has hundreds of tiles) held the lock for good here, and none of the streams it
+        // already had was written again
+        let mut send_stream = self
+          .connection
+          .open_uni()
+          .await
+          .map_err(|e| anyhow::anyhow!("Failed to open send stream: {:?}", e))?;
+        send_stream.set_priority(priority);
+        // another task may have opened the same stream meanwhile (a subscription set to forward again while its group
+        // arrives): that one stays, this one is dropped without a header
+        match send_stream_map.write().await.entry(key.clone()) {
+          std::collections::hash_map::Entry::Occupied(entered) => {
+            let _ = send_stream.reset(moqtail::model::error::StreamResetCode::Cancelled.to_u64());
+            return Ok(entered.get().clone());
           }
-          let s = Arc::new(Mutex::new(send_stream));
-          entry.insert(s.clone());
-          info!(
-            "open_stream | added send_stream to send streams ({}) connection_id: {}",
-            stream_id, self.connection_id
-          );
-          s
-        }
-        std::collections::hash_map::Entry::Occupied(s) => {
-          debug!(
-            "open_stream | Send stream for {} already exists connection_id: {}",
-            stream_id, self.connection_id
-          );
-          s.get().clone()
+          std::collections::hash_map::Entry::Vacant(entry) => {
+            self.stream_priorities.lock().unwrap().insert(key.clone(), priority);
+            if let Some(track) = track {
+              let log = StreamEntry { track: track.into(), written: 0, quic_id: send_stream.quic_id(), retransmitted: 0 };
+              self.stream_log.lock().unwrap().insert(key, log);
+            }
+            info!(
+              "open_stream | added send_stream to send streams ({}) connection_id: {}",
+              stream_id, self.connection_id
+            );
+            entry.insert(Arc::new(Mutex::new(send_stream))).clone()
+          }
         }
       }
     };

@@ -565,12 +565,22 @@ mod tests {
   /// A viewer's client on a real loopback connection (a `Subscription` needs one). The endpoints and the dialing
   /// side are returned to keep the connection open for the test body.
   async fn loopback_client(connection_id: usize) -> (Arc<MOQTClient>, wtransport::Connection, impl Sized) {
+    loopback_client_limited(connection_id, None).await
+  }
+
+  /// `uni_streams`: how many one-way streams the viewer lets the relay hold open at once (HTTP/3's own included), None = the default
+  async fn loopback_client_limited(connection_id: usize, uni_streams: Option<u32>) -> (Arc<MOQTClient>, wtransport::Connection, impl Sized) {
     let identity = Identity::self_signed(["localhost"]).unwrap();
     let hash = identity.certificate_chain().as_slice()[0].hash();
     let server = Endpoint::server(ServerConfig::builder().with_bind_default(0).with_identity(identity).build()).unwrap();
     let port = server.local_addr().unwrap().port();
-    let dialer =
-      Endpoint::client(ClientConfig::builder().with_bind_default().with_server_certificate_hashes([hash]).build()).unwrap();
+    let mut config = ClientConfig::builder().with_bind_default().with_server_certificate_hashes([hash]).build();
+    if let Some(n) = uni_streams {
+      let mut transport = wtransport::config::QuicTransportConfig::default();
+      transport.max_concurrent_uni_streams(n.into());
+      config.quic_config_mut().transport_config(Arc::new(transport));
+    }
+    let dialer = Endpoint::client(config).unwrap();
     let (accepted, dialed) = tokio::join!(
       async { server.accept().await.await.unwrap().accept().await.unwrap() },
       async { dialer.connect(format!("https://localhost:{port}")).await.unwrap() },
@@ -578,6 +588,31 @@ mod tests {
     let connection = Arc::new(TransportConnection::WebTransport(accepted));
     let client = MOQTClient::with_send_log(connection_id, connection, Arc::new(Setup::new(vec![])), Default::default(), None);
     (Arc::new(client), dialed, (server, dialer))
+  }
+
+  /// A browser lets the relay hold about 100 one-way streams open at once and Campus has 565 tiles: the open of the stream past the
+  /// limit waits for room. It held the viewer's stream table locked meanwhile, so no stream the viewer already had was written again.
+  #[tokio::test]
+  async fn a_stream_waiting_for_the_viewers_stream_limit_holds_no_lock() {
+    use crate::server::stream_id::StreamId;
+    use std::time::Duration;
+    let (client, _dialed, _connection_open) = loopback_client_limited(1, Some(6)).await;
+    let ids: Vec<StreamId> = (0..12).map(|track| StreamId::new_subgroup(track, 0, Some(0)).scoped_to(track)).collect();
+    let opens: Vec<_> = ids
+      .iter()
+      .cloned()
+      .map(|id| {
+        let client = client.clone();
+        tokio::spawn(async move { client.open_stream(&id, bytes::Bytes::from_static(b"header"), 0, None).await.is_ok() })
+      })
+      .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = opens.iter().filter(|open| !open.is_finished()).count();
+    assert!(waiting > 0 && waiting < ids.len(), "{waiting} of {} opens wait: the limit must stop some and not all", ids.len());
+    for id in &ids {
+      let looked_up = tokio::time::timeout(Duration::from_secs(1), client.get_stream(id)).await;
+      assert!(looked_up.is_ok(), "the stream table is locked by an open that waits for the viewer's stream limit");
+    }
   }
 
   fn subscribe(request_id: u64) -> Subscribe {
