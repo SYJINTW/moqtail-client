@@ -1,6 +1,9 @@
 // End-to-end run of the GS-MoQ web client on one machine: relay + publisher (target/release) + headless Chromium.
 //   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--size 1920x1080] --out <dir>
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
+//   --inspect <port>: the page in headless Chromium on this machine's GPU, kept open until Ctrl-C, with Chrome's remote debugging on
+//   that TCP port (localhost only): from a machine without a GPU, forward the port (ssh -L <port>:localhost:<port> <this machine>),
+//   open chrome://inspect in Chrome, add localhost:<port> under Configure, and inspect the page: its view is shown and takes the mouse.
 //   --host <name>: the name browsers reach the relay by (certificate and URL; default localhost); the relay then listens
 //   on every address and a remote browser needs UDP <port> open. The page itself is always opened as http://localhost:...
 //   (WebTransport needs a secure context, which plain http is only on localhost): from another machine, forward its
@@ -21,7 +24,7 @@ const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
     seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' },
-    serve: { type: 'boolean', default: false }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
+    serve: { type: 'boolean', default: false }, inspect: { type: 'string' }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
   },
 })
 const here = resolve(import.meta.dirname), repo = resolve(here, '../..'), out = resolve(a.out)
@@ -63,10 +66,16 @@ if (a.serve) {
   await new Promise(() => {})
 }
 // WebGL on the machine's GPU (ANGLE over EGL); headless Chromium's default is the CPU renderer, 30 s and more per frame at 6 M Gaussians
-const browser = await chromium.launch({ args: ['--use-angle=gl-egl', '--ignore-gpu-blocklist'] })
+const browser = await chromium.launch({ args: ['--use-angle=gl-egl', '--ignore-gpu-blocklist', ...(a.inspect ? [`--remote-debugging-port=${a.inspect}`] : [])] })
 const [width, height] = a.size.split('x').map(Number)
 const ctx = await browser.newContext({ viewport: { width, height } })
 const page = await ctx.newPage()
+if (a.inspect) {
+  await page.goto(url)
+  console.log(`page open in Chromium on this machine; chrome://inspect on localhost:${a.inspect} shows it (logs in ${out})`)
+  process.on('SIGINT', () => process.exit(0))
+  await new Promise(() => {})
+}
 const framesDir = join(out, 'frames'), frameTimes = []
 mkdirSync(framesDir, { recursive: true })
 const cdp = await ctx.newCDPSession(page)

@@ -30,6 +30,13 @@ On the server machine: `node e2e.mjs --serve --host <its name> --data <dataset> 
 reachable from the laptop. On the laptop: `ssh -L 5190:localhost:5190 <server machine>`, then open the printed URL
 (the page must come from localhost: WebTransport needs a secure context).
 
+## A laptop without a GPU: the browser on the server machine too
+
+`node e2e.mjs --inspect 9222 --size 1280x720 --data <dataset> --out <dir>` keeps the page open in headless Chromium on the
+server machine's GPU (the page held 4.8 GB of GPU memory at 4.8 M Gaussians) with Chrome's remote debugging on TCP 9222, localhost only.
+On the laptop: `ssh -L 9222:localhost:9222 <server machine>`, open `chrome://inspect` in Chrome, Configure, add
+`localhost:9222`, then inspect the page listed under Remote Target: its view is shown and takes the mouse.
+
 ## Headless check
 
 `node e2e.mjs --data <dataset> --trace <camera path json> --seconds 30 --out <dir>` (Playwright Chromium on the GPU):
