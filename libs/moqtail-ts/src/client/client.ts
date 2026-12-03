@@ -102,6 +102,9 @@ import {
 import { SendDatagramStream } from './datagram_stream'
 import { logger, LogLevel, setLogLevel, setLogEnabledModules } from '../util/logger'
 
+/** How long a subgroup stream with a Track Alias not yet established is held before it is a protocol violation. */
+const UNKNOWN_ALIAS_WAIT_MS = 2000
+
 /**
  * @public
  * Represents a Media Over QUIC Transport (MOQT) client session.
@@ -2349,6 +2352,14 @@ export class MOQtailClient {
           }
         }
 
+        // A subgroup can arrive before the SUBSCRIBE_OK that establishes its Track Alias: a relay that replays its cache sends
+        // it at once, on another stream. Hold the stream briefly instead of failing (draft-18 Section 11.4.2: "buffer it for a
+        // brief period to handle reordering with the control message that establishes the Track Alias").
+        for (let waited = 0; !subscription && waited < UNKNOWN_ALIAS_WAIT_MS; waited += 10) {
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          subscription = this.subscriptions.get(header.trackAlias)
+        }
+
         if (subscription) {
           subscription.streamsAccepted++
           let firstObjectId: bigint | null = null
@@ -2417,7 +2428,7 @@ export class MOQtailClient {
           return
         }
 
-        throw new ProtocolViolationError('MOQtailClient', 'No subscription for received track alias')
+        throw new ProtocolViolationError('MOQtailClient', `No subscription for received track alias ${header.trackAlias} (established: ${[...this.subscriptions.keys()].join(' ')})`)
       }
     } catch (error) {
       //this.disconnect()

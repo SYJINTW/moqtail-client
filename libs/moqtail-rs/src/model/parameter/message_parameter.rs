@@ -521,6 +521,13 @@ pub fn deserialize_message_parameters(
         type_value,
         value: bytes.get_u8() as u64,
       }
+    } else if is_location_message_param(type_value) {
+      let start = bytes.clone();
+      Location::deserialize(bytes)?;
+      KeyValuePair::Bytes {
+        type_value,
+        value: start.slice(..start.len() - bytes.len()),
+      }
     } else {
       KeyValuePair::deserialize_value(bytes, type_value)?
     };
@@ -546,6 +553,15 @@ pub fn deserialize_message_parameters(
 /// otherwise read them as varints and desync on any value >= 64.
 const fn is_uint8_message_param(type_value: u64) -> bool {
   matches!(type_value, 0x10 | 0x20 | 0x22)
+}
+
+/// LARGEST_OBJECT (0x09) is a bare Location, two varints with no length prefix
+/// (draft-ietf-moq-transport-18 Section 10.2.11: "is a Location"; Figure 4: the
+/// Value's encoding is the parameter's own). Its Type is odd, so the KVP parity
+/// rule would write and expect a length first: a SUBSCRIBE_OK for a track with
+/// objects then could not be read by an endpoint that follows the draft.
+const fn is_location_message_param(type_value: u64) -> bool {
+  type_value == 0x09
 }
 
 /// Serializes a slice of MessageParameters into delta-encoded wire bytes,
@@ -584,6 +600,9 @@ pub fn serialize_message_parameters(params: &[MessageParameter]) -> Result<Bytes
         buf.put_u8(byte);
       }
       KeyValuePair::VarInt { value, .. } => buf.put_vi(*value)?,
+      KeyValuePair::Bytes { value, .. } if is_location_message_param(type_value) => {
+        buf.extend_from_slice(value)
+      }
       KeyValuePair::Bytes { value, .. } => {
         buf.put_vi(value.len() as u64)?;
         buf.extend_from_slice(value);
@@ -675,6 +694,22 @@ mod tests {
     let token = AuthorizationToken::new_use_alias(42);
     let orig = MessageParameter::new_authorization_token(token);
     assert_eq!(roundtrip(orig.clone()), orig);
+  }
+
+  #[test]
+  fn largest_object_is_a_bare_location_on_the_wire() {
+    // LARGEST_OBJECT {1, 13} then EXPIRES 16 (Type 0x08 sorts first): 08 10 | delta 01, group 01, object 0d
+    let params = vec![
+      MessageParameter::new_largest_object(Location { group: 1, object: 13 }),
+      MessageParameter::new_expires(16),
+    ];
+    let wire = serialize_message_parameters(&params).unwrap();
+    assert_eq!(&wire[..], &[0x08, 0x10, 0x01, 0x01, 0x0d]);
+    let mut bytes = wire.clone();
+    let back = deserialize_message_parameters(&mut bytes, 2, ControlMessageType::SubscribeOk).unwrap();
+    assert_eq!(back.len(), 2);
+    assert!(back.contains(&params[0]) && back.contains(&params[1]));
+    assert!(!bytes.has_remaining());
   }
 
   #[test]
