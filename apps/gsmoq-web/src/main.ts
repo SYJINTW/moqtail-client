@@ -90,7 +90,25 @@ stage('streaming', '')
 const got = new Float64Array(names.length)
 const requestId: (bigint | undefined)[] = new Array(names.length)
 // the meshes held per track by MoQ object id: what an eviction removes
-const meshes: Map<number, SplatMesh>[] = names.map(() => new Map())
+const meshes: Map<number, { shown: SplatMesh | THREE.Points; rows: number }>[] = names.map(() => new Map())
+
+// points= in the URL: no splatting. Each Gaussian is drawn as one opaque point of that many pixels at its centre, in its base
+// colour: no blending and no depth sort, for a graphics chip that cannot fill the window with splats.
+const pointSize = Number(p.get('points') ?? 0)
+const pointMaterial = new THREE.PointsMaterial({ size: pointSize, sizeAttenuation: false, vertexColors: true })
+function pointCloud(mesh: SplatMesh): THREE.Points {
+  const n = mesh.packedSplats!.numSplats
+  const [position, color] = [new Float32Array(3 * n), new Float32Array(3 * n)]
+  mesh.packedSplats!.forEachSplat((i, center, _scales, _quaternion, _opacity, rgb) => {
+    center.toArray(position, 3 * i)
+    rgb.convertSRGBToLinear().toArray(color, 3 * i)
+  })
+  mesh.dispose()
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(position, 3))
+  geometry.setAttribute('color', new THREE.BufferAttribute(color, 3))
+  return new THREE.Points(geometry, pointMaterial)
+}
 const seconds = () => (performance.now() - stats.t0) / 1000
 
 async function receive(track: number, stream: ReadableStream<any>) {
@@ -112,19 +130,21 @@ async function receive(track: number, stream: ReadableStream<any>) {
       continue
     }
     stats.gaussians += rows
-    meshes[track].set(object, mesh)
-    scene.add(mesh)
+    const shown = pointSize > 0 ? pointCloud(mesh) : mesh
+    meshes[track].set(object, { shown, rows })
+    scene.add(shown)
   }
 }
 
 // The buffer evicted the objects of `track` from `from` on: they leave the scene and the track's SUBSCRIBE ends.
 function evict(track: number, from: number) {
-  for (const [object, mesh] of meshes[track]) {
+  for (const [object, { shown, rows }] of meshes[track]) {
     if (object < from) continue
-    stats.gaussians -= mesh.packedSplats!.numSplats
+    stats.gaussians -= rows
     stats.evicted += 1
-    scene.remove(mesh)
-    mesh.dispose()
+    scene.remove(shown)
+    if (shown instanceof THREE.Points) shown.geometry.dispose()
+    else shown.dispose()
     meshes[track].delete(object)
   }
   if (requestId[track] !== undefined) client.unsubscribe(requestId[track]!)
