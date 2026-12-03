@@ -47,6 +47,9 @@ const trace: Trace | null = p.get('trace') ? await getJson(p.get('trace')!) : nu
 const width = innerWidth, height = innerHeight
 const fovX = trace?.camera_angle_x ?? Math.PI / 2
 const renderer = new THREE.WebGLRenderer({ preserveDrawingBuffer: true })
+// scale= in the URL: the share of the window's pixels drawn per side (0.5 = a quarter of the pixels, shown enlarged), for a
+// graphics chip that cannot fill the window with splats fast enough. The ranking still sees the window's size.
+renderer.setPixelRatio(Number(p.get('scale') ?? 1))
 renderer.setSize(width, height)
 document.body.appendChild(renderer.domElement)
 const scene = new THREE.Scene()
