@@ -206,15 +206,26 @@ function keyboard() {
   controls.target.copy(camera.position).add(look)
 }
 
+// What a slow page is slow at, read on the device itself: who draws (a software renderer's name here means the browser is not
+// using the graphics chip) and how long the main thread was held by tasks over 50 ms in the last second (Chromium only)
+const gl = renderer.getContext()
+const info = gl.getExtension('WEBGL_debug_renderer_info')
+const drawnBy = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+let [stalled, stall] = [0, '']
+if (PerformanceObserver.supportedEntryTypes?.includes('longtask'))
+  new PerformanceObserver((l) => l.getEntries().forEach((e) => (stalled += e.duration))).observe({ entryTypes: ['longtask'] })
 let [fps, drawn, since] = [0, 0, performance.now()]
 renderer.setAnimationLoop(() => {
   drawn += 1
-  if (performance.now() - since >= 1000) [fps, drawn, since] = [drawn, 0, performance.now()]
+  if (performance.now() - since >= 1000) {
+    if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) stall = `  main thread held ${stalled.toFixed(0)} ms of the last second`
+    ;[fps, drawn, since, stalled] = [drawn, 0, performance.now(), 0]
+  }
   if (trace) pose()
   keyboard()
   controls?.update()
   renderer.render(scene, camera)
   const s = (performance.now() - stats.t0) / 1000
   const held = bufferMb > 0 ? `  held ${((stats.gaussians * 236) / 1e6).toFixed(0)} of ${bufferMb} MB, ${stats.evicted} objects evicted` : ''
-  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s  ${fps} frames/s${held}`
+  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s  ${fps} frames/s${held}\ndrawn by ${drawnBy}${stall}`
 })
