@@ -53,8 +53,11 @@ const scene = new THREE.Scene()
 scene.add(new SparkRenderer({ renderer }))
 // NeRF camera-to-world = three.js camera convention (looks along -z, y up); three wants the vertical field of view
 const camera = new THREE.PerspectiveCamera((2 * Math.atan(Math.tan(fovX / 2) / (width / height)) * 180) / Math.PI, width / height, 0.01, 1000)
+// Free view: the scene's own up (catalog `up`; near -y in the Mip-NeRF 360 scenes, so three's +y showed them upside down), set before
+// the orbit control reads it; start 5 units out along the catalog's first horizontal direction, a little above, looking at the origin
+if (!trace && catalog.up) camera.up.fromArray(catalog.up)
 const controls = trace ? null : new OrbitControls(camera, renderer.domElement)
-if (!trace) camera.position.set(0, 0, 5)
+if (!trace) camera.position.fromArray(catalog.azimuth_basis?.[0] ?? [0, 0, 1]).multiplyScalar(5).addScaledVector(camera.up, 1)
 
 async function makeRanker() {
   if (p.get('rank') === 'all') return null
@@ -203,12 +206,15 @@ function keyboard() {
   controls.target.copy(camera.position).add(look)
 }
 
+let [fps, drawn, since] = [0, 0, performance.now()]
 renderer.setAnimationLoop(() => {
+  drawn += 1
+  if (performance.now() - since >= 1000) [fps, drawn, since] = [drawn, 0, performance.now()]
   if (trace) pose()
   keyboard()
   controls?.update()
   renderer.render(scene, camera)
   const s = (performance.now() - stats.t0) / 1000
   const held = bufferMb > 0 ? `  held ${((stats.gaussians * 236) / 1e6).toFixed(0)} of ${bufferMb} MB, ${stats.evicted} objects evicted` : ''
-  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s${held}`
+  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s  ${fps} frames/s${held}`
 })
