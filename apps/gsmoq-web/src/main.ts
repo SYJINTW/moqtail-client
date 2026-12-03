@@ -23,6 +23,14 @@ const ns = p.get('ns') ?? 'mymoqtail'
 // stage: how far start-up got (e2e.mjs logs it)
 const stats = { stage: 'catalog', objects: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0 }
 ;(window as any).GSMOQ = stats
+const hud = document.createElement('pre')
+hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
+document.body.appendChild(hud)
+const stage = (name: string, text: string) => {
+  stats.stage = name
+  hud.textContent = text
+}
+stage('catalog', `loading the catalog from ${data}`)
 type Trace = { camera_angle_x: number; fps?: number; frames: { transform_matrix: number[][] }[] }
 const getJson = async (u: string) => (await fetch(u)).json()
 const catalogText = await (await fetch(data + 'catalog.json')).text()
@@ -52,17 +60,20 @@ async function makeRanker() {
   const modelText = await (await fetch(data + `model${suffix}.txt`)).text()
   return new Ranker(catalogText, specText, modelText, width, height, fovX, 'share', ext ? 'extent' : 'cell')
 }
-stats.stage = 'ranker'
+stage('ranker', 'loading the tile quality model')
 const ranker = await makeRanker()
-stats.stage = 'connect'
+stage('connect', `connecting to the relay at ${relay} (QUIC over UDP: the port must be reachable from this machine)`)
 
 const client = await MOQtailClient.new({
   url: relay,
   transportOptions: p.get('hash')
     ? { serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(p.get('hash')!), (c) => c.charCodeAt(0)) }] }
     : {},
+}).catch((e) => {
+  hud.textContent = `cannot reach the relay at ${relay}: ${e}`
+  throw e
 })
-stats.stage = 'streaming'
+stage('streaming', '')
 const got = new Float64Array(names.length)
 const requestId: (bigint | undefined)[] = new Array(names.length)
 
@@ -128,9 +139,6 @@ setInterval(() => {
   }
 }, LOOP_MS)
 
-const hud = document.createElement('pre')
-hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
-document.body.appendChild(hud)
 renderer.setAnimationLoop(() => {
   if (trace) pose()
   controls?.update()
