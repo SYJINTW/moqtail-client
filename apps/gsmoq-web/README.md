@@ -24,6 +24,20 @@ cd apps/gsmoq-web && node e2e.mjs --serve --data ~/gsmoq/bicycle --out /tmp/gsmo
 Open the printed `http://localhost:...` URL in Chrome (or Safari 26.4+). It carries the relay's certificate hash, so no
 certificate setup is needed. Drag to orbit; `&trace=/trace.json` with `--trace <camera path json>` replays a path instead.
 
+## The page's URL settings
+
+The bare page URL works: the page takes the relay's address and certificate hash from the page server that `e2e.mjs` started.
+
+- `buffer_mb=N`: limit on what the page holds, MB of decoded Gaussians (236 B each); ours' eviction per MoQ object. Default 250; `0` = no limit. The page costs about 1 kB of graphics memory per Gaussian (4.8 GB at 4.8 M on an RTX 3090).
+- `points=N`: no splatting, each Gaussian one opaque point of N pixels (a graphics chip too weak to splat: Intel HD Graphics drew 5 to 10 frames a second at 0.42 M Gaussians).
+- `scale=F`: draw F of the window's pixels per side, shown enlarged.
+- `record=1` or `record=<name>`: the viewer's pose 15 times a second as a camera path file (`camera_angle_x`, `fps`, `frames[].t`, `frames[].transform_matrix`: NeRF camera-to-world, row-major, as `data/traces`), kept by the page server in `--record-dir` (default `<out>/view_traces`) and sent every 5 s. The same file replays with `--trace`.
+- `trace=/trace.json` (with `--trace`), `rank=all`, `box=extent`, `model=NAME`, `relay=`, `hash=`.
+
+Keys in the free view: W A S D move, Q E down and up, arrow keys turn, Shift 4x; the mouse orbits. The status line shows Gaussians held, MB received, frames a second, MB held of the limit and objects evicted, the WebGL renderer's name, and (Chromium) the ms of the last second the main thread was held.
+
+A second machine views the same relay: `ssh -L 5190:localhost:5190 <server machine>` there too, then the page URL; the relay serves every viewer.
+
 ## Laptop browser, relay and server on another machine
 
 On the server machine: `node e2e.mjs --serve --host <its name> --data <dataset> --out <dir>`; it needs UDP port 4790

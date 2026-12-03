@@ -200,6 +200,26 @@ setInterval(() => {
   }
 }, LOOP_MS)
 
+// record= in the URL: the viewer's pose, 15 times a second (our camera paths' rate), as a camera path file of the kind the page
+// replays (trace=) and the renderer and scorer read (data/traces: camera_angle_x, frames[].transform_matrix = NeRF camera-to-world,
+// row-major, the camera looking along -z with y up). Sent whole to the page server every 5 s, which keeps it as <name>.json;
+// record=1 names it by start time and a random tag, record=<name> by that name.
+const RECORD_FPS = 15
+let recorded = ''
+if (p.get('record')) {
+  const tag = p.get('record') === '1' ? `${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}_${Math.random().toString(36).slice(2, 8)}` : p.get('record')!
+  const path = { camera_angle_x: fovX, fps: RECORD_FPS, image_size: [width, height], scene: catalog.scene, started: new Date().toISOString(), frames: [] as object[] }
+  const start = performance.now()
+  setInterval(() => {
+    const m = pose()
+    path.frames.push({ frame_index: path.frames.length, t: (performance.now() - start) / 1000, transform_matrix: [0, 4, 8, 12].map((r) => m.slice(r, r + 4)) })
+  }, 1000 / RECORD_FPS)
+  setInterval(async () => {
+    const r = await fetch(`/record/${tag}`, { method: 'PUT', body: JSON.stringify(path) }).catch(() => null)
+    recorded = `\nrecording ${path.frames.length} poses as ${tag}.json${r?.ok ? '' : ' (NOT SAVED: the page server refused it)'}`
+  }, 5000)
+}
+
 // Keyboard beside the mouse: W A S D move, Q E down and up, arrows turn, Shift faster. The orbit centre moves with the camera.
 const MOVE_PER_S = 1.0 // scene units
 const TURN_PER_S = 0.8 // rad
@@ -250,5 +270,5 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera)
   const s = (performance.now() - stats.t0) / 1000
   const held = bufferMb > 0 ? `  held ${((stats.gaussians * 236) / 1e6).toFixed(0)} of ${bufferMb} MB, ${stats.evicted} objects evicted` : ''
-  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s  ${fps} frames/s${held}\ndrawn by ${drawnBy}${stall}`
+  hud.textContent = `${(stats.gaussians / 1e6).toFixed(2)} M Gaussians  ${(stats.bytes / 1e6).toFixed(1)} MB received  ${((stats.bytes * 8) / 1e6 / s).toFixed(1)} Mbit/s  ${s.toFixed(0)} s  ${fps} frames/s${held}\ndrawn by ${drawnBy}${stall}${recorded}`
 })

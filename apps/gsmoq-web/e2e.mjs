@@ -2,6 +2,7 @@
 //   node e2e.mjs --data <dataset dir> [--trace <camera path json>] [--seconds 30] [--port 4790] [--rank all] [--box extent] [--model NAME] [--buffer-mb MB] [--size 1920x1080] --out <dir>
 //   --buffer-mb: limit on what the page holds, MB of decoded Gaussians (the page's buffer_mb=; ours' eviction per MoQ object); the page's
 //   own default is 250, 0 = it holds everything.
+//   --record-dir: where the camera paths of viewers who open the page with record= are kept (default <out>/view_traces).
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
 //   --inspect <port>: the page in headless Chromium on this machine's GPU, kept open until Ctrl-C, with Chrome's remote debugging on
 //   that TCP port (localhost only): from a machine without a GPU, forward the port (ssh -L <port>:localhost:<port> <this machine>),
@@ -25,7 +26,7 @@ import { chromium } from 'playwright'
 const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
-    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' },
+    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' }, 'record-dir': { type: 'string' },
     serve: { type: 'boolean', default: false }, inspect: { type: 'string' }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
   },
 })
@@ -59,6 +60,7 @@ start('publisher', join(repo, 'target/release/origin-edge'),
 while (!existsSync(join(out, 'publisher', 'READY'))) await sleep(200)
 
 process.env.GSMOQ_DATA = resolve(a.data)
+process.env.GSMOQ_RECORD_DIR = resolve(a['record-dir'] ?? join(out, 'view_traces'))
 process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`, hash })
 if (a.trace) process.env.GSMOQ_TRACE = resolve(a.trace)
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })

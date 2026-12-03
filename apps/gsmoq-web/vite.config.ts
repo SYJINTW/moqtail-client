@@ -1,8 +1,9 @@
 // GSMOQ_DATA: dataset folder served at /data/ (catalog.json, tile_model_online<suffix>.json; its model_txt at /data/model<suffix>.txt,
 // suffix '' | _extent | _<exported model's name>); GSMOQ_TRACE: camera path served at /trace.json; GSMOQ_RELAY: the relay's URL and
-// certificate hash as JSON, served at /relay.json (the page's defaults: the bare page URL then works, no hash to copy).
+// certificate hash as JSON, served at /relay.json (the page's defaults: the bare page URL then works, no hash to copy);
+// GSMOQ_RECORD_DIR: where a viewer's recorded camera path is kept (PUT /record/<name>, the page's record=).
 import { defineConfig } from 'vite'
-import { createReadStream, existsSync, readFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 export default defineConfig({
@@ -14,6 +15,12 @@ export default defineConfig({
         server.middlewares.use((req, res, next) => {
           const url = decodeURIComponent((req.url ?? '').split('?')[0])
           const data = process.env.GSMOQ_DATA
+          const record = /^\/record\/([\w-]{1,64})$/.exec(url)
+          if (req.method === 'PUT' && record && process.env.GSMOQ_RECORD_DIR) {
+            mkdirSync(process.env.GSMOQ_RECORD_DIR, { recursive: true })
+            req.pipe(createWriteStream(join(process.env.GSMOQ_RECORD_DIR, `${record[1]}.json`))).on('finish', () => res.end())
+            return
+          }
           let file: string | undefined
           if (url === '/relay.json') {
             res.statusCode = process.env.GSMOQ_RELAY ? 200 : 404
