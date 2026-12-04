@@ -29,6 +29,9 @@ Conda: any install of yours (`conda --version`); the environments below go under
 
 ```bash
 cd $W && git clone git@github.com:SYJINTW/moqtail-client.git && cd moqtail-client
+# not yet a collaborator of the private GitHub repo: clone a copy on the same machine instead, and switch later
+#   git clone --no-hardlinks -b main /mnt/data1/samk/gs-quic/GS-MOQT/moqtail-client && cd moqtail-client
+#   git remote set-url origin git@github.com:SYJINTW/moqtail-client.git
 git checkout -b <your branch>
 cd apps/relay/cert && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
   -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout key.pem -out cert.pem && cd ../../..
