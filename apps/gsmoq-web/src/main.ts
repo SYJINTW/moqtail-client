@@ -28,10 +28,10 @@ const bufferMb = Number(p.get('buffer_mb') ?? 250)
 // requests= in the URL: most SUBSCRIBEs open at once. A browser lets the relay hold a limited number of streams open (Chromium: the relay
 // got 101 open of the 565 it wanted, Campus 2026-12-03) and a SUBSCRIBE's stream stays open until the page ends it; 90 leaves room for
 // the streams of requests just ended. Measured range: output/experiments/2026-12-03_web_client_campus_stress.
-// request= in the URL: how a tile is asked for. fetch: a Standalone FETCH of the tile's one group from the first object not held, as the
+// request= in the URL: how a tile is asked for. fetch (default): a Standalone FETCH of the tile's one group from the first object not held, as the
 // Rust viewers (draft-18: objects that already exist come by FETCH; its stream ends by itself after the last object). subscribe: a
 // SUBSCRIBE from that object, which only a relay that replays its cache on SUBSCRIBE (ours) serves, and whose stream stays open.
-const byFetch = (p.get('request') ?? 'subscribe') === 'fetch'
+const byFetch = (p.get('request') ?? 'fetch') === 'fetch'
 const maxRequests = Math.max(1, Math.floor(Number(p.get('requests') ?? 90)) || 90)
 
 // stage: how far start-up got (e2e.mjs logs it)
