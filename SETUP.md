@@ -15,7 +15,7 @@ Check each; on mario all are there.
 ```bash
 W=/mnt/data1/<you>
 cat >> ~/.bashrc <<EOF
-export RUSTUP_HOME=$W/.tools/rustup CARGO_HOME=$W/.tools/cargo PATH=$W/.tools/cargo/bin:\$PATH
+export W=$W RUSTUP_HOME=$W/.tools/rustup CARGO_HOME=$W/.tools/cargo PATH=$W/.tools/cargo/bin:\$PATH
 export CONDA_PKGS_DIRS=$W/.tools/conda_pkgs PIP_CACHE_DIR=$W/.tools/pip_cache XDG_CACHE_HOME=$W/.cache
 EOF
 source ~/.bashrc
@@ -52,11 +52,17 @@ for r in diff-gaussian-rasterization-lapisgs diff-gaussian-rasterization simple-
 conda create -y -p $W/envs/gsmoq-tools python=3.11 pyyaml pandas numpy scipy matplotlib
 ```
 
-Then in `testbed/config/gsmoqt.yaml` set `machine.python: <W>/envs/gsmoq/bin/python` (commit it on your branch). Check: `$W/envs/gsmoq/bin/python testbed/edge/scheduler.py --help`.
+Then point the config at your environment, check that the selector starts, and commit the config on your branch:
+
+```bash
+sed -i "s#^  python: .*#  python: $W/envs/gsmoq/bin/python#" testbed/config/gsmoqt.yaml
+$W/envs/gsmoq/bin/python testbed/edge/scheduler.py --help > /dev/null && echo selector ok
+git commit -am "machine.python: my environment"
+```
 
 ## 5. Data
 
-Inputs live in `testbed/data/` (gitignored). Copy what you run from a machine that has the datasets; the copy is self-contained (no link back, paths inside rewritten), so later changes there do not reach you. On mario, Campus for ours and VCUTS (about 55 GB):
+Inputs live in `testbed/data/` (gitignored). Copy what you run from a machine that has the datasets; the copy is self-contained (no link back, paths inside rewritten), so later changes there do not reach you. On mario, Campus for ours and VCUTS (41 GB; 10 to 60 minutes, depending on what else reads the disk):
 
 ```bash
 $W/envs/gsmoq-tools/bin/python testbed/edge/copy_data.py /mnt/data1/samk/gs-quic/GS-MOQT/data testbed/data \
@@ -89,21 +95,24 @@ experiment:
 EOF
 ```
 
-- Port slot: slot `k` uses relay ports from 4433 + 100 k; two runs on one slot collide. On mario slots 0-9 are samk's; take 10 and up, one per run at a time.
-- GPU: `nvidia-smi` first; `python3 testbed/edge/gpu_free.py <gpu>` refuses one any process uses.
-- No root shaping (section 1 skipped): add `network: {shape: false}` by editing that key in the copy.
+Then open `$E/scripts/config.yaml` and replace the two `<...>`:
 
-Start detached (the unit gets no login environment: the Rust and Python paths are passed), then wait for it:
+- `<a free GPU>`: a GPU nobody uses: `nvidia-smi`, or `python3 testbed/edge/gpu_free.py <gpu>` (prints who uses it, or nothing if free).
+- `<your port slot>`: slot `k` uses relay ports from 4433 + 100 k; two runs on one slot collide. On mario slots 0-9 are samk's; take 10 and up, a different one for each run that streams at the same time.
+- Without the root steps of section 1 (tc shaping): in the same file, under `network:`, set `shape: false`.
+
+Start it detached, as a systemd user service, so it keeps running if you log out (the service gets no login environment, so the Rust and Python paths are passed). It takes about 25 minutes: the first part builds and copies the binaries into `$E/bin`, then each method streams 60 s plus its start-up.
 
 ```bash
 systemd-run --user --unit=campus_first -p MemoryMax=60G -E RUSTUP_HOME=$RUSTUP_HOME -E CARGO_HOME=$CARGO_HOME \
   -E PATH=$W/envs/gsmoq-tools/bin:$W/.tools/cargo/bin:/usr/local/bin:/usr/bin:/bin \
   $W/envs/gsmoq-tools/bin/python $PWD/testbed/edge/run_experiment.py $E --sanity
-$W/envs/gsmoq-tools/bin/python testbed/edge/wait_units.py campus_first
-tail $E/logs/status.log
+tail -f $E/logs/status.log     # progress; Ctrl-C stops only the tail
 ```
 
-`--sanity` streams the first path of each job; a run counts only if its checks pass (`PASSED` in the run folder, `priority_check.json`). Scoring: `testbed/edge/score_runs.py $E/runs --gpus <gpu> --logs $E/logs` with the tools Python. Runs: `$E/runs/<variant>/<scene>/<cap>mbps/<method>/path<p>/`.
+It is done when the log says `streaming done: 2 of 2 runs, 2 passed`. `--sanity` streams the first camera path of each job; a run counts only if its checks pass (`PASSED` in the run folder, details in `priority_check.json`). Runs: `$E/runs/<scene>/<cap>mbps/<method>/path<p>/` (one viewer folder each, the server's logs in `server/`). Stop a run: `systemctl --user stop campus_first`.
+
+Scoring (PSNR, SSIM, LPIPS, VMAF against the full scene): `$W/envs/gsmoq-tools/bin/python testbed/edge/score_runs.py $E/runs --gpus <gpu> --logs $E/logs`.
 
 ## Errors seen
 
