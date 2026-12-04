@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from methods import internal  # noqa: E402
+from methods import dataset, internal  # noqa: E402
 
 PACE_WHEN_NOT_RECORDED = 0.95  # network.relay_pace (now payload_share) while Exp. 1 ran; run.json had no pace key then
 SESSION_S = 40.0
@@ -79,7 +79,7 @@ def scene_bytes(rj: dict, cat: dict) -> float:
     if cat.get('coded_bytes'):
         return sum(cat['coded_bytes']) / d
     if rj.get('decoded_ply'):  # SPZ in the server: same per-Gaussian codec as the scene's SPZ datasets
-        c = json.load(open(Path(rj['catalog']).parents[1] / f'{rj["scene"]}_client_tiles_energy_spz8-8' / 'catalog.json'))
+        c = json.load(open(Path(rj['catalog']).parents[1] / dataset(rj['scene'], 'single_order', 'spz8-8').name / 'catalog.json'))  # ours' dataset
         return sum(c['coded_bytes']) + 4 * n + 4 * math.ceil(n / 1024)
     return n * (cat['row_bytes'] + (4 if rj['method'] in ('global', 'tile_partial', 'vd_lod') else 0))
 
