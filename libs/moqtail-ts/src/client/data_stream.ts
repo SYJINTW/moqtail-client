@@ -112,6 +112,15 @@ function withTimeout<T>(promise: Promise<T>, ms?: number, errorMsg?: string): Pr
 }
 
 export class RecvStream {
+  /** Bytes read off every data stream of the page so far: set beside the peer's bytes sent, what the browser holds unread. */
+  static bytesRead = 0
+  bytes = 0
+  lastReadAt = 0
+  readWaiting = false
+  /** The request whose objects this stream carries, once the client has matched it to one. */
+  requestId: bigint | undefined = undefined
+  /** This side asked the peer to stop sending on it (stopSending). */
+  stopped = false
   readonly stream: ReadableStream<FetchObject | SubgroupObject>
   readonly #partialDataTimeout: number | undefined
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>
@@ -166,6 +175,7 @@ export class RecvStream {
         }
 
         const { done, value } = readResult
+        if (value) RecvStream.bytesRead += value.byteLength
         if (done) {
           throw new ProtocolViolationError(
             'RecvStream.new',
@@ -243,6 +253,7 @@ export class RecvStream {
         }
         let readResult: ReadableStreamReadResult<Uint8Array>
 
+        this.readWaiting = true
         if (this.#partialDataTimeout) {
           readResult = await withTimeout(
             this.#reader.read(),
@@ -252,9 +263,20 @@ export class RecvStream {
         } else {
           readResult = await this.#reader.read()
         }
+        this.readWaiting = false
 
         const { done, value } = readResult
+        if (value) {
+          RecvStream.bytesRead += value.byteLength
+          this.bytes += value.byteLength
+          this.lastReadAt = performance.now()
+        }
         if (done) {
+          // stopped by this side: a cancelled reader reads done, mid-object or not
+          if (this.stopped) {
+            controller.close()
+            break
+          }
           if (this.#internalBuffer.remaining > 0) {
             logger.error(
               'data_stream',
@@ -297,6 +319,7 @@ export class RecvStream {
   /** Asks the peer to stop sending on this stream, reporting `code` (§3.3.3). */
   async stopSending(code: StreamResetCode): Promise<void> {
     logger.debug('data_stream', `RecvStream stopSending type=${this.header.type} code=${code}`)
+    this.stopped = true
     await this.#reader.cancel(streamResetReason(code)).catch(() => {})
   }
 }

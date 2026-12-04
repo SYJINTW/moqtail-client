@@ -160,6 +160,12 @@ pub struct PathStats {
     pub buffered_data: u64,
     /// One-way streams this side may still open under the peer's MAX_STREAMS
     pub uni_streams_left: u64,
+    /// This side's one-way streams still sending, stopped by the peer (STOP_SENDING) but neither reset nor finished, and
+    /// finished with data or the FIN not yet acknowledged
+    pub uni_streams_by_state: [u64; 3],
+    /// Stream bytes this side has written so far, sent or still queued; what counts against the peer's MAX_DATA (bytes of
+    /// reset streams never sent excluded)
+    pub stream_data_written: u64,
     /// Refills that ended a pacing wait at or after its deadline
     pub pacer_late_wakes: u64,
     /// Time between the deadline and the wake, summed over `pacer_late_wakes`

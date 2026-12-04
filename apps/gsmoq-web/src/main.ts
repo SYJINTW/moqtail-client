@@ -10,7 +10,7 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { PackedSplats, SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
-import { MOQtailClient, FullTrackName, Location, FilterType, FetchType, GroupOrder } from 'moqtail'
+import { MOQtailClient, FullTrackName, Location, FilterType, FetchType, GroupOrder, RecvStream } from 'moqtail'
 // built by `wasm-pack build libs/gsmoq-rank-wasm --target web --release --out-dir pkg`
 import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank_wasm.js'
 
@@ -40,9 +40,9 @@ const maxRequests = Math.max(1, Math.floor(Number(p.get('requests') ?? 90)) || 9
 // stuck: SUBSCRIBEs unanswered for over 5 s right now
 // meshes, textures, programs, js_heap_mb: what the page holds for drawing (renderer batches in the scene, three.js's count of GPU
 // textures and of compiled shader programs, the JavaScript heap; Chromium only)
-// streams_*: the client library's count of incoming data streams (accepted, read to their end, reset by the relay, left by a handler
-// that threw); sent: requests whose SUBSCRIBE or FETCH this side has written (asked counts them before that)
-const stats = { stage: 'catalog', streams_accepted: 0, streams_ended: 0, streams_reset: 0, streams_failed: 0, streams_waiting: 0, sent: 0, meshes: 0, textures: 0, programs: 0, js_heap_mb: 0, stuck: 0, asked: 0, answered: 0, objects: 0, refused: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0, frames: 0, longtask_ms: 0 }
+// streams_*: the client library's count of incoming data streams (accepted, read to their end, reset by the relay, stopped by the page
+// when it ended their request, left by a handler that threw); sent: requests whose SUBSCRIBE or FETCH this side has written (asked counts them before that)
+const stats = { stage: 'catalog', streams_accepted: 0, streams_ended: 0, streams_reset: 0, streams_stopped: 0, streams_failed: 0, streams_waiting: 0, stream_mb_read: 0, sent: 0, meshes: 0, textures: 0, programs: 0, js_heap_mb: 0, stuck: 0, asked: 0, answered: 0, objects: 0, refused: 0, gaussians: 0, bytes: 0, t0: performance.now(), failed: 0, evicted: 0, frames: 0, longtask_ms: 0 }
 ;(window as any).GSMOQ = stats
 const hud = document.createElement('pre')
 hud.style.cssText = `position:fixed;top:0;left:0;margin:4px;color:#fff;font:${Math.max(12, Math.round(innerHeight / 45))}px monospace;text-shadow:0 0 2px #000`
@@ -237,6 +237,10 @@ const unanswered = new Map<number, number>()
 setInterval(() => {
   const late = [...unanswered].filter(([, t]) => performance.now() - t > 5000)
   if (late.length > stats.stuck) console.warn(`SUBSCRIBE unanswered for 5 s: ${late.map(([i]) => names[i]).join(' ')}`)
+  if (late.length && !stats.stuck) { // the data streams the page holds when its requests stop being answered: what each has read, how long ago
+    const now = performance.now()
+    console.warn(`open data streams at the first unanswered request: ${JSON.stringify([...client.openDataStreams].map((r) => ({ alias: String((r.header as any).trackAlias ?? ''), kb: Math.round(r.bytes / 1e3), idle_ms: Math.round(now - r.lastReadAt), waiting: r.readWaiting })))}`)
+  }
   stats.stuck = late.length
 }, 1000)
 
@@ -362,7 +366,7 @@ renderer.setAnimationLoop(() => {
     if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) stall = `  main thread held ${stalled.toFixed(0)} ms of the last second`
     ;[fps, drawn, since, stalled] = [drawn, 0, performance.now(), 0]
     const ds = client.dataStreams
-    Object.assign(stats, { streams_accepted: ds.accepted, streams_ended: ds.ended, streams_reset: ds.reset, streams_failed: ds.failed, streams_waiting: ds.waiting, sent: client.requestStreamsOpened, meshes: scene.children.length, textures: renderer.info.memory.textures, programs: renderer.info.programs?.length ?? 0, js_heap_mb: Math.round(((performance as any).memory?.usedJSHeapSize ?? 0) / 1e6) })
+    Object.assign(stats, { streams_accepted: ds.accepted, streams_ended: ds.ended, streams_reset: ds.reset, streams_stopped: ds.stopped, streams_failed: ds.failed, streams_waiting: ds.waiting, stream_mb_read: Math.round(RecvStream.bytesRead / 1e4) / 100, sent: client.requestStreamsOpened, meshes: scene.children.length, textures: renderer.info.memory.textures, programs: renderer.info.programs?.length ?? 0, js_heap_mb: Math.round(((performance as any).memory?.usedJSHeapSize ?? 0) / 1e6) })
   }
   if (trace) pose()
   keyboard()

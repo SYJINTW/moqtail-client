@@ -473,14 +473,36 @@ fn stop_stream() {
     );
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
+    // answered by RESET_STREAM on receipt (RFC 9000 Section 3.5), which the peer has acknowledged: the stream is gone
     assert_matches!(
         pair.client_send(client_ch, s).write(b"foo"),
-        Err(WriteError::Stopped(ERROR))
+        Err(WriteError::ClosedStream)
     );
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::Stopped(ERROR))
+        Err(FinishError::ClosedStream)
     );
+}
+
+#[test]
+fn stop_is_answered_by_reset() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    // The application writes once and then never touches the stream again: no write, finish or reset that could
+    // learn of the stop.
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"hello").unwrap();
+    pair.drive();
+    assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
+    pair.server_recv(server_ch, s).stop(VarInt(42)).unwrap();
+    pair.drive();
+
+    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.reset_stream, 1);
+    assert_eq!(pair.server_conn_mut(server_ch).stats().frame_rx.reset_stream, 1);
+    // the stream is closed on both sides: its credit comes back to the client
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.uni_streams_by_state, [0, 0, 0]);
 }
 
 #[test]
@@ -2129,9 +2151,10 @@ fn stop_before_finish() {
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
     pair.drive();
 
+    // answered by RESET_STREAM on receipt (RFC 9000 Section 3.5), which the peer has acknowledged: the stream is gone
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::Stopped(ERROR))
+        Err(FinishError::ClosedStream)
     );
 }
 

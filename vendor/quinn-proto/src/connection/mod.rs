@@ -1326,7 +1326,7 @@ impl Connection {
         stats.path.pacer_late = pacer.late;
         stats.path.current_mtu = self.path.mtud.current_mtu();
         stats.path.packet_threshold = self.spaces[SpaceId::Data].packet_threshold;
-        (stats.path.send_credit, stats.path.buffered_data, stats.path.uni_streams_left) = self.streams.flow_stats();
+        (stats.path.send_credit, stats.path.buffered_data, stats.path.uni_streams_left, stats.path.uni_streams_by_state, stats.path.stream_data_written) = self.streams.flow_stats();
 
         stats
     }
@@ -2961,6 +2961,17 @@ impl Connection {
                         ));
                     }
                     self.streams.received_stop_sending(id, error_code);
+                    // RFC 9000 Section 3.5: a STOP_SENDING on a stream in the "Ready" or "Send" state MUST be answered
+                    // by RESET_STREAM; QUICHE does so itself (QuicStream::OnStopSending -> MaybeSendRstStream). Left to
+                    // the application, a stream it no longer writes to is never reset: the peer keeps it open, with its
+                    // stream credit and the bytes it holds of the connection window, until the connection ends (a
+                    // browser viewer of the relay stalled so). Only streams this side opened that still send (finished
+                    // ones with everything sent may wait for their acknowledgements, Section 3.5); the send half of a
+                    // peer's stream is the application's once accepted. A later finish answers Stopped until
+                    // the reset is acknowledged, ClosedStream after (a write answers ClosedStream at once).
+                    if self.streams.stopped_while_sending(id) {
+                        let _ = self.send_stream(id).reset(error_code);
+                    }
                 }
                 Frame::RetireConnectionId { sequence } => {
                     let allow_more_cids = self

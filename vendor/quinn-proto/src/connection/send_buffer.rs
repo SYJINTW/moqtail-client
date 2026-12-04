@@ -163,13 +163,17 @@ impl SendBuffer {
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
-    pub(super) fn discard(&mut self) {
+    /// Drops every byte, and forgets those never sent as if they had not been written: a reset stream's final size is the
+    /// bytes sent (RFC 9000 Section 4.5). Returns how many were never sent.
+    pub(super) fn discard(&mut self) -> u64 {
+        let never_sent = self.offset - self.unsent;
         *self = Self {
-            offset: self.offset,
-            unsent: self.offset,
+            offset: self.unsent,
+            unsent: self.unsent,
             retransmitted: self.retransmitted,
             ..Self::default()
         };
+        never_sent
     }
 
     /// Queue a range of sent but unacknowledged data to be retransmitted

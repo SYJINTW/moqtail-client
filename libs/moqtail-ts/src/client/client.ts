@@ -106,6 +106,9 @@ import { logger, LogLevel, setLogLevel, setLogEnabledModules } from '../util/log
 /** How long a subgroup stream with a Track Alias not yet established is held before it is a protocol violation. */
 const UNKNOWN_ALIAS_WAIT_MS = 2000
 
+/** A data stream ended because this side stopped it when its request ended: an ordinary end, not a failure. */
+class StoppedByUsError extends Error {}
+
 /**
  * @public
  * Represents a Media Over QUIC Transport (MOQT) client session.
@@ -178,10 +181,12 @@ export class MOQtailClient {
    */
   readonly requests: Map<bigint, MOQtailRequest> = new Map()
   /**
-   * Incoming data streams so far: accepted, read to their end, reset by the peer, and left by a handler that threw; and
-   * those held now for the SUBSCRIBE_OK that names their Track Alias.
+   * Incoming data streams so far: accepted, read to their end, reset by the peer, stopped by this side when their request
+   * ended, and left by a handler that threw; and those held now for the SUBSCRIBE_OK that names their Track Alias.
    */
-  readonly dataStreams = { accepted: 0, ended: 0, reset: 0, failed: 0, waiting: 0 }
+  readonly dataStreams = { accepted: 0, ended: 0, reset: 0, stopped: 0, failed: 0, waiting: 0 }
+  /** Data streams being read now, each with what it has read and when: what a stalled session still waits on. */
+  readonly openDataStreams = new Set<RecvStream>()
   /**
    * Whether a data stream this side will not read is cancelled (STOP_SENDING); false leaves it open and unread, as upstream
    * does. A switch until what each does to a browser session under load is measured.
@@ -1162,6 +1167,7 @@ export class MOQtailClient {
         if (subscription instanceof SubscribeRequest) {
           const trackAlias = this.subscriptionAliasMap.get(requestId)!
           cleanupData = { requestId, trackAlias, subscription }
+          this.#stopDataStreams(requestId)
 
           // Draft-18 §3.3.2: there is no UNSUBSCRIBE. Resetting the subscription's
           // request stream is what tells the publisher to stop, and the code it reads
@@ -1579,7 +1585,7 @@ export class MOQtailClient {
         // Draft-18 §3.3.2: there is no FETCH_CANCEL. Resetting the fetch's request
         // stream with CANCELLED is the cancellation. The FetchRequest stays in
         // `requests` so the objects already in flight still resolve their track name.
-        // TODO: mark the fetch's data streams for closure.
+        this.#stopDataStreams(requestId)
         await this.#resetRequestStream(requestId, StreamResetCode.Cancelled)
       }
       // No matching fetch request, idempotent
@@ -2227,6 +2233,10 @@ export class MOQtailClient {
         this.#handleRecvStreams(stream).then(
           () => (this.dataStreams.ended += 1),
           (error) => {
+          if (error instanceof StoppedByUsError) {
+            this.dataStreams.stopped += 1
+            return
+          }
           if (error instanceof PeerStreamResetError) {
             this.dataStreams.reset += 1
             logger.debug('MOQtailClient', `data stream ended: ${error.message}`)
@@ -2317,6 +2327,7 @@ export class MOQtailClient {
           return MessageParameter.groupOrderOf(request.message.parameters)
         },
       )
+      this.openDataStreams.add(recvStream)
       const header = recvStream.header
       const reader = recvStream.stream.getReader()
 
@@ -2326,6 +2337,7 @@ export class MOQtailClient {
         const requestId = this.#clientRequestId(header.requestId)
         const request = this.requests.get(requestId)
         if (request && request instanceof FetchRequest) {
+          recvStream.requestId = requestId
           let fullTrackName: FullTrackName
           switch (request.message.typeAndProps.type) {
             case FetchType.Standalone:
@@ -2350,6 +2362,8 @@ export class MOQtailClient {
           try {
             while (true) {
               const { done, value: nextObject } = await reader.read()
+              // a stream this side stopped ends as one read to its end would (a cancelled reader reads done)
+              if (done && recvStream.stopped) throw new StoppedByUsError()
               if (done) {
                 request.controller?.close()
                 break
@@ -2370,9 +2384,11 @@ export class MOQtailClient {
               }
             }
           } catch (error) {
-            // A FETCH has one data stream: whoever reads its objects learns that the stream was reset or broke off.
+            // A FETCH has one data stream: whoever reads its objects learns that the stream was reset or broke off; one this
+            // side stopped (its request ended here) just ends.
             try {
-              request.controller?.error(error)
+              if (error instanceof StoppedByUsError) request.controller?.close()
+              else request.controller?.error(error)
             } catch {
               // already closed or cancelled by its reader
             }
@@ -2418,6 +2434,7 @@ export class MOQtailClient {
         if (held) this.dataStreams.waiting -= 1
 
         if (subscription) {
+          recvStream.requestId = subscription.requestId
           subscription.streamsAccepted++
           let firstObjectId: bigint | null = null
 
@@ -2432,6 +2449,7 @@ export class MOQtailClient {
           try {
             while (true) {
               const { done, value: nextObject } = await reader.read()
+              if (done && recvStream.stopped) throw new StoppedByUsError()
               if (done) {
                 break
               }
@@ -2488,12 +2506,29 @@ export class MOQtailClient {
         throw new ProtocolViolationError('MOQtailClient', `No subscription for received track alias ${header.trackAlias} (established: ${[...this.subscriptions.keys()].join(' ')})`)
       }
     } catch (error) {
+      if (recvStream?.stopped) throw new StoppedByUsError()
       // A stream this side will not read is cancelled (STOP_SENDING, RFC 9000 Section 3.5). Left open and unread it keeps
       // its bytes of the session's receive window and one of the peer's stream credits for good: enough of them and the
       // peer can send nothing more on the session, no reply to a request either.
       if (this.cancelUnreadDataStreams && !(error instanceof PeerStreamResetError))
         await recvStream?.stopSending(StreamResetCode.Cancelled)
       throw error
+    } finally {
+      if (recvStream) this.openDataStreams.delete(recvStream)
+    }
+  }
+
+  /**
+   * Stops the data streams of a request this side ended (STOP_SENDING), not waiting for the peer to reset them: a stream
+   * left open keeps what the browser holds of it unread, and so its share of the session's receive window, until the
+   * peer's reset arrives; a peer whose writes wait for that window may never send it.
+   */
+  #stopDataStreams(requestId: bigint) {
+    for (const s of this.openDataStreams) {
+      // a relay gives a track the same alias for every SUBSCRIBE: a stream matched to this request while a newer one of the
+      // track was being established may carry the newer one's objects
+      const newer = s.header instanceof SubgroupHeader && this.subscriptions.get(s.header.trackAlias)
+      if (s.requestId === requestId && !(newer && newer.requestId !== requestId)) void s.stopSending(StreamResetCode.Cancelled)
     }
   }
 }
@@ -3103,6 +3138,31 @@ if (import.meta.vitest) {
       expect(streamResetCodeOf(subscribeStream.abortReason)).toBe(StreamResetCode.Cancelled)
       expect(streamResetCodeOf(subscribeStream.cancelReason)).toBe(StreamResetCode.Cancelled)
 
+      await client.disconnect()
+    })
+
+    it('stops the data streams of a subscription it ends, not waiting for the peer to reset them', async () => {
+      const { client, transport } = await connected()
+      const subscribing = client.subscribe({
+        fullTrackName: ftn,
+        filterType: FilterType.LatestObject,
+        forward: true,
+        groupOrder: GroupOrder.Original,
+        priority: 0,
+      })
+      ;(await openedStream(transport, 0)).respond(SubscribeOk.create(7n, [], []))
+      const { requestId } = (await subscribing) as { requestId: bigint }
+      // a data stream of the subscription, still open: the peer has more to send on it
+      transport.openIncomingUniStream(new SubgroupHeader(SubgroupHeaderType.Type0x10, 7n, 0n, 0n, 0).serialize().toUint8Array())
+      await vi.waitFor(() => expect([...client.openDataStreams].map((s) => s.requestId)).toEqual([requestId]))
+
+      await client.unsubscribe(requestId)
+
+      await vi.waitFor(() => expect(transport.uniCancelReasons).toHaveLength(1))
+      expect(streamResetCodeOf(transport.uniCancelReasons[0])).toBe(StreamResetCode.Cancelled)
+      await vi.waitFor(() => expect(client.dataStreams.stopped).toBe(1))
+      expect(client.dataStreams.failed).toBe(0)
+      expect(client.openDataStreams.size).toBe(0)
       await client.disconnect()
     })
 

@@ -88,14 +88,16 @@ impl Send {
         Ok(result)
     }
 
-    /// Update stream state due to a reset sent by the local application
-    pub(super) fn reset(&mut self) {
+    /// Update stream state due to a reset sent by the local application. Returns the bytes written but never sent, which
+    /// the reset leaves out of the stream's final size.
+    pub(super) fn reset(&mut self) -> u64 {
         use SendState::*;
         if let DataSent { .. } | Ready = self.state {
             self.state = ResetSent;
-            self.pending.discard();
             self.fin_pending = false;
+            return self.pending.discard();
         }
+        0
     }
 
     /// Handle STOP_SENDING

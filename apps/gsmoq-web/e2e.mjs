@@ -7,6 +7,7 @@
 //   own default is 250, 0 = it holds everything.
 //   --requests: the most requests a page keeps open at once (the page's requests=, default 90). --request fetch | subscribe: how the page
 //   asks for a tile (its request=). --batch tile | tu: one renderer batch per tile or per MoQ object (its group=).
+//   --send-log: the relay's send log (bytes sent per stream) into <out>/send_log.csv.
 //   --netlog: Chromium's network log into <out>/netlog.json (every QUIC packet and frame: about a GB per 20 s at full rate).
 //   --record-dir: where the camera paths of viewers who open the page with record= are kept (default <out>/view_traces).
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
@@ -36,7 +37,7 @@ const { values: a } = parseArgs({
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
     seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' }, requests: { type: 'string', default: '' }, request: { type: 'string', default: '' }, batch: { type: 'string', default: '' }, unread: { type: 'string', default: '' }, 'record-dir': { type: 'string' },
     serve: { type: 'boolean', default: false }, inspect: { type: 'string' }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
-    viewers: { type: 'string', default: '1' }, gpu: { type: 'string' }, 'no-video': { type: 'boolean', default: false }, netlog: { type: 'boolean', default: false },
+    viewers: { type: 'string', default: '1' }, gpu: { type: 'string' }, 'no-video': { type: 'boolean', default: false }, netlog: { type: 'boolean', default: false }, 'send-log': { type: 'boolean', default: false },
   },
 })
 const here = resolve(import.meta.dirname), repo = resolve(here, '../..'), out = resolve(a.out)
@@ -61,7 +62,7 @@ process.on('exit', stop)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const remote = a.host !== 'localhost'
-start('relay', join(repo, 'target/release/relay'), ['--port', a.port, '--cert-file', cert, '--key-file', key, '--conn-log', join(out, 'conn_log.csv'), ...(remote ? ['--host', '::'] : [])])
+start('relay', join(repo, 'target/release/relay'), ['--port', a.port, '--cert-file', cert, '--key-file', key, '--conn-log', join(out, 'conn_log.csv'), ...(a['send-log'] ? ['--send-log', join(out, 'send_log.csv')] : []), ...(remote ? ['--host', '::'] : [])])
 await sleep(1000)
 // the server PUBLISHes every track and the page opens once the relay holds the scene (READY), as edge/run_round.py starts every run
 rmSync(join(out, 'publisher'), { recursive: true, force: true })
@@ -146,7 +147,7 @@ const gpuMb = async () => (a.gpu ? (await run('nvidia-smi', ['--query-gpu=memory
 // a page whose main thread is busy answers late: a missing answer is a row without the page's counters, not a stalled run
 const counters = (pg) => Promise.race([pg.evaluate(() => (window.GSMOQ ? { ...window.GSMOQ, now: performance.now() } : null)).catch(() => null), sleep(2000).then(() => null)])
 
-const rows = ['t_s,viewer,stage,page_s,gaussians,asked,answered,stuck,objects,refused,bytes,failed,evicted,frames,longtask_ms,gpu_mb,browser_rss_mb,relay_rss_mb,relay_cpu_s,server_rss_mb,server_cpu_s,load_1min,meshes,textures,programs,js_heap_mb,streams_accepted,streams_ended,streams_reset,streams_failed,sent,streams_waiting']
+const rows = ['t_s,viewer,stage,page_s,gaussians,asked,answered,stuck,objects,refused,bytes,failed,evicted,frames,longtask_ms,gpu_mb,browser_rss_mb,relay_rss_mb,relay_cpu_s,server_rss_mb,server_cpu_s,load_1min,meshes,textures,programs,js_heap_mb,streams_accepted,streams_ended,streams_reset,streams_failed,sent,streams_waiting,stream_mb_read,streams_stopped']
 writeFileSync(join(out, 'stats.csv'), rows[0] + '\n')
 const began = Date.now()
 for (let s = 1; s <= Number(a.seconds); s++) {
@@ -155,7 +156,7 @@ for (let s = 1; s <= Number(a.seconds); s++) {
   const machine = `${gpu},${mb},${proc(procs[0])},${proc(procs[1])},${readFileSync('/proc/loadavg', 'utf8').split(' ')[0]}`
   sts.forEach((st, v) => {
     const mine = st ? `${st.stage},${((st.now - st.t0) / 1000).toFixed(2)},${st.gaussians},${st.asked},${st.answered},${st.stuck},${st.objects},${st.refused},${st.bytes},${st.failed},${st.evicted},${st.frames},${st.longtask_ms.toFixed(0)}` : ',,,,,,,,,,,,'
-    rows.push(`${((Date.now() - began) / 1000).toFixed(1)},${v + 1},${mine},${machine},${st ? `${st.meshes},${st.textures},${st.programs},${st.js_heap_mb},${st.streams_accepted},${st.streams_ended},${st.streams_reset},${st.streams_failed},${st.sent},${st.streams_waiting}` : ',,,,,,,,,'}`)
+    rows.push(`${((Date.now() - began) / 1000).toFixed(1)},${v + 1},${mine},${machine},${st ? `${st.meshes},${st.textures},${st.programs},${st.js_heap_mb},${st.streams_accepted},${st.streams_ended},${st.streams_reset},${st.streams_failed},${st.sent},${st.streams_waiting},${st.stream_mb_read},${st.streams_stopped}` : ',,,,,,,,,,,'}`)
     appendFileSync(join(out, 'stats.csv'), rows.at(-1) + '\n')
   })
 }

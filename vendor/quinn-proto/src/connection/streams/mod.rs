@@ -343,10 +343,18 @@ impl<'a> SendStream<'a> {
         }
 
         // Restore the portion of the send window consumed by the data that we aren't about to
-        // send. We leave flow control alone because the peer's responsible for issuing additional
-        // credit based on the final offset communicated in the RESET_STREAM frame we send.
+        // send.
         self.state.buffered_data -= stream.pending.buffered();
-        stream.reset();
+        // The final size the RESET_STREAM carries is the bytes sent, so the bytes never sent consume no connection credit.
+        // Counting them too is what the peer cannot always undo: QUICHE (Chromium) counts the final size of a stream it still
+        // holds as pending (no byte of it processed yet) as received and never as consumed (`ClosePendingStream`), so a
+        // reset of a stream not yet sent on shrinks the browser's connection window for good, until no MAX_DATA can come.
+        let never_sent = stream.reset();
+        if never_sent > 0 {
+            self.state.data_sent -= never_sent;
+            // a block at this limit later is a new one, worth a DATA_BLOCKED again
+            self.state.data_blocked_limit = None;
+        }
         self.pending.reset_stream.push((self.id, error_code));
 
         // Don't reopen an already-closed stream we haven't forgotten yet

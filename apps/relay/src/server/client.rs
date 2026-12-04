@@ -489,8 +489,10 @@ impl MOQTClient {
       STREAM_LOCK_WAITERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       let mut stream = stream.lock().await;
       STREAM_LOCK_WAITERS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-      if let Err(e) = stream.reset(code) {
-        warn!("Error resetting data stream {}: {:?}", stream_id, e);
+      // quinn has already reset a stream the peer stopped (STOP_SENDING): nothing left to do
+      match stream.reset(code) {
+        Ok(()) | Err(TransportWriteError::ClosedOrStopped) => {}
+        Err(e) => warn!("Error resetting data stream {}: {:?}", stream_id, e),
       }
     }
   }
@@ -553,15 +555,13 @@ impl MOQTClient {
             e.written += n_bytes;
           }
         }
+        // A stream that refused a write takes no more: stopped by the peer, or (WebTransport maps quinn's ClosedStream to
+        // Other) closed once quinn's own reset of a stopped stream was acknowledged. Left in the map, every later object
+        // and priority update of the subgroup would go to it.
         Err(e) => {
-          if let TransportWriteError::ClosedOrStopped = &e {
-            warn!(
-              "write_stream_object | Send stream is closed or stopped ({})",
-              stream_id.get_stream_id()
-            );
-            drop(stream);
-            self.remove_stream_by_stream_id(stream_id).await;
-          }
+          warn!("write_stream_object | Send stream refused a write ({}): {e}", stream_id.get_stream_id());
+          drop(stream);
+          self.remove_stream_by_stream_id(stream_id).await;
         }
       };
       Ok(())

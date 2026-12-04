@@ -851,12 +851,30 @@ impl StreamsState {
         Ok(())
     }
 
-    /// Returns the maximum amount of data this is allowed to be written on the connection
-    /// (bytes of the peer's connection window not yet given to streams, bytes written and not acknowledged, one-way streams
-    /// still allowed to open): what a stalled sender is held by
-    pub(crate) fn flow_stats(&self) -> (u64, u64, u64) {
+    /// A stream this side opened and the peer stopped (STOP_SENDING) that is still sending: not finished, or finished with
+    /// bytes or the FIN not yet sent (RFC 9000's "Send" state)
+    pub(crate) fn stopped_while_sending(&self, id: StreamId) -> bool {
+        id.initiator() == self.side
+            && matches!(self.send.get(&id), Some(Some(s)) if s.stop_reason.is_some()
+                && (s.state == SendState::Ready
+                    || matches!(s.state, SendState::DataSent { .. }) && (s.pending.has_unsent_data() || s.fin_pending)))
+    }
+
+    /// Bytes of the peer's connection window not yet given to streams, bytes written and not acknowledged, one-way streams
+    /// still allowed to open, this side's one-way streams by state, stream bytes written: what a stalled sender is held by
+    pub(crate) fn flow_stats(&self) -> (u64, u64, u64, [u64; 3], u64) {
         let uni = Dir::Uni as usize;
-        (self.max_data - self.data_sent, self.buffered_data, self.max[uni].saturating_sub(self.next[uni]))
+        // this side's one-way streams by state: sending, stopped by the peer and neither reset nor finished, finished
+        let mut states = [0; 3];
+        for s in self.send.iter().filter(|(id, _)| id.dir() == Dir::Uni && id.initiator() == self.side).filter_map(|(_, s)| s.as_ref()) {
+            match (s.state, s.stop_reason) {
+                (SendState::Ready, None) => states[0] += 1,
+                (SendState::Ready, Some(_)) => states[1] += 1,
+                (SendState::DataSent { .. }, _) => states[2] += 1,
+                (SendState::ResetSent, _) => {}
+            }
+        }
+        (self.max_data - self.data_sent, self.buffered_data, self.max[uni].saturating_sub(self.next[uni]), states, self.data_sent)
     }
 
     pub(crate) fn write_limit(&self) -> u64 {
@@ -1186,7 +1204,7 @@ mod tests {
         .unwrap();
         let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
         send.pending.poll_transmit(16);
-        send.pending.poll_transmit(16);
+        let sent = send.pending.poll_transmit(16).0.end;
         server.received_ack_of(frame::StreamMeta {
             id,
             offsets: 16..23,
@@ -1208,8 +1226,8 @@ mod tests {
         );
         assert_eq!(
             send.offset(),
-            24,
-            "RESET_STREAM must retain its final offset"
+            sent,
+            "RESET_STREAM's final offset is the bytes sent"
         );
         assert_eq!(server.write_limit(), 24);
         server.retransmit(frame::StreamMeta {
@@ -2109,6 +2127,89 @@ mod tests {
 
         assert_eq!(pending.reset_stream, &[(id, 0u32.into())]);
         assert!(!server.can_send_stream_data());
+    }
+
+    // A reset stream's final size is the bytes sent (RFC 9000 Section 4.5), and the bytes written but never sent go back
+    // to the connection's credit
+    #[test]
+    fn reset_final_size_is_bytes_sent() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            initial_max_data: 42u32.into(),
+            initial_max_stream_data_uni: 42u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let (never, part) = (streams.open(Dir::Uni).unwrap(), streams.open(Dir::Uni).unwrap());
+        // `part` sends some of its bytes, `never` (lower priority) none
+        for (id, priority, len) in [(never, -1, 10), (part, 0, 30)] {
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            stream.set_priority(priority).unwrap();
+            stream.write(&vec![0; len]).unwrap();
+        }
+        assert_eq!(server.write_limit(), 42 - 40);
+        let meta = server.write_stream_frames(&mut Vec::new(), frame::Stream::SIZE_BOUND + 1, true);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, part);
+        let sent = meta[0].offsets.end;
+        assert!(0 < sent && sent < 30);
+
+        for id in [never, part] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .reset(0u32.into())
+            .unwrap();
+        }
+        let offset = |s: &StreamsState, id| s.send[&id].as_ref().unwrap().offset();
+        assert_eq!(offset(&server, never), 0);
+        assert_eq!(offset(&server, part), sent);
+        assert_eq!(server.write_limit(), 42 - sent);
+    }
+
+    // RFC 9000 Section 3.5: a stream finished with bytes not yet sent is still sending ("Send" state), so a STOP_SENDING on
+    // it is answered by RESET_STREAM; one with everything sent is not
+    #[test]
+    fn stopped_while_sending_covers_finished_unsent() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 42u32.into(),
+            initial_max_stream_data_uni: 42u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        stream.write(b"hello").unwrap();
+        stream.finish().unwrap();
+        server.received_stop_sending(id, 0u32.into());
+        assert!(server.stopped_while_sending(id));
+        server.write_stream_frames(&mut Vec::new(), 1000, true);
+        assert!(!server.stopped_while_sending(id), "everything sent, FIN too");
     }
 
     #[test]
