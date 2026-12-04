@@ -70,6 +70,15 @@ impl Ranker {
     self.0.object(t, track, object as u64, rows as u64, bytes as u64)
   }
 
+  /// The viewer's pose at `t` s, for the viewport predictor the buffer's step uses.
+  pub fn see(&mut self, t: f64, c2w: &[f64]) -> Result<(), JsError> {
+    if c2w.len() != 16 {
+      return Err(JsError::new(&format!("see: {} pose values (16)", c2w.len())));
+    }
+    self.0.see(t, &std::array::from_fn(|r| std::array::from_fn(|c| c2w[4 * r + c])));
+    Ok(())
+  }
+
   /// The buffer's step before `tick`. Flat pairs [track, from_object]: the page removes that track's objects from that one on and
   /// ends its SUBSCRIBE.
   pub fn evict(&mut self, t: f64, c2w: &[f64]) -> Result<Vec<i32>, JsError> {

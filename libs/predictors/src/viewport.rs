@@ -156,6 +156,12 @@ impl PosePredictor {
     }
     Some(join(p, mul(&r0, &exp_so3(w))))
   }
+
+  /// The poses a client buffer values tiles at: `now` (the pose at time `t`) and the poses predicted ¼, ½, ¾ and 1 x
+  /// `horizon_s` ahead (`now` where there is no history yet). One copy for the Rust client and the browser.
+  pub fn ahead(&self, t: f64, now: &C2w, horizon_s: f64) -> Vec<C2w> {
+    std::iter::once(*now).chain((1..=4).map(|k| self.predict(t + horizon_s * k as f64 / 4.0).unwrap_or(*now))).collect()
+  }
 }
 
 /// Position error (scene units) and rotation error (degrees, angle of the relative rotation) of `pred` against `truth`.
@@ -260,6 +266,20 @@ mod tests {
     let tn = p.latest_t().unwrap();
     let x = p.predict(tn + 1.0).unwrap()[0][3] as f64;
     assert!((x - 2.0 * (tn + 1.0 - t_move)).abs() < 1e-3, "{x}");
+  }
+
+  #[test]
+  fn ahead_is_now_then_four_steps_to_the_horizon() {
+    let at = |x: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mut p = PosePredictor::new();
+    assert_eq!(p.ahead(0.0, &at(5.0), 1.0), vec![at(5.0); 5], "no history: the current pose throughout");
+    for i in 0..=10 {
+      p.push(i as f64 * 0.05, &at(2.0 * i as f32 * 0.05)); // 2 units a second along x
+    }
+    let xs: Vec<f32> = p.ahead(0.5, &at(1.0), 1.0).iter().map(|m| m[0][3]).collect();
+    for (x, want) in xs.iter().zip([1.0, 1.5, 2.0, 2.5, 3.0]) {
+      assert!((x - want).abs() < 1e-4, "{xs:?}");
+    }
   }
 
   #[test]

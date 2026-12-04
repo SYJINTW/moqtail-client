@@ -128,12 +128,7 @@ impl FuturePoses {
       self.pred.push(self.next as f64 / fps as f64, &frames[self.next].transform_matrix);
       self.next += 1;
     }
-    let (now, t) = (frames[frame].transform_matrix, frame as f64 / fps as f64);
-    let mut poses = vec![now];
-    for k in 1..=4 {
-      poses.push(self.pred.predict(t + self.horizon_s * k as f64 / 4.0).unwrap_or(now));
-    }
-    poses
+    self.pred.ahead(frame as f64 / fps as f64, &frames[frame].transform_matrix, self.horizon_s)
   }
 }
 

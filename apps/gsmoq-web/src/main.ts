@@ -14,7 +14,7 @@ import { MOQtailClient, FullTrackName, Location, FilterType, FetchType, GroupOrd
 // built by `wasm-pack build libs/gsmoq-rank-wasm --target web --release --out-dir pkg`
 import initRanker, { Ranker } from '../../../libs/gsmoq-rank-wasm/pkg/gsmoq_rank_wasm.js'
 
-const LOOP_MS = 100 // client.priority_loop_ms of config/gsmoqt.yaml
+const LOOP_MS = 300 // client.priority_loop_ms of config/gsmoqt.yaml: ranking, priority updates and the buffer step, as the Rust client
 const p = new URLSearchParams(location.search)
 // the launcher's page server knows the relay it started (vite.config.ts /relay.json); the URL's relay and hash win
 const served: { relay?: string; hash?: string } = p.get('relay') ? {} : await fetch('/relay.json').then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
@@ -268,9 +268,10 @@ async function subscribe(track: number, prio: number) {
   receive(track, r.stream, r.requestId)
 }
 
-let frame = 0
+// the camera path's frame of now, so the replay moves every drawn frame whatever the loop's period
 function pose(): number[] {
   if (trace) {
+    const frame = Math.floor(((performance.now() - stats.t0) / 1000) * traceFps)
     const f = trace.frames[Math.min(frame, trace.frames.length - 1)].transform_matrix
     // position and rotation, not only the world matrix: Spark reads the camera's own fields
     new THREE.Matrix4().fromArray(f.flat()).transpose().decompose(camera.position, camera.quaternion, camera.scale)
@@ -282,8 +283,10 @@ function pose(): number[] {
 }
 
 if (!ranker) names.forEach((_, i) => subscribe(i, 128))
+// The viewport predictor sees the pose at our camera paths' rate (15 a second), as the Rust client sees each frame of its path;
+// the buffer values tiles at it and 4 poses predicted up to 1 s ahead.
+setInterval(() => ranker?.see(seconds(), Float64Array.from(pose())), 1000 / 15)
 setInterval(() => {
-  frame = Math.floor(((performance.now() - stats.t0) / 1000) * traceFps)
   if (!ranker) return
   const at = Float64Array.from(pose())
   const gone = ranker.evict(seconds(), at)

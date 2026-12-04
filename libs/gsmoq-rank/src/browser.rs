@@ -1,6 +1,7 @@
 //! What the browser runs each frame: the tile quality model at the live pose, `Delivery` priorities, the request decisions.
 //! A cap on open requests when the page sets one (`set_max_requests`); a client buffer when the page sets one (`set_buffer`: ours,
-//! eviction per MoQ object by the tile quality model at the live pose, no predicted poses). The Rust client runs the same steps in
+//! eviction per MoQ object by the tile quality model at the live pose and the viewport predictor's poses up to
+//! `BUFFER_HORIZON_S` ahead, as the Rust client's buffer). The Rust client runs the same steps in
 //! `policy/client_ranked.rs` `tick`, `got` read
 //! twice (before and after the tick's SUBSCRIBE_OKs; here once for both), and ranks with `TileModel::plan(frame)` when it is not
 //! predicting.
@@ -10,6 +11,7 @@ use crate::delivery::{Catalog, Delivery, delivery_priorities};
 use crate::requests::{Action, Ranking, Requests};
 use crate::tile_model::{QualityScore, TileModel, Trace, VisBox};
 use anyhow::{Result, bail};
+use predictors::viewport::PosePredictor;
 
 pub struct Ranker {
   model: TileModel,
@@ -28,7 +30,13 @@ pub struct Ranker {
   skipped: Vec<u64>,
   /// most requests open at once (asked and not whole); the track count = no limit
   max_requests: usize,
+  /// the live poses so far, for the buffer's predicted ones
+  poses: PosePredictor,
 }
+
+/// Look-ahead of the buffer's predicted poses, s: `config/gsmoqt.yaml` `buffer.client_horizon_s`, the Rust client's
+/// `--buffer-horizon-s`.
+const BUFFER_HORIZON_S: f64 = 1.0;
 
 /// Ours' buffer valuation (`edge/methods.py` single_order): q̂ of the tile times the share of its energy held.
 const SCORE: QualityScore = QualityScore::MeanHeld;
@@ -53,7 +61,7 @@ impl Ranker {
     let n = cat.track_names.len();
     let size = cat.sizes();
     let requests = Requests::new(cat.groups.len(), n, cat.n_layers);
-    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n], max_requests: n })
+    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n], max_requests: n, poses: PosePredictor::new() })
   }
 
   /// At most `n` requests open at once, the most urgent tracks first (the Rust client's `--max-subscribed`): a browser lets the
@@ -82,14 +90,21 @@ impl Ranker {
     self.subs.iter().zip(self.requests.asked()).map(|(&s, &asked)| s || !asked).collect()
   }
 
+  /// The viewer's pose at `t` s, for the viewport predictor (also taken by `evict`; a time not after the last is ignored).
+  pub fn see(&mut self, t: f64, c2w: &[[f64; 4]; 4]) {
+    self.poses.push(t, &c2w.map(|r| r.map(|v| v as f32)));
+  }
+
   /// The buffer's step at `t` s and pose `c2w`, before `tick`: what the page removes (objects `from_object` on of each track) and
   /// whose SUBSCRIBE it ends. Nothing without a buffer.
   pub fn evict(&mut self, t: f64, c2w: &[[f64; 4]; 4]) -> Vec<Eviction> {
     let evictable = self.evictable();
     let Some(b) = &mut self.buffer else { return vec![] };
     let pose = c2w.map(|r| r.map(|v| v as f32));
-    let q = self.model.quality(&[pose], SCORE, true);
-    let evicted = b.tick(t, &pose, self.fov_x, &evictable, &[pose], Some(&q)).evicted;
+    self.poses.push(t, &pose);
+    let poses = self.poses.ahead(t, &pose, BUFFER_HORIZON_S);
+    let q = self.model.quality(&poses, SCORE, true);
+    let evicted = b.tick(t, &pose, self.fov_x, &evictable, &poses, Some(&q)).evicted;
     for e in &evicted {
       self.subs[e.track] = false;
       self.requests.evicted(e.track);
