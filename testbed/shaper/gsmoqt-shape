@@ -1,0 +1,79 @@
+#!/bin/bash
+# Bandwidth / delay / loss for GS-MOQT experiments, on loopback only, only for traffic sent FROM one relay port.
+# Installed root-owned in /usr/local/sbin and allowed via sudoers, so the agent can run exactly this and nothing else
+# as root. Each shaped port gets its own device gs<PORT> (ifb) with netem then tbf; a flower filter (preference 7) on lo's
+# clsact egress hook redirects the port's packets there and ifb sends them back out on lo. No root qdisc on lo: one queue
+# there makes every packet of every port, and every ACK, wait for one kernel lock (/mnt/data1/samk/gs-quic/GS-MOQT_archive/output/checks/2026-11-19_relay_limit).
+# It adds lo's clsact hook when missing and removes it only when no filter of anyone's is left on it; loading ifb also
+# creates ifb0 and ifb1. A filter of someone else's on lo egress with a lower preference and an action would make the
+# packets coming back from a gs<PORT> device pass through it again: clear-all, then look, if a port's delay doubles.
+#   gsmoqt-shape set PORT RATE_MBIT [DELAY_MS [LOSS_PCT [QUEUE]]]   shape packets with UDP source port PORT (a relay's
+#     port); QUEUE is the queue in front of the cap in kilobytes with the unit written out (200kb, the default; 3kb-10000kb),
+#     whatever RATE is (a trace replay changes RATE in place); a bare number is refused (it used to be milliseconds)
+#     DELAY_MS applies to this one direction only (relay to viewer), so it adds DELAY_MS to the RTT; a trace replay passes the full RTT
+#   gsmoqt-shape clear PORT                                 remove that port's shaping
+#   gsmoqt-shape clear-all                                  remove everything this script added (the old htb root too)
+#   gsmoqt-shape show
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+TC=/usr/sbin/tc
+IP=/usr/sbin/ip
+DEV=lo
+PREF=7
+
+die() { echo "gsmoqt-shape: $*" >&2; exit 1; }
+# no leading zero anywhere: bash arithmetic would read it as octal, tc as decimal
+port_ok() { [[ $1 =~ ^[1-9][0-9]*$ ]] && (( $1 >= 4400 && $1 <= 8494 )) || die "port must be 4400-8494"; }
+# grep reads captured output, never a pipe: grep -q exits at its first match, tc then dies of SIGPIPE, and pipefail
+# turns a match into a failure
+old_tree() { grep -q "^qdisc htb 7: root" <<< "$($TC qdisc show dev $DEV)"; }
+ports() { $IP -br link show type ifb | awk '$1 ~ /^gs[0-9]+$/ {print substr($1, 3)}'; }  # the ports this script shaped
+unhook() { $TC filter del dev $DEV egress protocol ip pref $PREF handle "$1" flower 2>/dev/null || true; $IP link del "gs$1" 2>/dev/null || true; }
+
+case ${1:-} in
+  set)
+    port_ok "${2:-}"; port=$2
+    [[ ${3:-} =~ ^[1-9][0-9]*$ ]] && (( $3 >= 1 && $3 <= 10000 )) || die "rate must be 1-10000 Mbit/s"; rate=$3
+    delay=${4:-0}; loss=${5:-0}; queue=${6:-200kb}
+    [[ $delay =~ ^(0|[1-9][0-9]*)$ ]] && (( delay <= 2000 )) || die "delay must be 0-2000 ms"
+    [[ $loss =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v l="$loss" 'BEGIN{exit !(l <= 50)}' || die "loss must be 0-50 %"
+    [[ $queue =~ ^[0-9]+kb$ ]] && queue=${queue%kb} && (( 10#$queue >= 3 && 10#$queue <= 10000 )) || die "queue must be 3kb-10000kb (unit required)"
+    queue=$((10#$queue))
+    # delay and loss (netem) sit in front of the cap (tbf); netem only holds packets in flight for DELAY, so its limit
+    # (100000 packets: 1.9 s of the 631 Mbit/s the traces reach) is never the queue. The queue is tbf's byte limit: fixed,
+    # so a rate drop leaves at most the queue size queued
+    burst=$(( rate * 1000000 / 8 / 4000 )); (( burst < 15000 )) && burst=15000
+    d=gs$port
+    if [[ -d /sys/class/net/$d ]]; then
+      # port already shaped (a trace replay step): change rate, delay, loss in place; the packets already queued stay
+      $TC qdisc change dev "$d" root handle 1: netem delay "${delay}ms" loss "${loss}%" limit 100000
+      $TC qdisc change dev "$d" parent 1:1 handle 2: tbf rate "${rate}mbit" burst "$burst" limit "${queue}000"
+    else
+      old_tree && die "lo still has the old htb root: run clear-all first"
+      grep -q "^qdisc clsact ffff:" <<< "$($TC qdisc show dev $DEV)" || $TC qdisc add dev $DEV clsact
+      unhook "$port"  # a filter left without its device would drop every packet of the port
+      trap 'unhook "$port"' ERR  # a failed build leaves nothing, so a retry builds again instead of changing a half-built port
+      $IP link add "$d" type ifb
+      $IP link set "$d" up
+      $TC qdisc add dev "$d" root handle 1: netem delay "${delay}ms" loss "${loss}%" limit 100000
+      $TC qdisc add dev "$d" parent 1:1 handle 2: tbf rate "${rate}mbit" burst "$burst" limit "${queue}000"
+      $TC filter add dev $DEV egress protocol ip pref $PREF handle "$port" flower ip_proto udp src_port "$port" \
+        action mirred egress redirect dev "$d"
+    fi
+    ;;
+  clear)
+    port_ok "${2:-}"; unhook "$2"
+    ;;
+  clear-all)
+    for p in $(ports); do unhook "$p"; done
+    $TC filter del dev $DEV egress pref $PREF 2>/dev/null || true
+    # the clsact hook goes only when nothing of anyone's is left on it
+    if [[ -z $($TC filter show dev $DEV egress 2>/dev/null)$($TC filter show dev $DEV ingress 2>/dev/null) ]]; then $TC qdisc del dev $DEV clsact 2>/dev/null || true; fi
+    if old_tree; then $TC qdisc del dev $DEV root; fi
+    ;;
+  show)
+    $TC qdisc show dev $DEV; $TC filter show dev $DEV egress
+    for p in $(ports); do $TC -s qdisc show dev "gs$p"; done
+    ;;
+  *) die "usage: set PORT RATE_MBIT [DELAY_MS [LOSS_PCT [QUEUE]]] | clear PORT | clear-all | show" ;;
+esac

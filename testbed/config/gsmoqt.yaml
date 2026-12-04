@@ -1,0 +1,100 @@
+# GS-MOQT: one source of truth for experiment settings. Python (pyyaml), Rust (serde_yaml) and shell (config/cfg.py)
+# read this file; nothing below may be repeated as a default in code or scripts. An experiment folder keeps a copy of the
+# file it ran with (config.yaml), plus its own overrides.
+# edge/run_round.py copies it into every run folder (config.yaml); a sweep pins it (edge/pin_binaries.sh).
+
+render:            # every place that renders or projects: client viewer, quality evaluation, server Gaussian weights,
+  width: 1600      # ML tile-model features (VCUTS trained at 1600 x 1600), camera paths
+  height: 1600
+camera_paths:
+  fps: 15
+  session_s: 60      # every streaming session (user 2026-11-13: 60 s for every experiment); paths are longer (90 s, data/make_paths.py), run_round.py plays their first session_s
+  dir: data/traces/{scene}_users30
+  test_paths: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]   # paths 10-29: building per-direction orders only
+tiling:
+  grid: equal_count   # data/<scene>_equal_count, tiles from data/large_scene_prep/{scene}/tilings/equal_count.npz
+ml_tile_model:       # tile quality models trained on Gaussian energy (2026-11-10)
+  dir: data/large_scene_prep/{scene}/tile_model_energy            # server
+  client_dir: data/large_scene_prep/{scene}/tile_model_client_energy  # client
+  variant: own         # which exported tile quality model the clients read (client --tile-model-variant): own = the method's (edge/methods.py tile_model: ours view_margins, the model with the box's angles used without the box test, user 2026-12-03; the others the scene's own) | '' = the scene's own, behind the box test (the submitted paper) | a candidate's name (data/export_tile_model.py --variant): cross_scene (data/train_tile_model.py --leave-one-scene-out), no_view_test or view_margins (--view-test-variants: fitted on every tile and used without the box test, for the request priorities and the buffer's score). Every method of the run that reads a tile quality model gets it; the server's Gaussian selector keeps its own (dir)
+server:            # Gaussian selector + sender (server-decides)
+  tick_s: 0.3        # not tuned, set arbitrarily (user 2026-11-10: change as needed); one value for every server method in a sweep
+  send_margin: 2.0  # 1.2 / 1.5 delivered 44 / 48 of 50 Mbit/s; 2.0 fills the cap (checked 2026-10-31)
+  streams_per_group: 4
+  startup_timeout_s: 1800  # run_round.py: Gaussian selector loaded / every tile held / relay cache filled (Rubble's selector needs > 180 s)
+  stall_s: 60  # run_round.py: a start-up stage fails as stuck when the server's programs use under stall_cpu_s CPU-seconds in this many seconds
+  stall_cpu_s: 5  # stuck start-up 0.65 per 60 s, least busy working one about 19 (2026-11-18)
+  relay_cache_minutes: 1440  # client-ranked: how long the relay keeps an object it cached (TTL from caching); longer than any server lives, since runs assume the relay holds the whole scene (todo Decisions 2026-11-10); at 60 a server's runs past minute 60 joined a cache being refetched (the late-joiner failure, settle/2026-11-14_late_joiner)
+  relay_fill: full  # client-ranked, the relay's cache when the first viewer starts: full = the publisher has PUBLISHed every track (the run waits for its READY); filling = the viewers start fill_head_start_s after the publisher, while it fills the cache; none = the publisher pushes no track and the relay asks it when a viewer does. Not full: one run per server (experiment job_per_path), and the server-relay delay is on from the start
+  fill_head_start_s: 0.5  # relay_fill filling: seconds between the publisher's start and the first viewer's (Small City's fill takes under 3 s on this machine)
+machine:           # what differs between users and machines (a user's own copy sets them on their branch)
+  python: /mnt/data1/samk/anaconda3/envs/gaussian_splatting/bin/python  # the gaussian_splatting environment: Gaussian selector, scorer (.claude/docs/SETUP.md)
+runtime:           # tokio worker threads per Rust program (TOKIO_WORKER_THREADS; unset: one per logical core, 64 each); key = binary name
+  relay: 8
+  origin-edge: 4   # the server's SPZ encodes run on its blocking pool, not on these
+  client: 2
+transport:         # same for every method (user 2026-11-02)
+  codec:                      # how an object's Gaussians are coded on the wire (user 2026-11-05: SPZ for all three ordering methods)
+    name: spz                 # raw (236 B per Gaussian) | spz (pilot: 9x at 36 dB with 5/4 bits, 5x at 42-51 dB with 8/8 bits). spz for every method (user 2026-11-10): the server codes each batch, client-ranked and MoQSplat stream data/<name>_spz<sh1>-<rest> (edge/run_round.py)
+    sh1_bits: 8               # spz: bits of SH degree 1 (user 2026-11-05: 8; SPZ's default 5 costs 10 dB: 36 dB vs 42-51 dB). Also a flag of every process that codes
+    sh_rest_bits: 8           # spz: bits of SH degrees 2-3 (user 2026-11-05: 8; SPZ default 4)
+    # spz positions (mu_xyz): 24-bit fixed point, 12 fractional bits = +-2048 scene units at 1/4096 unit steps; larger values clamp. A scene
+    # beyond +-2048 (new, larger scenes) needs a wider position range: fewer fractional bits (coarser steps), recentring per blob, or raw
+    # positions; the encoder asserts the range (data/spz_encode_dataset.py). The same position coding for every method.
+  gaussians_per_object: 1024  # one MoQ object = 1024 whole Gaussians: edge batches, publisher MOQ_OBJECT_ROWS, per-object weights
+weights:           # Gaussian energy (user 2026-11-05, all methods except tile-based and MoQSplat): opacity^P x screen area (per-view order, canonical-N orders) or x ellipsoid surface area (single order, peer_to_peer_surface_area)
+  opacity_power: 2    # tile quality model inputs too (models retrained on energy 2026-11-10)
+client:
+  priority_loop_ms: 300  # client-ranked loop (ranking, priority updates, buffer eviction): the server-ranked tick (server.tick_s); at 100 ms a 404-track scene sent about 3,000 updates a second per viewer
+  pose_loop_ms: 100      # server-ranked viewers' loop (pose reports, buffer eviction)
+  join_gap_s: 0          # viewer i of a run starts i x this many seconds after its viewer 0 (a late joiner); each viewer plays session_s from its own start
+network:
+  shape: true     # false = no tc on any port (no sudo needed): the link is loopback's own, caps and network traces only tell the oracle and the logs
+  delay_ms: 0
+  loss_pct: 0
+  queue_kb: 200    # tc queue in front of the cap when the link has no round trip; with one the queue is cap (trace: mean rate) x round trip, fixed in bytes; .claude/trace_replay_queue.md
+  server_relay_rtt_ms: 0  # round trip added between the server and its edge relay (US server to a Taipei relay: 130)
+  payload_share: 0.95  # payload bytes per link byte (QUIC overhead ~4 %): what a run may receive of cap x time, for the data-received gate (output/experiments/2026-11-10_exp1_methods/check_run.py)
+bandwidth:         # what the server selector and the relay know of the link (todo Decisions 2026-11-10)
+  estimator: known   # known = full knowledge, as Exp. 1: selector --known-mbps = the cap, the relay's oracle congestion controller sends at the cap (or the trace's rate) | quic: server methods and LTS-like budget from the relay's QUIC rate toward the viewer (BBR: congestion window / smoothed RTT; oracle: its rate; MoQ track rate/<sid>), no client estimate | harmonic (0.5 s, L3GS) | ewma (0.2, LTS): client bandwidth estimate (libs/predictors), on its pose track to the selector; with these the relay keeps BBR
+viewport:          # pose the tile ranking uses (todo Decisions 2026-11-10)
+  predictor: current  # current = full knowledge, as Exp. 1: true pose of the current frame (client), latest reported pose (selector) | linear: L3GS linear regression per 6-DoF component over 0.5 s (libs/predictors), same on client and server
+  client_horizon_s: 1.0  # look-ahead of the client buffer replacement (--buffer-horizon-s). Ranking: every method predicts the pose for when its data reaches the client = decision period (client priority loop, server tick) + measured QUIC round trips (--predict-base-s)
+visibility:        # the tile-in-view test (separating-plane AABB-frustum test, edge/visibility.py, gsmoq-rank box_in_view) of the server's ranking and the client's ranking, tile quality model input, buffer and whole-tile requests (user 2026-11-25)
+  box: cell          # cell: the tiling cell (the runs up to 2026-11-25) | extent: the union of the tile's primitives' own boxes, centre +- 3 sigma (catalog tile_min_extent, data/tile_extent_boxes.py)
+buffer:            # client buffer limit and replacement, every method, quality too (one tile quality model for all: run_round.py --tile-quality-dir) (.claude/client_buffer.md, .claude/server_methods_client_buffer.md)
+  enabled: false     # off in Setting A; on in Settings B, C and the buffer experiment (their config.yaml)
+  limit_mb: 1000     # decoded Gaussians x 236 B (user 2026-11-10: 1 GB)
+  policy: visibility # lru | lfu | visibility | quality | visibility-quality | none | own (each method's with its unit and quality_score, edge/methods.py buffer, buffer_set: ours quality per MoQ object with mean-held, user 2026-12-03; the submitted paper's ours: visibility-quality, unit track)
+  unit: track        # what one eviction removes (--buffer-unit): track = a whole track (the submitted paper) | object = one MoQ object, the last one a track holds; the track keeps its first objects and is requested again from the first one missing (client-ranked, policy quality or visibility-quality with a held quality_score; under visibility-quality a tile out of view now and soon still goes whole)
+  true_future_poses: false # the buffer's four future poses are the camera path's own frames, not the predictor's (--buffer-true-future-poses; perfect prediction, the buffer experiment); the ranking keeps its pose source
+  quality_view_test: true # quality, visibility-quality only (--buffer-quality-view-test): the buffer's score is the max or mean over the current and four predicted poses of q̂. true: a pose where the tile is out of view contributes 0; false: every pose contributes the model's prediction for every tile with weight > 0 (ablation). The request priorities keep the view test unless the model was fitted without it (ml_tile_model.variant no_view_test, view_margins: then this key has no effect, the score has no view test); a client-ranked viewer whose buffer is full admits a new track by this score too. With visibility-quality a tile out of view at all five poses is still ranked by distance
+  quality_score: max # quality, visibility-quality only (--buffer-quality-score): q̂ of the tile as max | mean over the current and the four predicted poses, max-held | mean-held: times E_held/E, the share of the track's energy held (client-ranked datasets). No division by the Gaussians held (user 2026-11-19)
+evaluation:
+  every_kth_frame: 8
+  cpu_threads: 16    # torch CPU threads per scoring process: gathers the colour rows a GPU cannot hold from RAM per view (Rubble 389 -> 249 ms a pose from 4 to 16); four jobs fill the 64 cores
+
+# experiment:   (only in an experiment's scripts/config.yaml, never here; the keys edge/run_experiment.py reads; this block is their one documentation)
+#   The config alone says what streams: python3 edge/run_experiment.py <experiment folder> [--sanity] [--variants ...] [--dry-run].
+#   Keys marked (job) can be given at three levels, later wins: experiment, a phases group, a variant.
+#   server_ranked_alone: true   a group with a server-ranked system (edge/methods.py: not client-ranked) is the only group of its phase, one lane: nothing streams beside it (Exp 4)
+#   scenes: [..]  systems: [..]   (job) job order: variants, then camera path (job_per_path), then scenes, then systems
+#   viewers: 1   (job) viewers at once per run; > 1: one folder replay<p> per run, viewer i of replay p plays camera path V p + i and network trace V p + i (mod the counts)
+#   paths: N  sanity_paths: n   (job) camera paths (replays) per job; --sanity plays the first sanity_paths (kept, read in full before the rest)
+#   first_path: p   (job) the job's first camera path (replay), default 0: a later folder adds paths p .. p + N - 1 to a finished experiment's 0 .. p - 1
+#   sanity_variants: [..]   (experiment) --sanity streams only these variants
+#   manual_variants: [..]   (experiment) a plain launch skips these; they run only when named with --variants
+#   job_per_path: true   (job) one server per camera path (run_round.py --first-path p --paths 1) instead of one server playing paths 0..paths-1
+#   caps_mbps: [..]   (job) fixed rate caps, played in this order by one server (folder <cap>mbps); absent with net_trace
+#   net_trace: {dir: data/.., files: "w{k}.csv", count: 100}   (job) viewer i of replay p replays file (V p + i) mod count (folder net_trace)
+#   trace_set: {default: .., <scene>: ..}   (job) camera path set data/traces/<scene>_<set>/ per scene
+#   alone: true   (job) run_round.py --alone: nothing else streams on the machine (more than 43 viewers span the ports of the next slots)
+#   gpus: [..]   (job) Gaussian selectors' GPUs, one selector each (run_round.py --gpu; passed to every job)
+#   checks: [egress, priority]   (job) after each job, for each finished run: server_egress.py (egress.json), check_priority.py (PASSED)
+#   check_jobs: 16   (job) the priority check takes a run's viewers in this many processes (default 1); only for jobs that stream alone, so nothing streams beside the check
+#   scored_viewers: 10   (job) after the job: runs/scored/<variant>/<scene>/net_trace/<system>/replay0 = symlinks to the run's run.json, config.yaml, server and its first viewers
+#   variants: [{name: .., vary: {k: [..]}, set: {..}, <job keys>}]   name = the folder under runs/ ("" or one name per variant; "a/b" nests); `set` = config overrides
+#     (nested keys, applied to this config and written to each run's config.yaml; run_round.py --set); `vary`: one variant per combination, '{k}' in name, set and job keys
+#   (a streaming call holds a machine-wide lock; it refuses to start when bin/COMMIT is not the current source's pin or runs/ holds runs of another pin: restream into an empty folder)
+#   phases: [{groups: [{lanes: n, slot0: s, variants: [glob ..], <job keys>}]}]   phases run one after another, the groups of a phase side by side; a group's jobs go to
+#     its lanes round-robin (lane k = port slot slot0 + k; the groups of a phase take disjoint slots, more per lane above 43 viewers); without phases: one group, one lane, every variant

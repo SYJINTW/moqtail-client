@@ -13,18 +13,14 @@ All three are built from this one Cargo workspace (until 2026-10-28 the publishe
 | Program | Source | Role |
 | --- | --- | --- |
 | `target/release/relay` | `apps/relay` | MoQ relay. The only program that listens; the other two connect to it. Forwards and caches objects, orders streams by priority, optional per-subscriber bandwidth cap. |
-| `target/release/origin-edge` | `apps/origin-edge` | `-c publish-namespace`: the **server**. Serves a tiled scene directory as MoQ tracks. (`-c edge` is our research mode: it needs the Gaussian selector, `../edge/scheduler.py`, in the GS-MOQT workspace; see `CLAUDE.md`.) No CUDA needed. |
+| `target/release/origin-edge` | `apps/origin-edge` | `-c publish-namespace`: the **server**. Serves a tiled scene directory as MoQ tracks. (`-c edge` is our research mode: it needs the Gaussian selector, `testbed/edge/scheduler.py`; see `testbed/README.md`.) No CUDA needed. |
 | `target/release/client` | `apps/client` | `-c subscribe` (YC's tile request loop), `-c client-ranked` and `-c server-ranked` (our two delivery policies): the **client**. Decides which tiles/layers to request, receives and decodes them; every MoQ object decodes on its own, so any subset of a track's objects renders. In our modes the viewer (3DGS renderer) is a separate process that renders live from what the client has received (GS-MOQT `edge/live_viewer.py`); `-c subscribe` renders inside the client and needs CUDA. Its own `-c publish-namespace` is the upstream demo that sends synthetic bytes: use `origin-edge` as the server. |
 
 MoQ terms used below: a **track** is one named stream of data (here: one layer of one tile, e.g. `tile_0_1_0_2`); tracks are grouped under a **namespace** (`mymoqtail`). **SUBSCRIBE** asks for a track's data, now and as it is published; **FETCH** asks once for a range that already exists (only what the relay holds).
 
-## What lives outside this repository
+## The testbed
 
-The relay, the server's `-c publish-namespace` and the client's `-c subscribe` run from this repository alone (build below, a scene directory, a camera path). Everything our experiments add on top lives in the GS-MOQT harness, a private repository with this one as its `moqtail-client/` folder. On mario it is `/mnt/data1/samk/gs-quic/GS-MOQT` (setup: its `.claude/docs/SETUP.md`); ask samk for access:
-
-- `origin-edge -c edge` (server-ranked sender) asks a Gaussian selector over a Unix socket: `edge/scheduler.py`.
-- `client -c client-ranked` and `-c server-ranked` stream the harness's datasets: SPZ-coded tiles with a `catalog.json` (`--catalog`) and, for the quality buffer, `tile_model_online.json` (`--tile-model`), made by the scripts in `data/` (`data/export_tile_model.py`). The datasets themselves are not in either repository (they are on mario under the harness's `data/`).
-- Rendering in those modes is a separate process, `edge/live_viewer.py`; the launch of a run (`edge/run_round.py`, `edge/methods.py`), the link cap (`shaper/gsmoqt-shape`, root) and the scorers (`edge/eval_scene.py`, `edge/score_runs.py`) are harness scripts too.
+`testbed/` holds everything our experiments add on top of the three programs: the Gaussian selector `origin-edge -c edge` asks over a Unix socket (`testbed/edge/scheduler.py`), the launcher (`testbed/edge/run_experiment.py`, `run_round.py`, the method table `methods.py`), the link shaper (`testbed/shaper/`, tc, root), the run checks and the scorer, the settings (`testbed/config/gsmoqt.yaml`) and the modules of other repos they import (`testbed/third_party/`). Its map: `testbed/README.md`; setup of a machine and a user: `SETUP.md`. The datasets the client-ranked and server-ranked modes stream (SPZ-coded tiles with `catalog.json`, the exported tile quality model `tile_model_online*.json`) go in `testbed/data/` (gitignored).
 
 ## What the client does
 
@@ -314,9 +310,9 @@ sudo ip netns exec ns_client tc qdisc show dev veth-client
 sudo tc qdisc show dev veth-host
 ```
 
-## Run our experiments without building
+## Run our experiments
 
-On the machine where our pinned binaries and datasets live (mario), see section A of `/mnt/data1/samk/gs-quic/GS-MOQT/.claude/docs/SETUP.md` (the GS-MOQT harness, above); section B sets up a new machine.
+`SETUP.md`, then `testbed/README.md`.
 
 ## Further reading
 

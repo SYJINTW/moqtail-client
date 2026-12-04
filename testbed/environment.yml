@@ -1,0 +1,29 @@
+# Python environment of the Gaussian selector and the scorer (config machine.python = <env>/bin/python), the versions of the
+# one the experiments ran with. Then build the three CUDA packages into it (../SETUP.md).
+#   conda env create -p <env> -f testbed/environment.yml
+channels:
+  - pytorch
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.7.13
+  - pytorch=1.12.1=py3.7_cuda11.6_cudnn8.3.2_0
+  - torchvision=0.13.1
+  - torchaudio=0.12.1
+  - cudatoolkit=11.6
+  - numpy=1.21.6
+  - pillow=9.2.0
+  - plyfile=0.8.1
+  - tqdm
+  - pip
+  - pip:
+      - joblib==1.3.2
+      - lightgbm==4.6.0
+      - loguru==0.7.3
+      - lpips==0.1.4
+      - matplotlib==3.5.3
+      - opencv-python==4.13.0.92
+      - pandas==1.3.5
+      - PyYAML==6.0.1
+      - scikit-learn==1.0.2
+      - scipy==1.7.3
