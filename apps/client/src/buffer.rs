@@ -10,6 +10,7 @@ use crate::nerf_trace::NeRfDatasetJson;
 use crate::tile_model::VisBox;
 use anyhow::{Context, Result};
 use gsmoq_rank::buffer::Buffer;
+use gsmoq_rank::logs;
 pub use gsmoq_rank::buffer::{Policy, Unit};
 pub use gsmoq_rank::tile_model::QualityScore; // `--buffer-quality-score`; the tile quality model scores over the poses with it
 use predictors::viewport::C2w;
@@ -46,9 +47,9 @@ impl ClientBuffer {
     let log = match out_dir {
       Some(d) => {
         let mut b = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/buffer.csv"))?);
-        writeln!(b, "t_s,held_gaussians,held_mb,limit_gaussians,over_limit_gaussians,evicted_tracks,evicted_gaussians,rerequests,dropped_gaussians,evict_ms,evicted_objects")?;
+        writeln!(b, "{}", logs::BUFFER)?;
         let mut e = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{d}/evictions.csv"))?);
-        writeln!(e, "t_s,track,gaussians,objects,from_object")?;
+        writeln!(e, "{}", logs::EVICTIONS)?;
         Some((b, e))
       }
       None => None,
@@ -72,23 +73,10 @@ impl ClientBuffer {
     }
     if let Some((b, e)) = &mut self.log {
       for ev in &tick.evicted {
-        writeln!(e, "{:.6},{},{},{},{}", t, ev.track, ev.gaussians, ev.objects, ev.from_object)?;
+        writeln!(e, "{}", logs::eviction_row(t, ev))?;
       }
-      writeln!(
-        b,
-        "{:.6},{},{:.3},{},{},{},{},{},{},{:.3},{}",
-        t,
-        tick.held,
-        (tick.held * self.row_bytes) as f64 / 1e6,
-        self.core.limit,
-        tick.over,
-        tick.evicted.len(),
-        tick.evicted.iter().map(|ev| ev.gaussians).sum::<u64>(),
-        tick.rerequests,
-        tick.dropped,
-        1e3 * (self.score_s + started.elapsed().as_secs_f64()),
-        tick.evicted.iter().map(|ev| ev.objects).sum::<usize>()
-      )?;
+      let ms = 1e3 * (self.score_s + started.elapsed().as_secs_f64());
+      writeln!(b, "{}", logs::buffer_row(t, &tick, self.row_bytes, self.core.limit, Some(ms)))?;
       b.flush()?;
       e.flush()?;
     }

@@ -37,10 +37,10 @@ fn run(poses: &[Vec<f64>], fov_x: f64) -> Vec<Vec<i32>> {
   for (t, pose) in poses.iter().enumerate() {
     if let Some(prev) = out.last() {
       for a in prev.chunks(3).filter(|a| a[0] == 0) {
-        r.subscribed(a[1] as usize, a[2] as u8);
+        r.subscribed(a[1] as usize, a[2] as u8, t as f64, 0.0);
       }
     }
-    out.push(r.tick(pose, &got(t, r.n_tracks())).unwrap_or_else(|_| panic!("tick")));
+    out.push(r.tick(t as f64, pose, &got(t, r.n_tracks())).unwrap_or_else(|_| panic!("tick")));
   }
   out
 }

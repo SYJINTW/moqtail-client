@@ -7,6 +7,7 @@
 pub mod browser;
 pub mod buffer;
 pub mod delivery;
+pub mod logs;
 pub mod requests;
 pub mod tile_model;
 pub mod whole_tile;

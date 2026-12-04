@@ -139,12 +139,13 @@ pub struct SubscribeLog(Arc<Mutex<moqtail::log::LogFile>>);
 impl SubscribeLog {
   fn create(out_dir: &str) -> Result<Self> {
     let mut f = moqtail::log::LogFile::create(format!("{out_dir}/subscribes.csv"))?;
-    writeln!(f, "t_s,request_id,track_alias,track,from_object,held_bytes")?;
+    writeln!(f, "{}", gsmoq_rank::logs::SUBSCRIBES)?;
     Ok(Self(Arc::new(Mutex::new(f))))
   }
 
   pub fn record(&self, t_s: f64, request_id: u64, track_alias: u64, track: &str, (from_object, held_bytes): (u64, u64)) {
-    let _ = writeln!(self.0.lock().unwrap(), "{t_s:.6},{request_id},{track_alias},{track},{from_object},{held_bytes}");
+    let row = gsmoq_rank::logs::subscribe_row(t_s, request_id, track_alias as usize, track, from_object, held_bytes);
+    let _ = writeln!(self.0.lock().unwrap(), "{row}");
   }
 }
 

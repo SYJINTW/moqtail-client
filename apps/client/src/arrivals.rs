@@ -52,7 +52,7 @@ impl ArrivalLog {
     if batches {
       writeln!(csv, "t_s,group,subgroup,object,count,bytes{kept_col}")?;
     } else {
-      writeln!(csv, "t_s,track_alias,object,bytes,rows{kept_col}")?;
+      writeln!(csv, "{}", gsmoq_rank::logs::arrivals_header(with_kept))?;
     }
     Ok(Self {
       csv,
@@ -68,13 +68,11 @@ impl ArrivalLog {
     let kept_col = |n: usize| if self.with_kept { format!(",{n}") } else { String::new() };
     match units {
       Units::Track { track, alias, object, rows, bytes } => {
-        let rows = if track.is_some() { rows.to_string() } else { String::new() };
         let k = match kept {
-          Kept::Track(k) => format!(",{}", *k as u8),
-          _ if self.with_kept => ",1".to_string(),
-          _ => String::new(),
+          Kept::Track(k) => Some(*k),
+          _ => self.with_kept.then_some(true),
         };
-        let _ = writeln!(self.csv, "{t:.6},{alias},{object},{bytes},{rows}{k}");
+        let _ = writeln!(self.csv, "{}", gsmoq_rank::logs::arrival_row(t, *alias, *object, *bytes, track.map(|_| *rows), k));
       }
       Units::Batch { positions, group, subgroup, object, bytes, .. } => {
         let dropped: Vec<u32> = match kept {

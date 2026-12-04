@@ -92,6 +92,9 @@ async function makeRanker() {
 stage('ranker', 'loading the tile quality model')
 const ranker = await makeRanker()
 if (ranker && bufferMb > 0) ranker.set_buffer(bufferMb)
+// the Rust client's per-viewer logs (gsmoq_rank::logs), taken by e2e.mjs once a second
+ranker?.enable_logs()
+;(window as any).GSMOQ_LOGS = () => ranker?.take_logs() ?? []
 ranker?.set_max_requests(maxRequests)
 stage('connect', `connecting to the relay at ${relay} (QUIC over UDP: the port must be reachable from this machine)`)
 
@@ -264,7 +267,7 @@ async function subscribe(track: number, prio: number) {
     return
   }
   requestId[track] = r.requestId
-  ranker?.subscribed(track, prio)
+  ranker?.subscribed(track, prio, (sent - stats.t0) / 1000, Number(r.requestId))
   receive(track, r.stream, r.requestId)
 }
 
@@ -291,7 +294,7 @@ setInterval(() => {
   const at = Float64Array.from(pose())
   const gone = ranker.evict(seconds(), at)
   for (let k = 0; k < gone.length; k += 2) evict(gone[k], gone[k + 1])
-  const acts = ranker.tick(at, got)
+  const acts = ranker.tick(seconds(), at, got)
   for (let k = 0; k < acts.length; k += 3) {
     const [kind, track, prio] = [acts[k], acts[k + 1], acts[k + 2]]
     if (kind === 0) subscribe(track, prio)

@@ -8,6 +8,7 @@
 
 use crate::buffer::{Buffer, Eviction, Policy, Unit};
 use crate::delivery::{Catalog, Delivery, delivery_priorities};
+use crate::logs;
 use crate::requests::{Action, Ranking, Requests};
 use crate::tile_model::{QualityScore, TileModel, Trace, VisBox};
 use anyhow::{Result, bail};
@@ -32,6 +33,10 @@ pub struct Ranker {
   max_requests: usize,
   /// the live poses so far, for the buffer's predicted ones
   poses: PosePredictor,
+  /// the first object a track's request in flight asks from (set when the page asks), for `subscribes.csv`
+  from_object: Vec<u64>,
+  /// the Rust client's logs, file name -> rows not yet taken (`enable_logs`)
+  logs: Option<std::collections::BTreeMap<&'static str, String>>,
 }
 
 /// Look-ahead of the buffer's predicted poses, s: `config/gsmoqt.yaml` `buffer.client_horizon_s`, the Rust client's
@@ -61,7 +66,7 @@ impl Ranker {
     let n = cat.track_names.len();
     let size = cat.sizes();
     let requests = Requests::new(cat.groups.len(), n, cat.n_layers);
-    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n], max_requests: n, poses: PosePredictor::new() })
+    Ok(Self { model, cat, size, delivery, requests, cat_json, view: (width, height), fov_x, vb, buffer: None, subs: vec![false; n], skipped: vec![0; n], max_requests: n, poses: PosePredictor::new(), from_object: vec![0; n], logs: None })
   }
 
   /// At most `n` requests open at once, the most urgent tracks first (the Rust client's `--max-subscribed`): a browser lets the
@@ -74,7 +79,7 @@ impl Ranker {
   /// ours does: one MoQ object at a time, the last one of the track the tile quality model values least.
   pub fn set_buffer(&mut self, mb: f64) -> Result<()> {
     let row_bytes = self.cat_json["row_bytes"].as_f64().unwrap_or(236.0);
-    let mut b = Buffer::new(&self.cat_json, (mb * 1e6 / row_bytes) as u64, Policy::Quality, SCORE, 1.0, self.view, self.vb)?;
+    let mut b = Buffer::new(&self.cat_json, (mb * 1e6 / row_bytes) as u64, Policy::Quality, SCORE, BUFFER_HORIZON_S, self.view, self.vb)?;
     b.set_unit(Unit::Object)?;
     self.buffer = Some(b);
     Ok(())
@@ -83,7 +88,44 @@ impl Ranker {
   /// An object of `track` arrived at `t` s with `rows` Gaussians in `bytes`: false = the page drops it (the track is not
   /// requested now, or the object is held).
   pub fn object(&mut self, t: f64, track: usize, object: u64, rows: u64, bytes: u64) -> bool {
-    self.buffer.as_mut().is_none_or(|b| b.on_object(t, track, object, rows, bytes))
+    let kept = self.buffer.as_mut().map(|b| b.on_object(t, track, object, rows, bytes));
+    self.log("arrivals.csv", logs::arrival_row(t, track as u64, object, bytes, Some(rows), kept));
+    kept.unwrap_or(true)
+  }
+
+  /// The Rust client's logs from now on (`gsmoq_rank::logs`; call after `set_buffer`): `tracks.csv`, `arrivals.csv`,
+  /// `priorities.csv`, `subscribes.csv`, and with a buffer `evictions.csv`, `buffer.csv`.
+  pub fn enable_logs(&mut self) {
+    let size = &self.size;
+    let names = self.cat_json["track_names"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or_default());
+    let tracks: String = names.enumerate().map(|(i, n)| logs::track_row(i, n, size[i]) + "\n").collect();
+    let mut files = std::collections::BTreeMap::from([
+      ("tracks.csv", format!("{}\n{tracks}", logs::TRACKS)),
+      ("arrivals.csv", logs::arrivals_header(self.buffer.is_some()) + "\n"),
+      ("priorities.csv", format!("{}\n", logs::PRIORITIES)),
+      ("subscribes.csv", format!("{}\n", logs::SUBSCRIBES)),
+    ]);
+    if self.buffer.is_some() {
+      files.insert("evictions.csv", format!("{}\n", logs::EVICTIONS));
+      files.insert("buffer.csv", format!("{}\n", logs::BUFFER));
+    }
+    self.logs = Some(files);
+  }
+
+  /// The log rows written since the last call, as (file name, text) pairs.
+  pub fn take_logs(&mut self) -> Vec<(&'static str, String)> {
+    self.logs.iter_mut().flatten().filter(|(_, s)| !s.is_empty()).map(|(f, s)| (*f, std::mem::take(s))).collect()
+  }
+
+  fn log(&mut self, file: &'static str, row: String) {
+    if let Some(s) = self.logs.as_mut().and_then(|l| l.get_mut(file)) {
+      s.push_str(&row);
+      s.push('\n');
+    }
+  }
+
+  fn name(&self, track: usize) -> &str {
+    self.cat_json["track_names"][track].as_str().unwrap_or_default()
   }
 
   fn evictable(&self) -> Vec<bool> {
@@ -104,12 +146,15 @@ impl Ranker {
     self.poses.push(t, &pose);
     let poses = self.poses.ahead(t, &pose, BUFFER_HORIZON_S);
     let q = self.model.quality(&poses, SCORE, true);
-    let evicted = b.tick(t, &pose, self.fov_x, &evictable, &poses, Some(&q)).evicted;
-    for e in &evicted {
+    let tick = b.tick(t, &pose, self.fov_x, &evictable, &poses, Some(&q));
+    let (row_bytes, limit) = (self.cat_json["row_bytes"].as_u64().unwrap_or(236), b.limit);
+    for e in &tick.evicted {
       self.subs[e.track] = false;
       self.requests.evicted(e.track);
+      self.log("evictions.csv", logs::eviction_row(t, e));
     }
-    evicted
+    self.log("buffer.csv", logs::buffer_row(t, &tick, row_bytes, limit, None));
+    tick.evicted
   }
 
   /// The request of `track` was refused, or ended short of the track's last object: the track counts as not asked, so it
@@ -122,7 +167,8 @@ impl Ranker {
   pub fn first_object(&mut self, track: usize) -> u64 {
     let Some(b) = &self.buffer else { return 0 };
     self.skipped[track] = b.prefix_bytes(track);
-    b.next_object(track)
+    self.from_object[track] = b.next_object(track);
+    self.from_object[track]
   }
 
   pub fn n_tracks(&self) -> usize {
@@ -130,14 +176,17 @@ impl Ranker {
   }
 
   /// SUBSCRIBE_OK arrived for `track`, asked with `prio`.
-  pub fn subscribed(&mut self, track: usize, prio: u8) {
+  /// The request of `track` (sent at `t_sent` s as request `request_id`) was answered.
+  pub fn subscribed(&mut self, track: usize, prio: u8, t_sent: f64, request_id: u64) {
     self.requests.subscribed(track, prio);
     self.subs[track] = true;
+    let row = logs::subscribe_row(t_sent, request_id, track, self.name(track), self.from_object[track], self.skipped[track]);
+    self.log("subscribes.csv", row);
   }
 
   /// The actions at camera-to-world pose `c2w` (trace row order, NeRF) with `got[i]` bytes received on track i (with a buffer:
   /// the bytes it holds of the track, as the Rust client's `received`).
-  pub fn tick(&mut self, c2w: &[[f64; 4]; 4], got: &[u64]) -> Vec<Action> {
+  pub fn tick(&mut self, t: f64, c2w: &[[f64; 4]; 4], got: &[u64]) -> Vec<Action> {
     let held: Option<Vec<u64>> = self.buffer.as_ref().map(|b| {
       let asked = self.requests.asked();
       (0..self.subs.len()).map(|i| if self.subs[i] { b.bytes_held(i) } else if asked[i] { self.skipped[i] } else { b.prefix_bytes(i) }).collect()
@@ -157,6 +206,11 @@ impl Ranker {
       b.on_subscribe(i);
       true
     });
-    self.requests.tick(Some(&ranking), |_| unreachable!("a ranking is given"), &self.size, got, n, admit)
+    let actions = self.requests.tick(Some(&ranking), |_| unreachable!("a ranking is given"), &self.size, got, n, admit);
+    for a in &actions {
+      let (Action::Subscribe { track, prio } | Action::Update { track, prio } | Action::Keep { track, prio }) = *a;
+      self.log("priorities.csv", logs::priority_row(t, self.name(track), prio));
+    }
+    actions
   }
 }

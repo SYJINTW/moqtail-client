@@ -233,7 +233,7 @@ impl ClientRanked {
       Some(serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&cfg.priorities)?))?)
     };
     let mut tracks_csv = moqtail::log::LogFile::create(format!("{out_dir}/tracks.csv"))?;
-    writeln!(tracks_csv, "track,name,track_alias,size_bytes")?;
+    writeln!(tracks_csv, "{}", gsmoq_rank::logs::TRACKS)?;
     let q_csv = match ranks_online {
       true => {
         let mut f = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/q_hat.csv"))?);
@@ -244,7 +244,7 @@ impl ClientRanked {
       false => None,
     };
     let mut prio_csv = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/priorities.csv"))?);
-    writeln!(prio_csv, "t_s,track,priority")?;
+    writeln!(prio_csv, "{}", gsmoq_rank::logs::PRIORITIES)?;
     let mut loop_csv = std::io::BufWriter::new(moqtail::log::LogFile::create(format!("{out_dir}/loop_ms.csv"))?);
     writeln!(loop_csv, "t_s,rank_ms,priority_ms,total_ms")?;
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
@@ -400,7 +400,7 @@ impl DeliveryPolicy for ClientRanked {
     let priority_ms = started.elapsed().as_secs_f64() * 1e3 - rank_ms;
     while let Ok((i, req, prio, reply)) = self.reply_rx.try_recv() {
       let mut rs = reply?;
-      writeln!(self.tracks_csv, "{},{},{},{}", i, cat.track_names[i], i, self.size[i])?;
+      writeln!(self.tracks_csv, "{}", gsmoq_rank::logs::track_row(i, &cat.track_names[i], self.size[i]))?;
       let (utx, mut urx) = mpsc::unbounded_channel::<RequestUpdate>();
       tokio::spawn(async move {
         // only the newest priority matters, and the next update does not wait for the relay's REQUEST_OK (unread replies
@@ -448,7 +448,7 @@ impl DeliveryPolicy for ClientRanked {
     for action in self.requests.tick(ranking.as_ref(), eq1, &self.size, &got, cap, admit) {
       match action {
         Action::Subscribe { track: i, prio } => {
-          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
+          writeln!(self.prio_csv, "{}", gsmoq_rank::logs::priority_row(t_tick, &cat.track_names[i], prio))?;
           // from the first object the client does not hold (object 0, unless the buffer kept the track's first objects) to the
           // end of the track's one group (End object 0: the whole group, draft-18 §10.12.2)
           let skip = buffer.map_or((0, 0), |b| {
@@ -487,10 +487,10 @@ impl DeliveryPolicy for ClientRanked {
           let up = RequestUpdate::new(self.next_req.fetch_add(1, Ordering::Relaxed), *req, vec![MessageParameter::new_subscriber_priority(prio)]);
           let _ = utx.send(up);
           self.updates += 1;
-          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
+          writeln!(self.prio_csv, "{}", gsmoq_rank::logs::priority_row(t_tick, &cat.track_names[i], prio))?;
         }
         Action::Keep { track: i, prio } => {
-          writeln!(self.prio_csv, "{:.6},{},{}", t_tick, cat.track_names[i], prio)?;
+          writeln!(self.prio_csv, "{}", gsmoq_rank::logs::priority_row(t_tick, &cat.track_names[i], prio))?;
         }
       }
     }

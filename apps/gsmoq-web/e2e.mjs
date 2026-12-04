@@ -147,12 +147,22 @@ const gpuMb = async () => (a.gpu ? (await run('nvidia-smi', ['--query-gpu=memory
 // a page whose main thread is busy answers late: a missing answer is a row without the page's counters, not a stalled run
 const counters = (pg) => Promise.race([pg.evaluate(() => (window.GSMOQ ? { ...window.GSMOQ, now: performance.now() } : null)).catch(() => null), sleep(2000).then(() => null)])
 
+// each viewer's logs of the Rust client (arrivals.csv, evictions.csv, buffer.csv, subscribes.csv, priorities.csv, tracks.csv) into
+// <out>/viewer_<k>/ (k from 0, as the Rust viewers' folders; stats.csv counts viewers from 1), with its camera path in trace_path,
+// so the scorers and checkers read a page as a Rust viewer
+const traces = a.trace ? a.trace.split(',').map((t) => resolve(t)) : []
+pages.forEach((_, v) => {
+  mkdirSync(join(out, `viewer_${v}`), { recursive: true })
+  if (traces.length) writeFileSync(join(out, `viewer_${v}`, 'trace_path'), traces[v % traces.length] + '\n')
+})
+const takeLogs = (pg, v) => Promise.race([pg.evaluate(() => window.GSMOQ_LOGS?.() ?? []).catch(() => []), sleep(2000).then(() => [])])
+  .then((l) => { for (let k = 0; k < l.length; k += 2) appendFileSync(join(out, `viewer_${v}`, l[k]), l[k + 1]) })
 const rows = ['t_s,viewer,stage,page_s,gaussians,asked,answered,stuck,objects,refused,bytes,failed,evicted,frames,longtask_ms,gpu_mb,browser_rss_mb,relay_rss_mb,relay_cpu_s,server_rss_mb,server_cpu_s,load_1min,meshes,textures,programs,js_heap_mb,streams_accepted,streams_ended,streams_reset,streams_failed,sent,streams_waiting,stream_mb_read,streams_stopped']
 writeFileSync(join(out, 'stats.csv'), rows[0] + '\n')
 const began = Date.now()
 for (let s = 1; s <= Number(a.seconds); s++) {
   await sleep(Math.max(0, began + s * 1000 - Date.now()))
-  const [sts, gpu, mb] = await Promise.all([Promise.all(pages.map(counters)), gpuMb().catch(() => ''), browserMb().catch(() => '')])
+  const [sts, gpu, mb] = await Promise.all([Promise.all(pages.map(counters)), gpuMb().catch(() => ''), browserMb().catch(() => ''), Promise.all(pages.map(takeLogs))])
   const machine = `${gpu},${mb},${proc(procs[0])},${proc(procs[1])},${readFileSync('/proc/loadavg', 'utf8').split(' ')[0]}`
   sts.forEach((st, v) => {
     const mine = st ? `${st.stage},${((st.now - st.t0) / 1000).toFixed(2)},${st.gaussians},${st.asked},${st.answered},${st.stuck},${st.objects},${st.refused},${st.bytes},${st.failed},${st.evicted},${st.frames},${st.longtask_ms.toFixed(0)}` : ',,,,,,,,,,,,'
@@ -160,6 +170,7 @@ for (let s = 1; s <= Number(a.seconds); s++) {
     appendFileSync(join(out, 'stats.csv'), rows.at(-1) + '\n')
   })
 }
+await Promise.all(pages.map(takeLogs)) // the rows of the last second
 writeFileSync(join(out, 'console.log'), consoleLog.join('\n') + '\n')
 await Promise.race([page.screenshot({ path: join(out, 'last.png') }).catch(() => {}), sleep(10000)])
 if (!a['no-video']) {

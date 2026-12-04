@@ -27,9 +27,9 @@ impl Ranker {
     Ok(Ranker(Inner::new(catalog_json, spec_json, model_txt, width, height, fov_x, delivery, vb).map_err(|e| JsError::new(&format!("{e:#}")))?))
   }
 
-  /// Flat triples [kind, track, prio]: kind 0 = SUBSCRIBE, 1 = REQUEST_UPDATE. `c2w`: 16 values, row-major 4x4 NeRF camera-to-world;
-  /// `got`: bytes received per track.
-  pub fn tick(&mut self, c2w: &[f64], got: &[f64]) -> Result<Vec<i32>, JsError> {
+  /// Flat triples [kind, track, prio]: kind 0 = SUBSCRIBE, 1 = REQUEST_UPDATE. `t`: s since the session started (the logs' time);
+  /// `c2w`: 16 values, row-major 4x4 NeRF camera-to-world; `got`: bytes received per track.
+  pub fn tick(&mut self, t: f64, c2w: &[f64], got: &[f64]) -> Result<Vec<i32>, JsError> {
     if c2w.len() != 16 || got.len() != self.0.n_tracks() {
       return Err(JsError::new(&format!("tick: {} pose values (16), {} tracks received (n_tracks {})", c2w.len(), got.len(), self.0.n_tracks())));
     }
@@ -38,7 +38,7 @@ impl Ranker {
     Ok(
       self
         .0
-        .tick(&pose, &got)
+        .tick(t, &pose, &got)
         .into_iter()
         .filter_map(|a| match a {
           Action::Subscribe { track, prio } => Some([0, track as i32, prio as i32]),
@@ -94,9 +94,19 @@ impl Ranker {
     self.0.first_object(track) as u32
   }
 
-  /// SUBSCRIBE_OK arrived.
-  pub fn subscribed(&mut self, track: usize, prio: u8) {
-    self.0.subscribed(track, prio);
+  /// The request of `track`, sent at `t_sent` s as request `request_id`, was answered.
+  pub fn subscribed(&mut self, track: usize, prio: u8, t_sent: f64, request_id: f64) {
+    self.0.subscribed(track, prio, t_sent, request_id as u64);
+  }
+
+  /// The Rust client's logs from now on (call after `set_buffer`).
+  pub fn enable_logs(&mut self) {
+    self.0.enable_logs();
+  }
+
+  /// The log rows since the last call: flat pairs [file name, text].
+  pub fn take_logs(&mut self) -> Vec<String> {
+    self.0.take_logs().into_iter().flat_map(|(f, s)| [f.to_string(), s]).collect()
   }
 
   pub fn n_tracks(&self) -> usize {
