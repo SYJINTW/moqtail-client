@@ -356,6 +356,8 @@ class Run:
         self.shaped.add(port)
 
     def unshape(self, port):
+        if not self.cfg['network']['shape']:
+            return
         subprocess.run(SHAPE + ['clear', str(port)])
         self.shaped.discard(port)
 
@@ -458,7 +460,8 @@ class Run:
         sels = [self.start(self.srv / f'{selector_role(k)}.log',
                            [self.cfg['machine']['python'], str(self.py / 'edge' / 'scheduler.py'), '--catalog', str(self.data), '--policy', self.m.internal,
                             *sel_bw, '--margin', str(self.margin), '--tick', str(self.tick_s), *shlex.split(self.m.selector),
-                            *shlex.split(a.selector_flags), *buf, *vis, '--socket', str(sock), '--log-dir', str(self.srv / 'edge' / 'selector')],
+                            *shlex.split(a.selector_flags), *buf, *vis, '--socket', str(sock), '--log-dir', str(self.srv / 'edge' / 'selector'),
+                            '--trace', str(DATA / 'traces' / f'{a.scene}_{a.trace_set}' / f'u{a.first_path}.json')],  # its warm-up pose
                            cwd=G, env={'CUDA_VISIBLE_DEVICES': str(gpu), 'OMP_NUM_THREADS': '4', 'MKL_NUM_THREADS': '4',
                                        # idle OpenMP threads sleep (OpenMP spec OMP_WAIT_POLICY): Intel OpenMP spins them
                                        # 200 ms after each call, and a request every ~100 ms kept 15 cores busy per selector

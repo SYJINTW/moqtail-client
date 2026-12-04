@@ -630,7 +630,7 @@ if __name__ == '__main__':
     p.add_argument('--socket', default='/tmp/vcuts_scheduler.sock')
     p.add_argument('--log-dir', default=None)
     p.add_argument('--selftest', action='store_true')
-    p.add_argument('--trace', default=None, help='selftest pose source; default the scene\'s eval trace')
+    p.add_argument('--trace', default=None, help='a camera path file: warm-up and selftest poses (run_round.py passes the run\'s first); default the scene\'s eval trace')
     a = p.parse_args()
     if not (a.known_mbps or a.bw_in_request or a.selftest):
         p.error('give --known-mbps or --bw-in-request: the selector has no estimate of its own')
