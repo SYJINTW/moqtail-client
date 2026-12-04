@@ -6,7 +6,7 @@
 //   --buffer-mb: limit on what the page holds, MB of decoded Gaussians (the page's buffer_mb=; ours' eviction per MoQ object); the page's
 //   own default is 250, 0 = it holds everything.
 //   --requests: the most requests a page keeps open at once (the page's requests=, default 90). --request fetch | subscribe: how the page
-//   asks for a tile (its request=). --group tile | object: one group of Gaussians per tile or per MoQ object (its group=).
+//   asks for a tile (its request=). --batch tile | tu: one renderer batch per tile or per MoQ object (its group=).
 //   --netlog: Chromium's network log into <out>/netlog.json (every QUIC packet and frame: about a GB per 20 s at full rate).
 //   --record-dir: where the camera paths of viewers who open the page with record= are kept (default <out>/view_traces).
 //   --serve: no headless browser; prints the URL to open in your own browser and runs until Ctrl-C.
@@ -34,7 +34,7 @@ import { chromium } from 'playwright'
 const { values: a } = parseArgs({
   options: {
     data: { type: 'string' }, trace: { type: 'string' }, out: { type: 'string' },
-    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' }, requests: { type: 'string', default: '' }, request: { type: 'string', default: '' }, group: { type: 'string', default: '' }, unread: { type: 'string', default: '' }, 'record-dir': { type: 'string' },
+    seconds: { type: 'string', default: '30' }, port: { type: 'string', default: '4790' }, rank: { type: 'string', default: '' }, box: { type: 'string', default: '' }, model: { type: 'string' }, 'buffer-mb': { type: 'string', default: '' }, requests: { type: 'string', default: '' }, request: { type: 'string', default: '' }, batch: { type: 'string', default: '' }, unread: { type: 'string', default: '' }, 'record-dir': { type: 'string' },
     serve: { type: 'boolean', default: false }, inspect: { type: 'string' }, host: { type: 'string', default: 'localhost' }, size: { type: 'string', default: '1920x1080' },
     viewers: { type: 'string', default: '1' }, gpu: { type: 'string' }, 'no-video': { type: 'boolean', default: false }, netlog: { type: 'boolean', default: false },
   },
@@ -83,7 +83,7 @@ process.env.GSMOQ_RELAY = JSON.stringify({ relay: `https://${a.host}:${a.port}/`
 if (a.trace) process.env.GSMOQ_TRACE = a.trace.split(',').map((t) => resolve(t)).join(',')
 const vite = await createServer({ root: here, configFile: join(here, 'vite.config.ts'), server: { port: 5190 + (Number(a.port) % 10), host: 'localhost' }, logLevel: 'error' })
 await vite.listen()
-const pageUrl = (viewer) => `http://localhost:${vite.config.server.port}/?` + new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: `/trace${viewer || ''}.json` } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}), ...(a.model !== undefined ? { model: a.model } : {}), ...(a['buffer-mb'] ? { buffer_mb: a['buffer-mb'] } : {}), ...(a.requests ? { requests: a.requests } : {}), ...(a.request ? { request: a.request } : {}), ...(a.group ? { group: a.group } : {}), ...(a.unread ? { unread: a.unread } : {}) })
+const pageUrl = (viewer) => `http://localhost:${vite.config.server.port}/?` + new URLSearchParams({ relay: `https://${a.host}:${a.port}/`, hash, data: '/data/', ...(a.trace ? { trace: `/trace${viewer || ''}.json` } : {}), ...(a.rank ? { rank: a.rank } : {}), ...(a.box ? { box: a.box } : {}), ...(a.model !== undefined ? { model: a.model } : {}), ...(a['buffer-mb'] ? { buffer_mb: a['buffer-mb'] } : {}), ...(a.requests ? { requests: a.requests } : {}), ...(a.request ? { request: a.request } : {}), ...(a.batch ? { batch: a.batch } : {}), ...(a.unread ? { unread: a.unread } : {}) })
 const url = pageUrl(0)
 if (a.serve) {
   console.log(`open ${url}\n(Ctrl-C stops relay, publisher and page server; logs in ${out})`)

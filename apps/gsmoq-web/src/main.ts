@@ -38,7 +38,7 @@ const maxRequests = Math.max(1, Math.floor(Number(p.get('requests') ?? 90)) || 9
 // asked: SUBSCRIBEs sent, answered: of those, the ones the relay answered (accepted or not); objects: received; refused: of those, the ones the buffer did not take; frames: drawn; longtask_ms: time the main thread was held by
 // tasks over 50 ms (Chromium only); all counted from the start, so a reader takes differences
 // stuck: SUBSCRIBEs unanswered for over 5 s right now
-// meshes, textures, programs, js_heap_mb: what the page holds for drawing (groups of Gaussians in the scene, three.js's count of GPU
+// meshes, textures, programs, js_heap_mb: what the page holds for drawing (renderer batches in the scene, three.js's count of GPU
 // textures and of compiled shader programs, the JavaScript heap; Chromium only)
 // streams_*: the client library's count of incoming data streams (accepted, read to their end, reset by the relay, left by a handler
 // that threw); sent: requests whose SUBSCRIBE or FETCH this side has written (asked counts them before that)
@@ -114,10 +114,10 @@ const got = new Float64Array(names.length)
 const requestId: (bigint | undefined)[] = new Array(names.length)
 // the meshes held per track by MoQ object id: what an eviction removes
 const meshes: Map<number, { shown: SplatMesh | THREE.Points | null; rows: number }>[] = names.map(() => new Map())
-// group= in the URL: object (default) = one group of Gaussians (a Spark SplatMesh) per MoQ object; tile = one per tile: an arriving
+// batch= in the URL: tu (default) = one renderer batch (a Spark `SplatMesh`) per TU (a MoQ object of 1,024 Gaussians); tile = one per tile: an arriving
 // object's Gaussians are appended to its tile's storage and an eviction cuts the tile's tail off (a tile's held objects are its first
-// ones, in order). Thousands of small groups cost the page memory and frames (output/experiments/2026-12-03_web_client_campus_stress).
-const byTile = p.get('group') === 'tile'
+// ones, in order). Thousands of small batches cost the page memory and frames (output/experiments/2026-12-03_web_client_campus_stress).
+const byTile = p.get('batch') === 'tile'
 const tiles: (SplatMesh | undefined)[] = []
 const SH_WORDS: [1 | 2 | 3, number, 'sh1' | 'sh2' | 'sh3'][] = [[1, 2, 'sh1'], [2, 4, 'sh2'], [3, 4, 'sh3']] // Spark's words per Gaussian
 
