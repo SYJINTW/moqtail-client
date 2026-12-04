@@ -28,7 +28,7 @@ server:            # Gaussian selector + sender (server-decides)
   relay_fill: full  # client-ranked, the relay's cache when the first viewer starts: full = the publisher has PUBLISHed every track (the run waits for its READY); filling = the viewers start fill_head_start_s after the publisher, while it fills the cache; none = the publisher pushes no track and the relay asks it when a viewer does. Not full: one run per server (experiment job_per_path), and the server-relay delay is on from the start
   fill_head_start_s: 0.5  # relay_fill filling: seconds between the publisher's start and the first viewer's (Small City's fill takes under 3 s on this machine)
 machine:           # what differs between users and machines (a user's own copy sets them on their branch)
-  python: /mnt/data1/samk/anaconda3/envs/gaussian_splatting/bin/python  # the gaussian_splatting environment: Gaussian selector, scorer (.claude/docs/SETUP.md)
+  python: /mnt/data1/samk/anaconda3/envs/gaussian_splatting/bin/python  # the gaussian_splatting environment: Gaussian selector, scorer (../SETUP.md)
 runtime:           # tokio worker threads per Rust program (TOKIO_WORKER_THREADS; unset: one per logical core, 64 each); key = binary name
   relay: 8
   origin-edge: 4   # the server's SPZ encodes run on its blocking pool, not on these
