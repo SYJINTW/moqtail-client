@@ -35,7 +35,7 @@ cd apps/relay/cert && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:pr
 CXX=g++-12 cargo build --release --bin client --bin origin-edge --bin relay
 ```
 
-The certificate is gitignored and self-signed (viewers pass `--no-cert-validation`). For a GPU other than sm_86 change the `-arch=sm_86` flags in `apps/client/build.rs`. Draco-coded datasets only: `apps/client/README` ("Draco") and `--features client/draco`.
+The certificate is gitignored and self-signed (viewers pass `--no-cert-validation`). For a GPU other than sm_86 change the `-arch=sm_86` flags in `apps/client/build.rs`. Draco-coded datasets only: `README.md` (Draco) and `--features client/draco`.
 
 ## 4. Python
 
@@ -90,11 +90,11 @@ EOF
 - GPU: `nvidia-smi` first; `python3 testbed/edge/gpu_free.py <gpu>` refuses one any process uses.
 - No root shaping (section 1 skipped): add `network: {shape: false}` by editing that key in the copy.
 
-Start detached, then wait for it:
+Start detached (the unit gets no login environment: the Rust and Python paths are passed), then wait for it:
 
 ```bash
-PATH=$W/envs/gsmoq-tools/bin:$PATH systemd-run --user --unit=campus_first -p MemoryMax=60G \
-  -E PATH=$W/envs/gsmoq-tools/bin:$W/.tools/cargo/bin:/usr/bin:/bin \
+systemd-run --user --unit=campus_first -p MemoryMax=60G -E RUSTUP_HOME=$RUSTUP_HOME -E CARGO_HOME=$CARGO_HOME \
+  -E PATH=$W/envs/gsmoq-tools/bin:$W/.tools/cargo/bin:/usr/local/bin:/usr/bin:/bin \
   $W/envs/gsmoq-tools/bin/python $PWD/testbed/edge/run_experiment.py $E --sanity
 $W/envs/gsmoq-tools/bin/python testbed/edge/wait_units.py campus_first
 tail $E/logs/status.log
