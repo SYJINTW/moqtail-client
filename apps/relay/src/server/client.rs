@@ -155,6 +155,10 @@ struct StreamEntry {
   retransmitted: u64,
 }
 
+/// Calls waiting now for a data stream's lock, which its writer holds while a write waits on the peer: [resets, priority
+/// updates], over all viewers. Written to the connection log.
+pub static STREAM_LOCK_WAITERS: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+
 impl MOQTClient {
   pub(crate) fn new(
     connection_id: usize,
@@ -481,10 +485,13 @@ impl MOQTClient {
   /// Reset a data stream with an application error code (QUIC RESET_STREAM) and
   /// drop it from the send-stream map.
   pub async fn reset_stream(&self, stream_id: &StreamId, code: u64) {
-    if let Some(stream) = self.remove_stream_by_stream_id(stream_id).await
-      && let Err(e) = stream.lock().await.reset(code)
-    {
-      warn!("Error resetting data stream {}: {:?}", stream_id, e);
+    if let Some(stream) = self.remove_stream_by_stream_id(stream_id).await {
+      STREAM_LOCK_WAITERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      let mut stream = stream.lock().await;
+      STREAM_LOCK_WAITERS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+      if let Err(e) = stream.reset(code) {
+        warn!("Error resetting data stream {}: {:?}", stream_id, e);
+      }
     }
   }
 
@@ -499,7 +506,10 @@ impl MOQTClient {
       *p = priority;
     }
     let seen_ms = moqtail::log::epoch_ms();
-    s.lock().await.set_priority(priority);
+    STREAM_LOCK_WAITERS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let s = s.lock().await;
+    STREAM_LOCK_WAITERS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    s.set_priority(priority);
     Some(seen_ms)
   }
 
