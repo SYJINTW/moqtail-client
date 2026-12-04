@@ -8,8 +8,6 @@ fn main() {
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lapisgs/");
     println!("cargo:rerun-if-changed=./librasterizer-lmg.cu");
     println!("cargo:rerun-if-changed=./submodules/diff-gaussian-rasterization-lmg/");
-    println!("cargo:rerun-if-changed=./librasterizer-draco.cc");
-    println!("cargo:rerun-if-changed=./submodules/Draco-for-3DGS/src/");
     
     // ==========================================
     // 1. 編譯 Original 3DGS Backend
@@ -112,8 +110,14 @@ fn main() {
     println!("cargo:rustc-link-lib=stdc++"); 
 
     // ==========================================
-    // 4. 編譯 Draco Decoder Wrapper，連結現成的 libdraco.a
+    // 4. Draco decoder (feature `draco`, off by default): needs libdraco.a built by CMake in
+    //    submodules/Draco-for-3DGS/build_dir first; no dataset of the experiments is Draco-coded
     // ==========================================
+    if std::env::var_os("CARGO_FEATURE_DRACO").is_none() {
+        return;
+    }
+    println!("cargo:rerun-if-changed=./librasterizer-draco.cc");
+    println!("cargo:rerun-if-changed=./submodules/Draco-for-3DGS/src/");
     let mut build_draco = cc::Build::new();
     build_draco.cpp(true);
     build_draco.file("./librasterizer-draco.cc");

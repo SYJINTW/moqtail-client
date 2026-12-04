@@ -41,5 +41,8 @@ predictors = { path = "../../libs/predictors" }
 gsmoq-rank = { path = "../../libs/gsmoq-rank", features = ["clap"] }
 lmg-format = { path = "../../libs/lmg-format" }
 
+[features]
+draco = []  # Draco-coded datasets: build submodules/Draco-for-3DGS with CMake into build_dir first (build.rs)
+
 [build-dependencies]
 cc = "1.0" # For C++

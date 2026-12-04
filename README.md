@@ -46,7 +46,7 @@ Both raw QUIC (`moqt://`) and WebTransport (`https://`) are supported, since the
 
 - [Rust](https://www.rust-lang.org/tools/install) (edition 2024 toolchain)
 - A CUDA toolchain (`nvcc`) and an NVIDIA GPU — the Original, LapisGS, and LMG renderer backends are compiled as CUDA static libraries in [apps/client/build.rs](apps/client/build.rs)
-- The vendored submodules under `apps/client/submodules/` (`diff-gaussian-rasterization`, `diff-gaussian-rasterization-lapisgs`, `diff-gaussian-rasterization-lmg`, `Draco-for-3DGS`) must be checked out and, for Draco, built (a `libdraco.a` in `Draco-for-3DGS/build_dir`) before compiling the client
+- The vendored submodules under `apps/client/submodules/` (`diff-gaussian-rasterization`, `diff-gaussian-rasterization-lapisgs`, `diff-gaussian-rasterization-lmg`) must be checked out before compiling the client; `Draco-for-3DGS` only for Draco-coded datasets, built (a `libdraco.a` in `Draco-for-3DGS/build_dir`) and compiled in with `cargo build --features client/draco`
 - `ffmpeg`, if you want to turn dumped frames into a video
 - A UDP receive buffer of 7.5 MB: all three programs refuse to start when Linux caps it lower. Once per machine: `echo net.core.rmem_max=7500000 | sudo tee /etc/sysctl.d/90-gsmoqt-udp.conf && sudo sysctl --system`.
 - Relay certificates: `apps/relay/cert/{cert,key}.pem` are gitignored, so a clone has none; make them as in [apps/relay/cert/README.md](apps/relay/cert/README.md) (clients pass `--no-cert-validation`).
@@ -62,7 +62,7 @@ cargo build --release -p relay -p origin-edge -p client
 This builds `target/release/{relay,origin-edge,client}` with their workspace libraries (`libs/moqtail-rs`, and for the client `libs/lmg-format`, `libs/spatial-math`).
 
 - If `nvcc` rejects your default C++ compiler (CUDA 12.0 with g++-13 does), point it at an older one: `CXX=g++-12 cargo build ...`. `cc` passes `CXX` to nvcc as `-ccbin`.
-- `apps/client/submodules/Draco-for-3DGS` has no `.gitmodules` entry, so it clones empty. Get it from `git@github.com:SYJINTW/Draco-for-3DGS.git` (commit `eb02f2ae`) and build `build_dir/libdraco.a` with `cmake -S . -B build_dir -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON && cmake --build build_dir -j`.
+- `apps/client/submodules/Draco-for-3DGS` has no `.gitmodules` entry, so it clones empty. Only for `--features client/draco`: get it from `git@github.com:SYJINTW/Draco-for-3DGS.git` (commit `eb02f2ae`) and build `build_dir/libdraco.a` with `cmake -S . -B build_dir -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON && cmake --build build_dir -j`.
 - Tests: `cargo test --release -p relay -p origin-edge -p moqtail` and `cargo test --release -p client`.
 
 ## Running a relay

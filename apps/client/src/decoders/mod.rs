@@ -1,10 +1,12 @@
 mod raw;
 mod gzip;
+#[cfg(feature = "draco")]
 mod draco;
 pub mod ply;
 
 pub use raw::RawDecoder;
 pub use gzip::GzipDecoder;
+#[cfg(feature = "draco")]
 pub use draco::DracoDecoder;
 pub use ply::{derive_lmg_gaussians, parse_layer_payload};
 
@@ -32,6 +34,7 @@ impl DecoderRegistry {
         let mut registry = Self { decoders: HashMap::new() };
         registry.register(Box::new(RawDecoder));
         registry.register(Box::new(GzipDecoder));
+        #[cfg(feature = "draco")]
         registry.register(Box::new(DracoDecoder));
         registry
     }
